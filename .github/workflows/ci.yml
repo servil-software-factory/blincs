@@ -41,6 +41,23 @@ jobs:
         working-directory: .
         run: python3 tools/causal_check.py --subdir reference --runner cargo-test --base "${{ github.event.pull_request.base.sha }}"
 
+  dependency-policy:
+    name: Dependency policy (cargo-deny, cargo-vet, controls)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - name: Install supply-chain tools (SHA-256 + BLAKE3 verified)
+        run: sh tools/ci-tools.sh cargo-deny cargo-vet
+      - name: Run dependency policy, planted-fault controls, and unit tests
+        run: |
+          python3 tools/dependency_policy.py
+          python3 tools/dependency_policy.py controls
+          python3 tools/test_dependency_policy.py
+
   lean4-formal:
     name: Lean 4 formalization (zero sorry, zero custom axioms)
     runs-on: ubuntu-latest
