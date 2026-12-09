@@ -1,6 +1,6 @@
 use blake3_servil_core::throughput::TreeHasher;
 use blake3_servil_core::{Mode, convenience};
-use blincs_verify::{IMPRINT_LEN, InvalidImprint, PID, SIGNET_ID_LEN, SUITE_NAME, SignetId, StreamVerifyError, VerifyError};
+use blincs_verify::{IMPRINT_LEN, InvalidImprint, PID, SIGNET_ID_LEN, SUITE_NAME, SignetId, VerifyError};
 
 fn hex_decode(hex: &str) -> Vec<u8> {
     assert_eq!(hex.len() % 2, 0);
@@ -42,7 +42,7 @@ fn rejects_all_zero_and_corrupted_inputs() {
     assert_eq!(id.verify(b"", &zero_sig), Err(InvalidImprint));
 
     let mut pos = 0usize;
-    let res: Result<(), StreamVerifyError<()>> = id.verify_streaming(
+    let res: Result<(), VerifyError<()>> = id.verify_streaming(
         |dst| {
             dst.copy_from_slice(&zero_sig[pos..pos + dst.len()]);
             pos += dst.len();
@@ -53,7 +53,7 @@ fn rejects_all_zero_and_corrupted_inputs() {
             Ok(())
         },
     );
-    assert_eq!(res, Err(StreamVerifyError::InvalidImprint));
+    assert_eq!(res, Err(VerifyError::InvalidImprint));
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn canonical_blincs_0x63_kat_vectors_verify_slice_and_streaming() {
 
         // Monotonic forward-streaming verify (0 -> 6,520)
         let mut cursor = 0usize;
-        let res: Result<(), StreamVerifyError<()>> = id.verify_streaming(
+        let res: Result<(), VerifyError<()>> = id.verify_streaming(
             |dst| {
                 dst.copy_from_slice(&sig[cursor..cursor + dst.len()]);
                 cursor += dst.len();
@@ -101,9 +101,9 @@ fn canonical_blincs_0x63_kat_vectors_verify_slice_and_streaming() {
         }
 
         // All 26 negative conformance cases per vector (78 total) on BOTH slice & streaming.
-        let verify_stream = |vid: &SignetId, m: &[u8], s: &[u8]| -> Result<usize, (StreamVerifyError<&'static str>, usize)> {
+        let verify_stream = |vid: &SignetId, m: &[u8], s: &[u8]| -> Result<usize, (VerifyError<&'static str>, usize)> {
             let mut cur = 0usize;
-            let res: Result<(), StreamVerifyError<&'static str>> = vid.verify_streaming(
+            let res: Result<(), VerifyError<&'static str>> = vid.verify_streaming(
                 |dst| {
                     let Some(end) = cur.checked_add(dst.len()) else {
                         return Err("overflow");
@@ -135,7 +135,7 @@ fn canonical_blincs_0x63_kat_vectors_verify_slice_and_streaming() {
         assert!(SignetId::try_from(vk33.as_slice()).is_err());
         neg_cases += 1;
         assert!(<&[u8; IMPRINT_LEN]>::try_from(&sig[..IMPRINT_LEN - 1]).is_err());
-        assert_eq!(verify_stream(&id, &msg, &sig[..IMPRINT_LEN - 1]).unwrap_err().0, StreamVerifyError::Reader("eof"));
+        assert_eq!(verify_stream(&id, &msg, &sig[..IMPRINT_LEN - 1]).unwrap_err().0, VerifyError::Producer("eof"));
         neg_cases += 1;
         let mut sig_over = vec![0u8; IMPRINT_LEN + 1];
         sig_over[..IMPRINT_LEN].copy_from_slice(&sig);
@@ -171,7 +171,7 @@ fn canonical_blincs_0x63_kat_vectors_verify_slice_and_streaming() {
         );
         assert!(!fed, "verify_with must reject ctr_w >= 2^21 before invoking feed");
         let mut cur_lim = 0usize;
-        let res_lim: Result<(), StreamVerifyError<&'static str>> = id.verify_streaming(
+        let res_lim: Result<(), VerifyError<&'static str>> = id.verify_streaming(
             |buf| {
                 buf.copy_from_slice(&bad_ctr_w_lim[cur_lim..cur_lim + buf.len()]);
                 cur_lim += buf.len();
@@ -182,7 +182,7 @@ fn canonical_blincs_0x63_kat_vectors_verify_slice_and_streaming() {
                 Ok(())
             },
         );
-        assert_eq!(res_lim, Err(StreamVerifyError::InvalidImprint));
+        assert_eq!(res_lim, Err(VerifyError::InvalidImprint));
         assert_eq!(cur_lim, 136);
         assert!(!fed, "verify_streaming must reject ctr_w >= 2^21 before invoking feed_message");
         neg_cases += 1;
@@ -198,7 +198,7 @@ fn canonical_blincs_0x63_kat_vectors_verify_slice_and_streaming() {
         bad_wots_sum[60..64].copy_from_slice(&bad_cw.to_le_bytes());
         assert_eq!(id.verify(&msg, &bad_wots_sum), Err(InvalidImprint));
         let (err, read) = verify_stream(&id, &msg, &bad_wots_sum).unwrap_err();
-        assert_eq!(err, StreamVerifyError::InvalidImprint);
+        assert_eq!(err, VerifyError::InvalidImprint);
         assert!(read <= 392);
         neg_cases += 1;
 
@@ -212,7 +212,7 @@ fn canonical_blincs_0x63_kat_vectors_verify_slice_and_streaming() {
         bad_ctr_f[56..60].copy_from_slice(&bad_cf.to_le_bytes());
         assert_eq!(id.verify(&msg, &bad_ctr_f), Err(InvalidImprint));
         let (err, read) = verify_stream(&id, &msg, &bad_ctr_f).unwrap_err();
-        assert_eq!(err, StreamVerifyError::InvalidImprint);
+        assert_eq!(err, VerifyError::InvalidImprint);
         assert!(read <= 136);
         neg_cases += 1;
 
@@ -222,7 +222,7 @@ fn canonical_blincs_0x63_kat_vectors_verify_slice_and_streaming() {
             bad[off] ^= 0x01;
             assert_eq!(id.verify(&msg, &bad), Err(InvalidImprint), "KAT {i} slice accepted flip at {off}");
             let (err, _) = verify_stream(&id, &msg, &bad).unwrap_err();
-            assert_eq!(err, StreamVerifyError::InvalidImprint, "KAT {i} streaming accepted flip at {off}");
+            assert_eq!(err, VerifyError::InvalidImprint, "KAT {i} streaming accepted flip at {off}");
             neg_cases += 1;
         }
 
@@ -231,14 +231,14 @@ fn canonical_blincs_0x63_kat_vectors_verify_slice_and_streaming() {
         vk_bad0[0] ^= 0x01;
         let id_bad0 = SignetId::from_bytes(&vk_bad0);
         assert_eq!(id_bad0.verify(&msg, &sig), Err(InvalidImprint));
-        assert_eq!(verify_stream(&id_bad0, &msg, &sig).unwrap_err().0, StreamVerifyError::InvalidImprint);
+        assert_eq!(verify_stream(&id_bad0, &msg, &sig).unwrap_err().0, VerifyError::InvalidImprint);
         neg_cases += 1;
 
         let mut vk_bad31 = vk;
         vk_bad31[31] ^= 0x01;
         let id_bad31 = SignetId::from_bytes(&vk_bad31);
         assert_eq!(id_bad31.verify(&msg, &sig), Err(InvalidImprint));
-        assert_eq!(verify_stream(&id_bad31, &msg, &sig).unwrap_err().0, StreamVerifyError::InvalidImprint);
+        assert_eq!(verify_stream(&id_bad31, &msg, &sig).unwrap_err().0, VerifyError::InvalidImprint);
         neg_cases += 1;
 
         let mut msg_bad = msg.clone();
@@ -248,7 +248,7 @@ fn canonical_blincs_0x63_kat_vectors_verify_slice_and_streaming() {
             msg_bad[0] ^= 0x01;
         }
         assert_eq!(id.verify(&msg_bad, &sig), Err(InvalidImprint));
-        assert_eq!(verify_stream(&id, &msg_bad, &sig).unwrap_err().0, StreamVerifyError::InvalidImprint);
+        assert_eq!(verify_stream(&id, &msg_bad, &sig).unwrap_err().0, VerifyError::InvalidImprint);
         neg_cases += 1;
 
         // 31 normative BLINCS_SPEC §6.3 cases per vector (93 total) + extra v[31] flip = 32/vector.
@@ -260,7 +260,7 @@ fn canonical_blincs_0x63_kat_vectors_verify_slice_and_streaming() {
             let mut bad = sig;
             bad[off] ^= 0x01;
             assert_eq!(id.verify(&msg, &bad), Err(InvalidImprint));
-            assert_eq!(verify_stream(&id, &msg, &bad).unwrap_err().0, StreamVerifyError::InvalidImprint);
+            assert_eq!(verify_stream(&id, &msg, &bad).unwrap_err().0, VerifyError::InvalidImprint);
         }
     }
 }

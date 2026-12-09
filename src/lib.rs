@@ -1,6 +1,6 @@
 //! BLINCS — stateless post-quantum digital signatures in Rust (`BLINCS-128`, `PID = 0x63`).
 //!
-//! **Pre-1.0 experimental software (unsupported):** wire formats and APIs may change before 1.0,
+//! **Pre-1.0 Candidate (Path to Official):** wire formats and APIs may still change before 1.0,
 //! and no independent human cryptographic audit has been performed. See `SECURITY.md` for details.
 //!
 //! - **Sizes:** 32-byte verifying key ([`SignetId`] = `K_V`), 6,520-byte signature ([`Imprint`],
@@ -54,7 +54,6 @@
 mod coding;
 mod compact;
 mod content;
-mod engine;
 mod few_time;
 mod one_time;
 mod params;
@@ -64,15 +63,13 @@ mod randomness;
 #[cfg(all(test, feature = "std"))]
 mod test;
 
-pub use blincs_verify::{IMPRINT_LEN, InvalidImprint, PID, SIGNET_ID_LEN, SUITE_NAME, SignetId, StreamVerifyError, VerifyError, VerifySink};
+pub use blincs_verify::{IMPRINT_LEN, InvalidImprint, PID, SIGNET_ID_LEN, SUITE_NAME, SignetId, VerifyError, VerifySink};
 pub use compact::{CompactSignet, TOP_CACHE_SLOTS};
 pub use content::Sink;
 pub use params::{SEED_LEN, TOP_CACHE_LEN};
 #[cfg(feature = "std")]
 pub use randomness::Randomness;
 
-#[cfg(all(feature = "std", feature = "glitch-hardening"))]
-use blake3_servil_core::{Hash, convenience};
 #[cfg(feature = "std")]
 use coding::find_subset_counter;
 use core::array::TryFromSliceError;
@@ -80,13 +77,13 @@ use core::borrow::Borrow;
 use core::error::Error;
 use core::fmt;
 #[cfg(feature = "std")]
-use engine::Dispatch;
-#[cfg(feature = "std")]
 use few_time::fors_sign_host;
 #[cfg(feature = "std")]
 use one_time::{TopCache, build_top_cache, pack_wave_major_wire, sign_hypertree_host};
 #[cfg(feature = "std")]
-use params::{CTX_GENERATE_SIGNET, CTX_PUBLIC_SEED, HtCoords, PublicKey, SALT_LEN, SecretKey, derive_key, ensure_init, expand_pub_key, first_pk_seed};
+use params::{
+    CTX_GENERATE_SIGNET, CTX_PUBLIC_SEED, HtCoords, PublicKey, SALT_LEN, SecretKey, derive_key, ensure_init, expand_pub_key, finalize_imprint, first_pk_seed,
+};
 #[cfg(feature = "std")]
 use std::io;
 
@@ -229,38 +226,27 @@ impl Signet {
         let opt_rand = randomness.draw();
         let (r, mu) = crate::content::derive_r_mu_from_stream(&self.sk, &self.pk, &opt_rand, feed)?;
         let mut out = [0u8; IMPRINT_LEN];
-        self.sign_once(&r, &mu, &mut out);
-        #[cfg(feature = "glitch-hardening")]
-        {
-            let h1 = *convenience::hash(&out).as_bytes();
-            self.sign_once(&r, &mu, &mut out);
-            let h2 = *convenience::hash(&out).as_bytes();
-            assert!(Hash::from_bytes(core::hint::black_box(h1)) == core::hint::black_box(h2), "BLINCS glitch-hardening: two signing passes disagreed");
-        }
-        assert!(self.id().__verify_prehashed_mu(&mu, &out), "BLINCS pre-release self-verify failed");
+        finalize_imprint(&mut out, |buf| self.sign_once(&r, &mu, buf), |buf| self.id().__verify_prehashed_mu(&mu, buf));
         Ok(Imprint(out))
     }
 
     pub(crate) fn imprint_with_opt_rand(&self, opt_rand: &[u8; 32], message: &[u8]) -> Imprint {
         let mut out = [0u8; IMPRINT_LEN];
-        let (r, mu) = crate::content::derive_r_mu_from_slice(&self.sk, &self.pk, opt_rand, message);
-        self.sign_once(&r, &mu, &mut out);
-        #[cfg(feature = "glitch-hardening")]
-        {
-            let h1 = *convenience::hash(&out).as_bytes();
-            let (r2, mu2) = crate::content::derive_r_mu_from_slice(&self.sk, &self.pk, opt_rand, message);
-            self.sign_once(&r2, &mu2, &mut out);
-            let h2 = *convenience::hash(&out).as_bytes();
-            assert!(Hash::from_bytes(core::hint::black_box(h1)) == core::hint::black_box(h2), "BLINCS glitch-hardening: two signing passes disagreed");
-        }
-        assert!(self.id().verify_bytes(message, &out).is_ok(), "BLINCS pre-release self-verify failed");
+        finalize_imprint(
+            &mut out,
+            |buf| {
+                let (r, mu) = crate::content::derive_r_mu_from_slice(&self.sk, &self.pk, opt_rand, message);
+                self.sign_once(&r, &mu, buf);
+            },
+            |buf| self.id().verify_bytes(message, buf).is_ok(),
+        );
         Imprint(out)
     }
 
     #[inline(never)]
     fn sign_once(&self, r: &[u8; SALT_LEN], mu: &[u8; 32], out: &mut [u8; IMPRINT_LEN]) {
-        let kv_eng = self.pk.kv_engine(Dispatch::Bulk);
-        let (ctr_f, subset) = find_subset_counter(&kv_eng, mu);
+        let kv_th = self.pk.kv_bulk();
+        let (ctr_f, subset) = find_subset_counter(&kv_th, mu);
         let coords = HtCoords::from_j(subset.j);
 
         let fors = fors_sign_host(&self.sk, &self.pk, coords.j, &subset.fors_idx);

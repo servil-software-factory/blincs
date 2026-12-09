@@ -4,15 +4,15 @@
 
 use crate::coding::find_wots_counter;
 #[cfg(feature = "std")]
-use crate::engine::Dispatch;
-use crate::engine::HashEngine;
-#[cfg(feature = "std")]
 use crate::params::{
     CKPT_COUNT, FORS_A, FORS_K, H_L0, H_L1, H_L2, HOST_TOP_SLOTS, HT_LAYERS, HtCoords, IMPRINT_LEN, L2_LEAVES, PK_SEED_LEN, PublicKey, SALT_LEN, TOP_LOW_H,
     WIRE_CKPTS_OFF, WIRE_CTR_F_OFF, WIRE_CTR_W_OFF, WIRE_FORS_LEAVES_OFF, WIRE_MERKLE_OFF, WIRE_PK_SEED_OFF, WIRE_SALT_OFF, WIRE_WOTS_OFF, WOTS_LEN, t_ht_node,
     top_heap_slot,
 };
-use crate::params::{N, SecretKey, WOTS_LAYER_LEN, WOTS_STEPS, t_wots_chain, t_wots_otk};
+use crate::params::{N, SecretKey, WOTS_LAYER_LEN, WOTS_STEPS, compress_at_n, t_wots_chain, t_wots_otk};
+#[cfg(feature = "std")]
+use blake3_servil_core::Mode;
+use blake3_servil_core::throughput::TreeHasher;
 #[cfg(feature = "std")]
 use std::cell::RefCell;
 
@@ -99,7 +99,7 @@ impl TopCache {
 fn gen_wots_leaves_tile(
     sc: &mut WotsTileScratch,
     sk: &SecretKey,
-    pub_bulk: &HashEngine,
+    pub_bulk: &TreeHasher,
     layer: u8,
     gi_start: u32,
     count: usize,
@@ -113,7 +113,7 @@ fn gen_wots_leaves_tile(
     if let (Some(rel), Some(dst)) = (capture_rel, captured_prf) {
         dst.copy_from_slice(&sc.raw[rel * WOTS_LEN..(rel + 1) * WOTS_LEN]);
     }
-    pub_bulk.compress_chains_16_strided(&sc.raw[..n_chains], t_wots_chain(layer, gi_start, 0, 0), 4, u32::from(WOTS_STEPS), &mut sc.cur[..n_chains]);
+    pub_bulk.compress_chains_16_strided_trunc16(&sc.raw[..n_chains], t_wots_chain(layer, gi_start, 0, 0), 4, u32::from(WOTS_STEPS), &mut sc.cur[..n_chains]);
 
     let n0 = count * 16;
     for i in 0..count {
@@ -126,7 +126,7 @@ fn gen_wots_leaves_tile(
     }
     let (blk0, rem0) = sc.cur[..n_chains].as_flattened().as_chunks::<64>();
     assert!(rem0.is_empty());
-    pub_bulk.compress_many_64(blk0, &sc.ctrs[..n0], &mut sc.mid0[..n0]);
+    pub_bulk.compress_many_at_trunc16(blk0, &sc.ctrs[..n0], &mut sc.mid0[..n0]);
 
     let n1 = count * 4;
     for i in 0..count {
@@ -140,7 +140,7 @@ fn gen_wots_leaves_tile(
     }
     let (blk1, rem1) = sc.mid0[..n0].as_flattened().as_chunks::<64>();
     assert!(rem1.is_empty());
-    pub_bulk.compress_many_64(blk1, &sc.ctrs[..n1], &mut sc.mid1[..n1]);
+    pub_bulk.compress_many_at_trunc16(blk1, &sc.ctrs[..n1], &mut sc.mid1[..n1]);
 
     for (i, ctr) in sc.ctrs.iter_mut().take(count).enumerate() {
         let gi = gi_start + u32::try_from(i).expect("i < MAX_WOTS_TILE");
@@ -148,14 +148,14 @@ fn gen_wots_leaves_tile(
     }
     let (blk2, rem2) = sc.mid1[..n1].as_flattened().as_chunks::<64>();
     assert!(rem2.is_empty());
-    pub_bulk.compress_many_64(blk2, &sc.ctrs[..count], leaves_out);
+    pub_bulk.compress_many_at_trunc16(blk2, &sc.ctrs[..count], leaves_out);
 }
 
 /// Build the host's `1.0 MiB` L2 Merkle tree (`65,536` WOTS+C leaves, storing `h = 1..=16`).
 #[cfg(feature = "std")]
 pub(crate) fn build_top_cache(sk: &SecretKey, pub_key: [u8; 32]) -> TopCache {
-    let pub_bulk = HashEngine::new(pub_key, Dispatch::Bulk);
-    let pub_oc = HashEngine::new(pub_key, Dispatch::OnCore);
+    let pub_bulk = TreeHasher::new(Mode::Keyed(&pub_key));
+    let pub_oc = TreeHasher::new(Mode::Keyed(&pub_key)).on_this_core();
     let mut nodes = vec![[0u8; N]; HOST_TOP_SLOTS];
     let mut tile_leaves = vec![[0u8; N]; HOST_KG_TILE];
 
@@ -168,7 +168,7 @@ pub(crate) fn build_top_cache(sk: &SecretKey, pub_key: [u8; 32]) -> TopCache {
             assert!(rem.is_empty());
             let base_u = u16::try_from(chunk_idx * (HOST_KG_TILE / 2)).expect("base_u < 32768");
             let h1_dst = top_heap_slot(1, usize::from(base_u));
-            pub_bulk.compress_many_32_seq(pairs, t_ht_node(2, 0, 1, base_u), &mut nodes[h1_dst..h1_dst + HOST_KG_TILE / 2]);
+            pub_bulk.compress_many_32_sequential_trunc16(pairs, t_ht_node(2, 0, 1, base_u), &mut nodes[h1_dst..h1_dst + HOST_KG_TILE / 2]);
         }
     });
 
@@ -180,7 +180,11 @@ pub(crate) fn build_top_cache(sk: &SecretKey, pub_key: [u8; 32]) -> TopCache {
         let (pairs, rem) = children_buf[..2 * n_parents].as_flattened().as_chunks::<32>();
         assert!(rem.is_empty());
         let eng = if n_parents >= 32 { &pub_bulk } else { &pub_oc };
-        eng.compress_many_32_seq(pairs, t_ht_node(2, 0, u8::try_from(h).expect("h <= 16"), 0), &mut parents_buf[parent_off..parent_off + n_parents]);
+        eng.compress_many_32_sequential_trunc16(
+            pairs,
+            t_ht_node(2, 0, u8::try_from(h).expect("h <= 16"), 0),
+            &mut parents_buf[parent_off..parent_off + n_parents],
+        );
     }
     TopCache { nodes }
 }
@@ -188,9 +192,9 @@ pub(crate) fn build_top_cache(sk: &SecretKey, pub_key: [u8; 32]) -> TopCache {
 /// Compute a single `WOTS+C` public leaf from its pre-fetched 64 secret chains using wide SIMD
 /// (`1` 64-chain strided call + `3` 4-ary `WOTS_OTK` calls).
 #[cfg(feature = "std")]
-fn wots_pk_from_prf_host(pub_oc: &HashEngine, layer: u8, gi: u32, prf: &[[u8; N]; WOTS_LEN]) -> [u8; N] {
+fn wots_pk_from_prf_host(pub_oc: &TreeHasher, layer: u8, gi: u32, prf: &[[u8; N]; WOTS_LEN]) -> [u8; N] {
     let mut pk64 = [[0u8; N]; WOTS_LEN];
-    pub_oc.compress_chains_16_strided(prf, t_wots_chain(layer, gi, 0, 0), 4, u32::from(WOTS_STEPS), &mut pk64);
+    pub_oc.compress_chains_16_strided_trunc16(prf, t_wots_chain(layer, gi, 0, 0), 4, u32::from(WOTS_STEPS), &mut pk64);
 
     let base0 = t_wots_otk(layer, gi, 0, 0);
     let mut ctrs0 = [0u64; 16];
@@ -200,16 +204,16 @@ fn wots_pk_from_prf_host(pub_oc: &HashEngine, layer: u8, gi: u32, prf: &[[u8; N]
     let (blk0, rem0) = pk64.as_flattened().as_chunks::<64>();
     assert!(rem0.is_empty());
     let mut mid16 = [[0u8; N]; 16];
-    pub_oc.compress_many_64(blk0, &ctrs0, &mut mid16);
+    pub_oc.compress_many_at_trunc16(blk0, &ctrs0, &mut mid16);
 
     let base1 = t_wots_otk(layer, gi, 1, 0);
     let ctrs1 = [base1, base1 + 1, base1 + 2, base1 + 3];
     let (blk1, rem1) = mid16.as_flattened().as_chunks::<64>();
     assert!(rem1.is_empty());
     let mut mid4 = [[0u8; N]; 4];
-    pub_oc.compress_many_64(blk1, &ctrs1, &mut mid4);
+    pub_oc.compress_many_at_trunc16(blk1, &ctrs1, &mut mid4);
 
-    pub_oc.compress_at_n(mid4.as_flattened(), t_wots_otk(layer, gi, 2, 0))
+    compress_at_n(pub_oc, mid4.as_flattened(), t_wots_otk(layer, gi, 2, 0))
 }
 
 #[cfg(feature = "std")]
@@ -227,8 +231,8 @@ struct DynL0L1 {
 #[allow(clippy::too_many_arguments)]
 fn build_dyn_trees_l0_l1(
     sk: &SecretKey,
-    pub_bulk: &HashEngine,
-    pub_oc: &HashEngine,
+    pub_bulk: &TreeHasher,
+    pub_oc: &TreeHasher,
     tree0: u32,
     leaf0: usize,
     tree1: u32,
@@ -278,7 +282,7 @@ fn build_dyn_trees_l0_l1(
     auth1[0] = l1_leaves[leaf1 ^ 1];
     let (p1_init, r1_init) = l1_leaves.as_flattened().as_chunks::<32>();
     assert!(r1_init.is_empty());
-    pub_bulk.compress_many_32_seq(p1_init, t_ht_node(1, tree1, 1, 0), &mut l1_a);
+    pub_bulk.compress_many_32_sequential_trunc16(p1_init, t_ht_node(1, tree1, 1, 0), &mut l1_a);
 
     let mut l0_b = [[0u8; N]; 64];
     let mut l1_b = [[0u8; N]; 64];
@@ -289,8 +293,8 @@ fn build_dyn_trees_l0_l1(
     let (p0, r0) = l0_a.as_flattened().as_chunks::<32>();
     let (p1, r1) = l1_a.as_flattened().as_chunks::<32>();
     assert!(r0.is_empty() && r1.is_empty());
-    pub_bulk.compress_many_32_seq(p0, t_ht_node(0, tree0, 1, 0), &mut l0_b);
-    pub_bulk.compress_many_32_seq(p1, t_ht_node(1, tree1, 2, 0), &mut l1_b);
+    pub_bulk.compress_many_32_sequential_trunc16(p0, t_ht_node(0, tree0, 1, 0), &mut l0_b);
+    pub_bulk.compress_many_32_sequential_trunc16(p1, t_ht_node(1, tree1, 2, 0), &mut l1_b);
 
     // L0 h=1->2, L1 h=2->3 (64 -> 32)
     auth0[1] = l0_b[(leaf0 >> 1) ^ 1];
@@ -298,8 +302,8 @@ fn build_dyn_trees_l0_l1(
     let (p0, r0) = l0_b.as_flattened().as_chunks::<32>();
     let (p1, r1) = l1_b.as_flattened().as_chunks::<32>();
     assert!(r0.is_empty() && r1.is_empty());
-    pub_bulk.compress_many_32_seq(p0, t_ht_node(0, tree0, 2, 0), &mut l0_a[..32]);
-    pub_bulk.compress_many_32_seq(p1, t_ht_node(1, tree1, 3, 0), &mut l1_a[..32]);
+    pub_bulk.compress_many_32_sequential_trunc16(p0, t_ht_node(0, tree0, 2, 0), &mut l0_a[..32]);
+    pub_bulk.compress_many_32_sequential_trunc16(p1, t_ht_node(1, tree1, 3, 0), &mut l1_a[..32]);
 
     // L0 h=2->3, L1 h=3->4 (32 -> 16)
     auth0[2] = l0_a[(leaf0 >> 2) ^ 1];
@@ -307,8 +311,8 @@ fn build_dyn_trees_l0_l1(
     let (p0, r0) = l0_a[..32].as_flattened().as_chunks::<32>();
     let (p1, r1) = l1_a[..32].as_flattened().as_chunks::<32>();
     assert!(r0.is_empty() && r1.is_empty());
-    pub_oc.compress_many_32_seq(p0, t_ht_node(0, tree0, 3, 0), &mut l0_b[..16]);
-    pub_oc.compress_many_32_seq(p1, t_ht_node(1, tree1, 4, 0), &mut l1_b[..16]);
+    pub_oc.compress_many_32_sequential_trunc16(p0, t_ht_node(0, tree0, 3, 0), &mut l0_b[..16]);
+    pub_oc.compress_many_32_sequential_trunc16(p1, t_ht_node(1, tree1, 4, 0), &mut l1_b[..16]);
 
     // Top 4 levels fused: L0 h=3..7 (target 4..=7) + L1 h=4..8 (target 5..=8) in single 16, 8, 4, 2-lane calls!
     let mut comb_a = [[0u8; N]; 32];
@@ -335,13 +339,13 @@ fn build_dyn_trees_l0_l1(
             auth1[h + 1] = comb_a[per_tree + ((leaf1 >> (h + 1)) ^ 1)];
             let (pairs, rem) = comb_a[..2 * per_tree].as_flattened().as_chunks::<32>();
             assert!(rem.is_empty());
-            pub_oc.compress_many_32(pairs, &ctrs[..tot], &mut comb_b[..tot]);
+            pub_oc.compress_many_at_trunc16(pairs, &ctrs[..tot], &mut comb_b[..tot]);
         } else {
             auth0[h] = comb_b[(leaf0 >> h) ^ 1];
             auth1[h + 1] = comb_b[per_tree + ((leaf1 >> (h + 1)) ^ 1)];
             let (pairs, rem) = comb_b[..2 * per_tree].as_flattened().as_chunks::<32>();
             assert!(rem.is_empty());
-            pub_oc.compress_many_32(pairs, &ctrs[..tot], &mut comb_a[..tot]);
+            pub_oc.compress_many_at_trunc16(pairs, &ctrs[..tot], &mut comb_a[..tot]);
         }
         in_a = !in_a;
         per_tree = np;
@@ -365,8 +369,8 @@ pub(crate) struct HypertreeSigned {
 /// `top_mid` from `TopCache`, grinds all 3 `WOTS+C` counters (`σ = 72`), and signs all 3 WOTS layers.
 #[cfg(feature = "std")]
 pub(crate) fn sign_hypertree_host(sk: &SecretKey, pk: &PublicKey, top_cache: &TopCache, coords: HtCoords, val0: &[u8; N]) -> HypertreeSigned {
-    let pub_bulk = pk.engine(Dispatch::Bulk);
-    let pub_oc = pk.engine(Dispatch::OnCore);
+    let pub_bulk = pk.pub_bulk();
+    let pub_oc = pk.pub_on_core();
 
     let mut prf_l0 = [[0u8; N]; WOTS_LEN];
     let mut prf_l1 = [[0u8; N]; WOTS_LEN];
@@ -414,8 +418,8 @@ pub(crate) fn sign_hypertree_host(sk: &SecretKey, pk: &PublicKey, top_cache: &To
 /// Batch-sign all 3 WOTS+C layers across 3 exact-step buckets (`steps = 1, 2, 3`).
 #[cfg(feature = "std")]
 fn wots_sign_all_host(
-    pub_bulk: &HashEngine,
-    pub_oc: &HashEngine,
+    pub_bulk: &TreeHasher,
+    pub_oc: &TreeHasher,
     gis: &[u32; HT_LAYERS],
     digits: &[[u8; WOTS_LEN]; HT_LAYERS],
     prfs: [&[[u8; N]; WOTS_LEN]; HT_LAYERS],
@@ -450,7 +454,7 @@ fn wots_sign_all_host(
         let n = len_b[b];
         if n > 0 {
             let eng = if n >= 32 { pub_bulk } else { pub_oc };
-            eng.compress_chains_16(&in_b[b][..n], &ctr_b[b][..n], u32::try_from(b + 1).expect("steps <= 3"), &mut out_b[..n]);
+            eng.compress_chains_16_trunc16(&in_b[b][..n], &ctr_b[b][..n], u32::try_from(b + 1).expect("steps <= 3"), &mut out_b[..n]);
             for i in 0..n {
                 let (l, c) = pos_b[b][i];
                 sig[usize::from(l)][usize::from(c)] = out_b[i];
@@ -461,7 +465,7 @@ fn wots_sign_all_host(
 }
 
 /// Compute a single `WOTS+C` public leaf at `(layer, gi)` with minimal stack (`#![no_std]` `CompactSignet`).
-pub(crate) fn wots_pk_single(sk: &SecretKey, pub_eng: &HashEngine, layer: u8, gi: u32) -> [u8; N] {
+pub(crate) fn wots_pk_single(sk: &SecretKey, pub_th: &TreeHasher, layer: u8, gi: u32) -> [u8; N] {
     let mut quad4 = [[0u8; N]; 4];
     let mut pk4 = [[0u8; N]; 4];
     let mut mid16 = [[0u8; N]; 16];
@@ -472,8 +476,8 @@ pub(crate) fn wots_pk_single(sk: &SecretKey, pub_eng: &HashEngine, layer: u8, gi
         let q_u8 = u8::try_from(q).expect("q < 16");
         let c_base = u8::try_from(q * 4).expect("c < 64");
         sk.wots_prf_range(layer, gi, q_u8, &mut quad4);
-        pub_eng.compress_chains_16_strided(&quad4, t_wots_chain(layer, gi, c_base, 0), 4, u32::from(WOTS_STEPS), &mut pk4);
-        *slot = pub_eng.compress_at_n(pk4.as_flattened(), base0 + u64::from(q_u8));
+        pub_th.compress_chains_16_strided_trunc16(&quad4, t_wots_chain(layer, gi, c_base, 0), 4, u32::from(WOTS_STEPS), &mut pk4);
+        *slot = compress_at_n(pub_th, pk4.as_flattened(), base0 + u64::from(q_u8));
     }
 
     let base1 = t_wots_otk(layer, gi, 1, 0);
@@ -481,14 +485,14 @@ pub(crate) fn wots_pk_single(sk: &SecretKey, pub_eng: &HashEngine, layer: u8, gi
     let (blk1, rem1) = mid16.as_flattened().as_chunks::<64>();
     assert!(rem1.is_empty());
     let mut mid4 = [[0u8; N]; 4];
-    pub_eng.compress_many_64(blk1, &ctr1, &mut mid4);
-    pub_eng.compress_at_n(mid4.as_flattened(), t_wots_otk(layer, gi, 2, 0))
+    pub_th.compress_many_at_trunc16(blk1, &ctr1, &mut mid4);
+    compress_at_n(pub_th, mid4.as_flattened(), t_wots_otk(layer, gi, 2, 0))
 }
 
 /// Sign one `WOTS+C` layer (`1,024 B`) directly into `out_wire` (`#![no_std]` `CompactSignet`).
-pub(crate) fn wots_sign_single(sk: &SecretKey, pub_eng: &HashEngine, layer: u8, gi: u32, val: &[u8; N], out_wire: &mut [u8]) -> u32 {
+pub(crate) fn wots_sign_single(sk: &SecretKey, pub_th: &TreeHasher, layer: u8, gi: u32, val: &[u8; N], out_wire: &mut [u8]) -> u32 {
     assert_eq!(out_wire.len(), WOTS_LAYER_LEN);
-    let (ctr_w, digits) = find_wots_counter(pub_eng, layer, gi, val);
+    let (ctr_w, digits) = find_wots_counter(pub_th, layer, gi, val);
     let mut quad4 = [[0u8; N]; 4];
 
     for q in 0..16usize {
@@ -500,7 +504,7 @@ pub(crate) fn wots_sign_single(sk: &SecretKey, pub_eng: &HashEngine, layer: u8, 
             let steps = WOTS_STEPS - digits[c];
             let mut cur = seed_val;
             for step in 0..steps {
-                cur = pub_eng.compress_at_n(&cur, t_wots_chain(layer, gi, c_u8, step));
+                cur = compress_at_n(pub_th, &cur, t_wots_chain(layer, gi, c_u8, step));
             }
             let off = c * N;
             out_wire[off..off + N].copy_from_slice(&cur);

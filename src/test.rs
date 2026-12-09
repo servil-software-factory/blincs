@@ -1,11 +1,11 @@
-use crate::coding::{decode_wots_digits, parse_subset, wots_digit_sum};
-use crate::engine::{Dispatch, HashEngine};
+use crate::coding::{parse_subset, unpack_wots_digits, wots_digit_sum};
 use crate::params::{
-    CTR_W_LIMIT, IMPRINT_LEN, N, PID, PK_SEED_LEN, SEED_LEN, SIGNET_ID_LEN, TOP_CACHE_LEN, WIRE_CKPTS_OFF, WIRE_CTR_F_OFF, WIRE_CTR_W_OFF,
-    WIRE_FORS_LEAVES_OFF, WIRE_MERKLE_OFF, WIRE_PK_SEED_OFF, WIRE_SALT_OFF, WIRE_WOTS_OFF, WOTS_SIGMA, expand_pub_key, t_fors_leaf, t_fors_node, t_fors_prf,
+    CTR_W_LIMIT, IMPRINT_LEN, N, PK_SEED_LEN, SEED_LEN, SIGNET_ID_LEN, TOP_CACHE_LEN, WIRE_CKPTS_OFF, WIRE_CTR_F_OFF, WIRE_CTR_W_OFF, WIRE_FORS_LEAVES_OFF,
+    WIRE_MERKLE_OFF, WIRE_PK_SEED_OFF, WIRE_SALT_OFF, WIRE_WOTS_OFF, WOTS_SIGMA, compress_at_n, expand_pub_key, t_fors_leaf, t_fors_node, t_fors_prf,
     t_h_commit, t_h_subset, t_h_wots, t_ht_node, t_k_1, t_k_v, t_kdf_salt, t_wots_chain, t_wots_otk, t_wots_prf,
 };
-use crate::{CompactSignet, Imprint, ImprintError, InvalidImprint, Randomness, Signet, SignetId, TOP_CACHE_SLOTS, VerifyError};
+use crate::{CompactSignet, Imprint, ImprintError, InvalidImprint, PID, Randomness, Signet, SignetId, TOP_CACHE_SLOTS, VerifyError};
+use blake3_servil_core::throughput::TreeHasher;
 use blake3_servil_core::{Mode, convenience};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -39,7 +39,8 @@ fn swar_wots_digit_sum_matches_decode_across_samples() {
             let v = sample.wrapping_mul(2654435761).wrapping_add(u32::try_from(i).unwrap() * 97);
             *b = u8::try_from((v >> 16) & 0xFF).unwrap();
         }
-        let (_, exact_sum) = decode_wots_digits(&h);
+        let digits = unpack_wots_digits(&h);
+        let exact_sum: u16 = digits.iter().map(|&d| u16::from(d)).sum();
         assert_eq!(wots_digit_sum(&h), exact_sum, "SWAR mismatch at sample {sample}");
     }
     assert_eq!(wots_digit_sum(&[0u8; N]), 0);
@@ -89,8 +90,8 @@ fn host_signet_compact_signet_and_blincs_verify_four_way_parity() {
     });
     assert_eq!(compact.id(), host_id, "CompactSignet ID must match host Signet ID bit-for-bit");
     // Flash cache slot 1 is the top HT root; hashing it under pub_key at t_k_v() must equal vk!
-    let pub_eng = HashEngine::new(host.pk.pub_key(), Dispatch::OnCore);
-    assert_eq!(&pub_eng.compress_at(&flash_cache[1], t_k_v()), host_id.as_bytes());
+    let pub_th = TreeHasher::new(Mode::Keyed(&host.pk.pub_key())).on_this_core();
+    assert_eq!(pub_th.compress_at(&flash_cache[1], t_k_v()).as_bytes(), host_id.as_bytes());
 
     // Reconstruct CompactSignet from (seed, id) instantaneously.
     let compact_fast = CompactSignet::from_seed_and_id(&seed, host_id);
@@ -115,7 +116,7 @@ fn host_signet_compact_signet_and_blincs_verify_four_way_parity() {
         assert_eq!(verify_id.verify(msg, host_sig.as_bytes()), Ok(()));
         // 3. blincs_verify::SignetId::verify_streaming (monotonic 0 -> 6,520 forward stream)
         let mut cursor = 0usize;
-        let stream_res: Result<(), blincs_verify::StreamVerifyError<()>> = verify_id.verify_streaming(
+        let stream_res: Result<(), VerifyError<()>> = verify_id.verify_streaming(
             |dst| {
                 let end = cursor + dst.len();
                 assert!(end <= IMPRINT_LEN);
@@ -184,7 +185,7 @@ fn exhaustive_negative_tamper_and_suf_cma_checks() {
         assert_eq!(id.verify_bytes(msg, &bad), Err(InvalidImprint), "blincs accepted flip at {off}");
         assert_eq!(verify_id.verify(msg, &bad), Err(blincs_verify::InvalidImprint), "blincs-verify accepted flip at {off}");
         let mut cur = 0usize;
-        let sres: Result<(), blincs_verify::StreamVerifyError<()>> = verify_id.verify_streaming(
+        let sres: Result<(), VerifyError<()>> = verify_id.verify_streaming(
             |dst| {
                 dst.copy_from_slice(&bad[cur..cur + dst.len()]);
                 cur += dst.len();
@@ -195,7 +196,7 @@ fn exhaustive_negative_tamper_and_suf_cma_checks() {
                 Ok(())
             },
         );
-        assert_eq!(sres, Err(blincs_verify::StreamVerifyError::InvalidImprint), "streaming verify accepted flip at {off}");
+        assert_eq!(sres, Err(VerifyError::InvalidImprint), "streaming verify accepted flip at {off}");
     }
 
     // SUF-CMA canonicality: setting bit 21 in any ctr_w[l] (>= 2^21) MUST fail immediately!
@@ -385,8 +386,8 @@ fn generate_and_verify_deterministic_kat_vectors() {
     let seed = canonical_kat_seed();
     let host = Signet::from_seed(&seed);
     let id = host.id();
-    let kv = HashEngine::new(*id.as_bytes(), Dispatch::OnCore);
-    let pub_eng = HashEngine::new(host.pk.pub_key(), Dispatch::OnCore);
+    let kv = TreeHasher::new(Mode::Keyed(id.as_bytes())).on_this_core();
+    let pub_th = TreeHasher::new(Mode::Keyed(&host.pk.pub_key())).on_this_core();
 
     for (i, msg) in [b"".as_slice(), b"BLINCS-128 0x63 KAT", &[0xEEu8; 1025]].iter().enumerate() {
         let opt = test_opt_rand(u8::try_from(i).unwrap());
@@ -395,18 +396,18 @@ fn generate_and_verify_deterministic_kat_vectors() {
         let b = sig.as_bytes();
         let ctr_f = u32::from_le_bytes([b[WIRE_CTR_F_OFF], b[WIRE_CTR_F_OFF + 1], b[WIRE_CTR_F_OFF + 2], b[WIRE_CTR_F_OFF + 3]]);
         let r: [u8; 32] = b[0..32].try_into().unwrap();
-        let k_1 = kv.compress_at(&r, t_k_1());
+        let k_1 = *kv.compress_at(&r, t_k_1()).as_bytes();
         let mu = *convenience::hash_with(Mode::Keyed(&k_1), msg).as_bytes();
         for c in 0..ctr_f {
-            assert!(parse_subset(&kv.compress_at(&mu, t_h_subset(c))).is_none());
+            assert!(parse_subset(kv.compress_at(&mu, t_h_subset(c)).as_bytes()).is_none());
         }
-        let sub = parse_subset(&kv.compress_at(&mu, t_h_subset(ctr_f))).unwrap();
-        let gi = [sub.j, sub.j >> 7, sub.j >> 15];
+        let (sub_j, _) = parse_subset(kv.compress_at(&mu, t_h_subset(ctr_f)).as_bytes()).unwrap();
+        let gi = [sub_j, sub_j >> 7, sub_j >> 15];
         for l in 0..3 {
             let off = WIRE_CTR_W_OFF + 4 * l;
             let ctr_w = u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
             let ckpt: [u8; N] = b[WIRE_CKPTS_OFF + 16 * l..WIRE_CKPTS_OFF + 16 * (l + 1)].try_into().unwrap();
-            let hw = pub_eng.compress_at_n(&ckpt, t_h_wots(u8::try_from(l).unwrap(), gi[l], ctr_w));
+            let hw = compress_at_n(&pub_th, &ckpt, t_h_wots(u8::try_from(l).unwrap(), gi[l], ctr_w));
             assert_eq!(wots_digit_sum(&hw), WOTS_SIGMA);
         }
         let rt_sig = Imprint::try_from(sig.as_ref()).unwrap();
@@ -428,13 +429,6 @@ fn randomness_ratchet_and_sink_overflow_reject_fail_closed() {
 
     let host = Signet::from_seed(&test_seed(9));
     let id = host.id();
-    let dummy_sig = Imprint::from_bytes(&[0u8; IMPRINT_LEN]);
-    let res = id.verify_with(&dummy_sig, |sink| {
-        sink.__set_total_for_test(u64::MAX);
-        sink.update(b"1");
-        Ok::<(), ()>(())
-    });
-    assert_eq!(res, Err(VerifyError::StreamTooLong));
 
     let sig = host.imprint_with_opt_rand(&test_opt_rand(9), b"sink write test");
     assert!(id.verify_with(&sig, |sink| { std::io::Write::write_all(sink, b"sink write test") }).is_ok());
@@ -522,7 +516,7 @@ fn blincs_spec_table5_15_domain_kats_and_table6_5_chunk_kats() {
         want_hex: &'a str,
     }
 
-    let eng = HashEngine::new(k_dom, Dispatch::OnCore);
+    let eng = TreeHasher::new(Mode::Keyed(&k_dom)).on_this_core();
     // Independently computed by pure-Python `reference/blake3.py` (standard BLAKE3 XOF at `64 * t`).
     let dom_cases = [
         DomKat {
@@ -640,7 +634,7 @@ fn blincs_spec_table5_15_domain_kats_and_table6_5_chunk_kats() {
             rdr.fill(&mut xof_out);
             assert_eq!(hex_encode(&xof_out), c.want_hex, "{} 64B XOF KAT mismatch", c.name);
         } else {
-            let full = eng.compress_at(c.input, c.t_got);
+            let full = *eng.compress_at(c.input, c.t_got).as_bytes();
             assert_eq!(hex_encode(&full[..c.out_len]), c.want_hex, "{} KAT mismatch", c.name);
         }
     }
@@ -688,8 +682,8 @@ fn blincs_spec_tables7_8_e2e_kats_and_93_negative_conformance_cases() {
     });
     assert_eq!(compact.id(), id);
 
-    let kv_eng = HashEngine::new(*id.as_bytes(), Dispatch::OnCore);
-    let pub_eng = HashEngine::new(host.pk.pub_key(), Dispatch::OnCore);
+    let kv_eng = TreeHasher::new(Mode::Keyed(id.as_bytes())).on_this_core();
+    let pub_eng = TreeHasher::new(Mode::Keyed(&host.pk.pub_key())).on_this_core();
     let want_sig_b3 = [
         "489b9675949aea3aaa731d006c6d96c32374eb7f5298fe13be4c0659ead89f4f",
         "66478a1b4850d6a7a06ce074997c6f7ccb8efa44608e529ffbd4948d4882946b",
@@ -744,18 +738,18 @@ fn blincs_spec_tables7_8_e2e_kats_and_93_negative_conformance_cases() {
         neg_checked += 1;
 
         let r: [u8; 32] = want_sig[0..32].try_into().unwrap();
-        let k_1 = kv_eng.compress_at(&r, t_k_1());
+        let k_1 = *kv_eng.compress_at(&r, t_k_1()).as_bytes();
         let mu = crate::content::hash_message_slice(&k_1, &msg);
         let ctr_f = u32::from_le_bytes(want_sig[WIRE_CTR_F_OFF..WIRE_CTR_F_OFF + 4].try_into().unwrap());
-        let sub = parse_subset(&kv_eng.compress_at(&mu, t_h_subset(ctr_f))).unwrap();
+        let (sub_j, _) = parse_subset(kv_eng.compress_at(&mu, t_h_subset(ctr_f)).as_bytes()).unwrap();
         let ckpt0: [u8; N] = want_sig[WIRE_CKPTS_OFF..WIRE_CKPTS_OFF + N].try_into().unwrap();
-        let bad_cw = (0..CTR_W_LIMIT).find(|&c| wots_digit_sum(&pub_eng.compress_at_n(&ckpt0, t_h_wots(0, sub.j, c))) != WOTS_SIGMA).unwrap();
+        let bad_cw = (0..CTR_W_LIMIT).find(|&c| wots_digit_sum(&compress_at_n(&pub_eng, &ckpt0, t_h_wots(0, sub_j, c))) != WOTS_SIGMA).unwrap();
         let mut bad = want_sig;
         bad[WIRE_CTR_W_OFF..WIRE_CTR_W_OFF + 4].copy_from_slice(&bad_cw.to_le_bytes());
         assert_eq!(verify_both(&id, &msg, &bad), (Err(InvalidImprint), Err(VerifyError::InvalidImprint)));
         neg_checked += 1;
 
-        let bad_cf = (0..1024u32).find(|&c| parse_subset(&kv_eng.compress_at(&mu, t_h_subset(c))).is_none()).unwrap();
+        let bad_cf = (0..1024u32).find(|&c| parse_subset(kv_eng.compress_at(&mu, t_h_subset(c)).as_bytes()).is_none()).unwrap();
         let mut bad = want_sig;
         bad[WIRE_CTR_F_OFF..WIRE_CTR_F_OFF + 4].copy_from_slice(&bad_cf.to_le_bytes());
         assert_eq!(verify_both(&id, &msg, &bad), (Err(InvalidImprint), Err(VerifyError::InvalidImprint)));

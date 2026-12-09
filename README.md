@@ -2,7 +2,7 @@
 
 **BLINCS-128** (`PID = 0x63`) produces stateless hash-based post-quantum digital signatures in Rust on standard BLAKE3: **32-byte verifying keys** (`vk = K_V`), **6,520-byte signatures**, **zero lookup tables**, and **no signature counters** to synchronize across hosts.
 
-> **Pre-1.0 experimental software (unsupported):** APIs may change before 1.0, and no independent human cryptographic audit has been completed. See [`SECURITY.md`](SECURITY.md) for current boundaries and operational requirements.
+> **Pre-1.0 Candidate (Path to Official):** active Servil Software Factory pre-1.0 candidate; APIs and parameters may still change before 1.0, and no independent human cryptographic audit has been completed. See [`SECURITY.md`](SECURITY.md) for current boundaries and operational requirements.
 
 ## Quick Start
 

@@ -1,8 +1,7 @@
 use crate::ImprintError;
 use crate::params::{PublicKey, SecretKey, ct_eq_32, ensure_init};
-#[cfg(feature = "std")]
-use blake3_servil_core::throughput::TreeHasher;
 use blake3_servil_core::{Mode, convenience};
+pub(crate) use blincs_verify::__internal::hash_message_slice;
 use core::fmt;
 #[cfg(feature = "std")]
 use std::io::{self, ErrorKind, Write};
@@ -105,23 +104,6 @@ impl Write for Sink<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
-    }
-}
-
-/// Hash a raw message slice `M` directly under 32-byte key `key` (`H_SALT` or `H_MSG`, `BLINCS_SPEC.tex` §2).
-pub(crate) fn hash_message_slice(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
-    ensure_init();
-    #[cfg(feature = "std")]
-    {
-        if message.len() <= SMALL_SLICE_LIMIT {
-            *TreeHasher::new(Mode::Keyed(key)).on_this_core().hash(message).as_bytes()
-        } else {
-            *TreeHasher::new(Mode::Keyed(key)).hash(message).as_bytes()
-        }
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        *convenience::hash_with(Mode::Keyed(key), message).as_bytes()
     }
 }
 

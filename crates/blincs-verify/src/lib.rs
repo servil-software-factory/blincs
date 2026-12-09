@@ -30,115 +30,196 @@ pub const SIGNET_ID_LEN: usize = 32;
 /// Byte length of a `BLINCS-128` (`PID = 0x63`) wire signature (`6,520` bytes).
 pub const IMPRINT_LEN: usize = 6_520;
 
-const N: usize = 16;
-const PK_SEED_LEN: usize = 24;
-const SALT_LEN: usize = 32;
-const PUB_KEY_LABEL: &[u8; 7] = b"BLINCS\0";
+/// Internal shared `BLINCS-128` (`PID = 0x63`) protocol primitives consumed by the sibling
+/// `blincs` signing crate (not part of the stable public API of `blincs-verify`).
+#[doc(hidden)]
+pub mod __internal {
+    use super::{PID, TreeHasher};
+    use blake3_servil_core::{Mode, initialize};
 
-const HT_LAYERS: usize = 3;
-const H_L0: usize = 7;
-const H_L1: usize = 8;
-const H_L2: usize = 16;
-const TOP_LOW_H: usize = 8;
-const HYPER_BITS: usize = H_L0 + H_L1 + H_L2;
-const HYPER_MASK: u32 = (1u32 << HYPER_BITS) - 1;
+    pub const N: usize = 16;
+    pub const PK_SEED_LEN: usize = 24;
+    pub const SALT_LEN: usize = 32;
+    pub const PUB_KEY_LABEL: &[u8; 7] = b"BLINCS\0";
 
-const WOTS_STEPS: u8 = 3;
-const WOTS_LEN: usize = 64;
-const WOTS_SIGMA: u16 = 72;
-const CTR_W_LIMIT: u32 = 1u32 << 21;
+    pub const HT_LAYERS: usize = 3;
+    pub const H_L0: usize = 7;
+    pub const H_L1: usize = 8;
+    pub const H_L2: usize = 16;
+    pub const TOP_LOW_H: usize = 8;
+    pub const HYPER_BITS: usize = H_L0 + H_L1 + H_L2;
+    pub const HYPER_MASK: u32 = (1u32 << HYPER_BITS) - 1;
 
-const FORS_K: usize = 16;
-const FORS_A: usize = 10;
-const FORS_T: usize = 1 << FORS_A;
-const FORS_MASK: u16 = (1u16 << FORS_A) - 1;
-const GRIND_F_MASK: u16 = (1u16 << 8) - 1;
+    pub const WOTS_STEPS: u8 = 3;
+    pub const WOTS_LEN: usize = 64;
+    pub const WOTS_SIGMA: u16 = 72;
+    pub const CTR_W_LIMIT: u32 = 1u32 << 21;
 
-const CKPT_COUNT: usize = 4;
-const WAVE_LANES: [usize; FORS_A] = [20, 20, 20, 20, 20, 20, 20, 19, 16, 16];
+    pub const FORS_K: usize = 16;
+    pub const FORS_A: usize = 10;
+    pub const FORS_T: usize = 1 << FORS_A;
+    pub const FORS_MASK: u16 = (1u16 << FORS_A) - 1;
+    pub const GRIND_F_MASK: u16 = (1u16 << 8) - 1;
 
-const WIRE_SALT_OFF: usize = 0;
-const WIRE_PK_SEED_OFF: usize = 32;
-const WIRE_CTR_F_OFF: usize = 56;
-const WIRE_CTR_W_OFF: usize = 60;
-const WIRE_CKPTS_OFF: usize = 72;
-const WIRE_FORS_LEAVES_OFF: usize = 136;
-const WIRE_WOTS_OFF: usize = 392;
-const WIRE_MERKLE_OFF: usize = 3_464;
-const HEADER_LEN: usize = WIRE_FORS_LEAVES_OFF; // 136 B
+    pub const CKPT_COUNT: usize = 4;
+    pub const WAVE_LANES: [usize; FORS_A] = [20, 20, 20, 20, 20, 20, 20, 19, 16, 16];
 
-const DOM_K_V: u64 = 0x1;
-const DOM_K_1: u64 = 0x2;
-const DOM_H_SUBSET: u64 = 0x3;
-const DOM_FORS_LEAF: u64 = 0x5;
-const DOM_FORS_NODE: u64 = 0x6;
-const DOM_H_COMMIT: u64 = 0x7;
-const DOM_WOTS_CHAIN: u64 = 0x9;
-const DOM_WOTS_OTK: u64 = 0xA;
-const DOM_HT_NODE: u64 = 0xB;
-const DOM_H_WOTS: u64 = 0xC;
-const PID_SHIFTED: u64 = (PID as u64) << 46;
+    pub const WIRE_SALT_OFF: usize = 0;
+    pub const WIRE_PK_SEED_OFF: usize = 32;
+    pub const WIRE_CTR_F_OFF: usize = 56;
+    pub const WIRE_CTR_W_OFF: usize = 60;
+    pub const WIRE_CKPTS_OFF: usize = 72;
+    pub const WIRE_FORS_LEAVES_OFF: usize = 136;
+    pub const WIRE_WOTS_OFF: usize = 392;
+    pub const WIRE_MERKLE_OFF: usize = 3_464;
+    pub const HEADER_LEN: usize = WIRE_FORS_LEAVES_OFF; // 136 B
 
-#[inline]
-const fn t_k_v() -> u64 {
-    (DOM_K_V << 54) | PID_SHIFTED
-}
-#[inline]
-const fn t_k_1() -> u64 {
-    (DOM_K_1 << 54) | PID_SHIFTED
-}
-#[inline]
-const fn t_h_subset(ctr_f: u32) -> u64 {
-    (DOM_H_SUBSET << 54) | PID_SHIFTED | (ctr_f as u64)
-}
-#[inline]
-const fn t_fors_leaf(j: u32, leaf: u16) -> u64 {
-    (DOM_FORS_LEAF << 54) | ((j as u64) << 14) | (leaf as u64)
-}
-#[inline]
-const fn t_fors_node(j: u32, h: u8, u: u16) -> u64 {
-    (DOM_FORS_NODE << 54) | ((j as u64) << 17) | ((h as u64) << 13) | (u as u64)
-}
-#[inline]
-const fn t_h_commit(j: u32, lvl: u8, q: u8) -> u64 {
-    (DOM_H_COMMIT << 54) | ((j as u64) << 4) | ((lvl as u64) << 2) | (q as u64)
-}
-#[inline]
-const fn t_wots_chain(layer: u8, gi: u32, c: u8, step: u8) -> u64 {
-    (DOM_WOTS_CHAIN << 54) | ((layer as u64) << 39) | ((gi as u64) << 8) | ((c as u64) << 2) | (step as u64)
-}
-#[inline]
-const fn t_wots_otk(layer: u8, gi: u32, lvl: u8, q: u8) -> u64 {
-    (DOM_WOTS_OTK << 54) | ((layer as u64) << 37) | ((gi as u64) << 6) | ((lvl as u64) << 4) | (q as u64)
-}
-#[inline]
-const fn t_ht_node(layer: u8, tree: u32, h: u8, u: u16) -> u64 {
-    (DOM_HT_NODE << 54) | ((layer as u64) << 44) | ((tree as u64) << 20) | ((h as u64) << 15) | (u as u64)
-}
-#[inline]
-const fn t_h_wots(layer: u8, gi: u32, ctr_w: u32) -> u64 {
-    (DOM_H_WOTS << 54) | ((layer as u64) << 52) | ((gi as u64) << 21) | (ctr_w as u64)
-}
+    pub const DOM_K_V: u64 = 0x1;
+    pub const DOM_K_1: u64 = 0x2;
+    pub const DOM_H_SUBSET: u64 = 0x3;
+    pub const DOM_FORS_LEAF: u64 = 0x5;
+    pub const DOM_FORS_NODE: u64 = 0x6;
+    pub const DOM_H_COMMIT: u64 = 0x7;
+    pub const DOM_WOTS_CHAIN: u64 = 0x9;
+    pub const DOM_WOTS_OTK: u64 = 0xA;
+    pub const DOM_HT_NODE: u64 = 0xB;
+    pub const DOM_H_WOTS: u64 = 0xC;
+    pub const PID_SHIFTED: u64 = (PID as u64) << 46;
 
-#[inline]
-fn hash_message_slice(k_1: &[u8; 32], message: &[u8]) -> [u8; 32] {
-    if message.len() <= 64 {
-        *TreeHasher::new(Mode::Keyed(k_1)).on_this_core().compress_at(message, 0).as_bytes()
-    } else if message.len() <= 16_384 {
-        *TreeHasher::new(Mode::Keyed(k_1)).on_this_core().hash(message).as_bytes()
-    } else {
-        *TreeHasher::new(Mode::Keyed(k_1)).hash(message).as_bytes()
+    #[inline]
+    pub const fn t_k_v() -> u64 {
+        (DOM_K_V << 54) | PID_SHIFTED
+    }
+    #[inline]
+    pub const fn t_k_1() -> u64 {
+        (DOM_K_1 << 54) | PID_SHIFTED
+    }
+    #[inline]
+    pub const fn t_h_subset(ctr_f: u32) -> u64 {
+        (DOM_H_SUBSET << 54) | PID_SHIFTED | (ctr_f as u64)
+    }
+    #[inline]
+    pub const fn t_fors_leaf(j: u32, leaf: u16) -> u64 {
+        (DOM_FORS_LEAF << 54) | ((j as u64) << 14) | (leaf as u64)
+    }
+    #[inline]
+    pub const fn t_fors_node(j: u32, h: u8, u: u16) -> u64 {
+        (DOM_FORS_NODE << 54) | ((j as u64) << 17) | ((h as u64) << 13) | (u as u64)
+    }
+    #[inline]
+    pub const fn t_h_commit(j: u32, lvl: u8, q: u8) -> u64 {
+        (DOM_H_COMMIT << 54) | ((j as u64) << 4) | ((lvl as u64) << 2) | (q as u64)
+    }
+    #[inline]
+    pub const fn t_wots_chain(layer: u8, gi: u32, c: u8, step: u8) -> u64 {
+        (DOM_WOTS_CHAIN << 54) | ((layer as u64) << 39) | ((gi as u64) << 8) | ((c as u64) << 2) | (step as u64)
+    }
+    #[inline]
+    pub const fn t_wots_otk(layer: u8, gi: u32, lvl: u8, q: u8) -> u64 {
+        (DOM_WOTS_OTK << 54) | ((layer as u64) << 37) | ((gi as u64) << 6) | ((lvl as u64) << 4) | (q as u64)
+    }
+    #[inline]
+    pub const fn t_ht_node(layer: u8, tree: u32, h: u8, u: u16) -> u64 {
+        (DOM_HT_NODE << 54) | ((layer as u64) << 44) | ((tree as u64) << 20) | ((h as u64) << 15) | (u as u64)
+    }
+    #[inline]
+    pub const fn t_h_wots(layer: u8, gi: u32, ctr_w: u32) -> u64 {
+        (DOM_H_WOTS << 54) | ((layer as u64) << 52) | ((gi as u64) << 21) | (ctr_w as u64)
+    }
+
+    #[inline]
+    pub fn compress_at_n(th: &TreeHasher, input: &[u8], counter: u64) -> [u8; N] {
+        let full = *th.compress_at(input, counter).as_bytes();
+        let mut out = [0u8; N];
+        out.copy_from_slice(&full[..N]);
+        out
+    }
+
+    #[inline]
+    pub fn hash_message_slice(k_1: &[u8; 32], message: &[u8]) -> [u8; 32] {
+        initialize();
+        if message.len() <= 64 {
+            *TreeHasher::new(Mode::Keyed(k_1)).on_this_core().compress_at(message, 0).as_bytes()
+        } else if message.len() <= 16_384 {
+            *TreeHasher::new(Mode::Keyed(k_1)).on_this_core().hash(message).as_bytes()
+        } else {
+            *TreeHasher::new(Mode::Keyed(k_1)).hash(message).as_bytes()
+        }
+    }
+
+    #[inline]
+    pub fn expand_pub_key(pk_seed: &[u8]) -> [u8; 32] {
+        let mut key = [0u8; 32];
+        key[..PK_SEED_LEN].copy_from_slice(pk_seed);
+        key[PK_SEED_LEN..31].copy_from_slice(PUB_KEY_LABEL);
+        key[31] = PID;
+        key
+    }
+
+    #[inline]
+    pub fn parse_subset(x0: &[u8; 32]) -> Option<(u32, [u16; FORS_K])> {
+        if (u16::from(x0[4]) & GRIND_F_MASK) != 0 {
+            return None;
+        }
+        let j = u32::from_le_bytes([x0[0], x0[1], x0[2], x0[3]]) & HYPER_MASK;
+        let mask = u64::from(FORS_MASK);
+        let mut fors_idx = [0u16; FORS_K];
+        for g in 0..4 {
+            let o = 12 + g * 5;
+            let v = u64::from(x0[o]) | (u64::from(x0[o + 1]) << 8) | (u64::from(x0[o + 2]) << 16) | (u64::from(x0[o + 3]) << 24) | (u64::from(x0[o + 4]) << 32);
+            fors_idx[4 * g] = u16::try_from(v & mask).expect("masked <= FORS_MASK");
+            fors_idx[4 * g + 1] = u16::try_from((v >> 10) & mask).expect("masked <= FORS_MASK");
+            fors_idx[4 * g + 2] = u16::try_from((v >> 20) & mask).expect("masked <= FORS_MASK");
+            fors_idx[4 * g + 3] = u16::try_from((v >> 30) & mask).expect("masked <= FORS_MASK");
+        }
+        Some((j, fors_idx))
+    }
+
+    #[inline]
+    pub fn ht_coords(j: u32) -> ([u32; HT_LAYERS], [u32; HT_LAYERS], [u16; HT_LAYERS]) {
+        let gi0 = j;
+        let tree0 = gi0 >> H_L0;
+        let leaf0 = u16::try_from(gi0 & ((1 << H_L0) - 1)).expect("leaf0 < 128");
+        let gi1 = tree0;
+        let tree1 = gi1 >> H_L1;
+        let leaf1 = u16::try_from(gi1 & ((1 << H_L1) - 1)).expect("leaf1 < 256");
+        let gi2 = tree1;
+        let leaf2 = u16::try_from(gi2 & ((1 << H_L2) - 1)).expect("leaf2 < 65536");
+        ([gi0, gi1, gi2], [tree0, tree1, 0], [leaf0, leaf1, leaf2])
+    }
+
+    #[inline]
+    pub fn wots_digit_sum(hash16: &[u8; N]) -> u16 {
+        let lo = u64::from_le_bytes([hash16[0], hash16[1], hash16[2], hash16[3], hash16[4], hash16[5], hash16[6], hash16[7]]);
+        let hi = u64::from_le_bytes([hash16[8], hash16[9], hash16[10], hash16[11], hash16[12], hash16[13], hash16[14], hash16[15]]);
+        let sum = lo.count_ones() + hi.count_ones() + (lo & 0xAAAA_AAAA_AAAA_AAAA).count_ones() + (hi & 0xAAAA_AAAA_AAAA_AAAA).count_ones();
+        u16::try_from(sum).expect("sum of 64 base-4 digits <= 192")
+    }
+
+    #[inline]
+    pub fn unpack_wots_digits(hash16: &[u8; N]) -> [u8; WOTS_LEN] {
+        let mut digits = [0u8; WOTS_LEN];
+        for (byte_idx, &b) in hash16.iter().enumerate() {
+            digits[4 * byte_idx] = b & 3;
+            digits[4 * byte_idx + 1] = (b >> 2) & 3;
+            digits[4 * byte_idx + 2] = (b >> 4) & 3;
+            digits[4 * byte_idx + 3] = (b >> 6) & 3;
+        }
+        digits
+    }
+
+    #[inline]
+    pub fn fold_h_commit(pub_th: &TreeHasher, j: u32, roots: &[[u8; N]; FORS_K]) -> [u8; N] {
+        let (blk0, rem0) = roots.as_flattened().as_chunks::<64>();
+        assert!(rem0.is_empty());
+        let ctr0 = [t_h_commit(j, 0, 0), t_h_commit(j, 0, 1), t_h_commit(j, 0, 2), t_h_commit(j, 0, 3)];
+        let mut mid = [[0u8; N]; 4];
+        pub_th.compress_many_at_trunc16(blk0, &ctr0, &mut mid);
+        compress_at_n(pub_th, mid.as_flattened(), t_h_commit(j, 1, 0))
     }
 }
 
-#[inline]
-fn expand_pub_key(pk_seed: &[u8]) -> [u8; 32] {
-    let mut key = [0u8; 32];
-    key[..PK_SEED_LEN].copy_from_slice(pk_seed);
-    key[PK_SEED_LEN..31].copy_from_slice(PUB_KEY_LABEL);
-    key[31] = PID;
-    key
-}
+use __internal::*;
 
 /// Error returned when a signature does not verify under a [`SignetId`] and message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,8 +278,8 @@ impl<'a> VerifySink<'a> {
         let _ = self.push(bytes);
     }
 
-    #[doc(hidden)]
-    pub fn __set_total_for_test(&mut self, total: u64) {
+    #[cfg(test)]
+    fn set_total_for_test(&mut self, total: u64) {
         self.total_bytes = total;
     }
 }
@@ -217,14 +298,14 @@ impl std::io::Write for VerifySink<'_> {
     }
 }
 
-/// Error returned by [`SignetId::verify_with`].
+/// Error returned by [`SignetId::verify_with`] and [`SignetId::verify_streaming`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyError<E> {
     /// The signature failed cryptographic verification.
     InvalidImprint,
     /// The streamed message exceeded `u64::MAX` bytes.
     StreamTooLong,
-    /// The caller's message producer returned an error.
+    /// The caller's message producer or forward signature reader returned an error.
     Producer(E),
 }
 
@@ -233,7 +314,7 @@ impl<E: fmt::Display> fmt::Display for VerifyError<E> {
         match self {
             Self::InvalidImprint => f.write_str("invalid BLINCS-128 imprint"),
             Self::StreamTooLong => f.write_str("streamed message exceeds u64::MAX bytes"),
-            Self::Producer(e) => write!(f, "message producer failed: {e}"),
+            Self::Producer(e) => write!(f, "signature/message producer failed: {e}"),
         }
     }
 }
@@ -242,36 +323,6 @@ impl<E: Error + 'static> Error for VerifyError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Producer(e) => Some(e),
-            Self::InvalidImprint | Self::StreamTooLong => None,
-        }
-    }
-}
-
-/// Error returned by [`SignetId::verify_streaming`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StreamVerifyError<E> {
-    /// The signature failed cryptographic verification.
-    InvalidImprint,
-    /// The streamed message exceeded `u64::MAX` bytes.
-    StreamTooLong,
-    /// The caller's forward signature reader or message producer returned an error.
-    Reader(E),
-}
-
-impl<E: fmt::Display> fmt::Display for StreamVerifyError<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidImprint => f.write_str("invalid BLINCS-128 imprint"),
-            Self::StreamTooLong => f.write_str("streamed message exceeds u64::MAX bytes"),
-            Self::Reader(e) => write!(f, "signature/message reader failed: {e}"),
-        }
-    }
-}
-
-impl<E: Error + 'static> Error for StreamVerifyError<E> {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Reader(e) => Some(e),
             Self::InvalidImprint | Self::StreamTooLong => None,
         }
     }
@@ -351,19 +402,19 @@ impl SignetId {
     ///
     /// **Early return on invalid input:** fail-fast checks (`ctr_w >= 2^21` before invoking
     /// `feed_message`, `parse_subset`, and WOTS+C digit sum `!= 72`) may return
-    /// `Err(StreamVerifyError::InvalidImprint)` after reading only `136 B` or `392 B` without
+    /// `Err(VerifyError::InvalidImprint)` after reading only `136 B` or `392 B` without
     /// consuming all `6,520` bytes. Framed transport callers should drain or close the stream on
     /// error.
     pub fn verify_streaming<E>(
         &self,
         mut read_exact: impl FnMut(&mut [u8]) -> Result<(), E>,
         feed_message: impl for<'s> FnOnce(&mut VerifySink<'s>) -> Result<(), E>,
-    ) -> Result<(), StreamVerifyError<E>> {
+    ) -> Result<(), VerifyError<E>> {
         // 1. Read 136 B header [R(32) | pk_seed(24) | ctr_f(4) | ctr_w(12) | ckpts(64)].
         let mut hdr = [0u8; HEADER_LEN];
-        read_exact(&mut hdr).map_err(StreamVerifyError::Reader)?;
+        read_exact(&mut hdr).map_err(VerifyError::Producer)?;
         let Some(ctr_w) = parse_ctr_w(&hdr) else {
-            return Err(StreamVerifyError::InvalidImprint);
+            return Err(VerifyError::InvalidImprint);
         };
         let mut r = [0u8; SALT_LEN];
         r.copy_from_slice(&hdr[WIRE_SALT_OFF..WIRE_SALT_OFF + SALT_LEN]);
@@ -372,16 +423,16 @@ impl SignetId {
         let k_1 = *kv_th.compress_at(&r, t_k_1()).as_bytes();
         let mut msg_hasher = convenience::Hasher::new(Mode::Keyed(&k_1), None);
         let mut msg_sink = VerifySink::new(&mut msg_hasher);
-        feed_message(&mut msg_sink).map_err(StreamVerifyError::Reader)?;
+        feed_message(&mut msg_sink).map_err(VerifyError::Producer)?;
         if msg_sink.overflowed {
-            return Err(StreamVerifyError::StreamTooLong);
+            return Err(VerifyError::StreamTooLong);
         }
         let mu = *msg_hasher.finalize().as_bytes();
 
         let ctr_f = u32::from_le_bytes([hdr[WIRE_CTR_F_OFF], hdr[WIRE_CTR_F_OFF + 1], hdr[WIRE_CTR_F_OFF + 2], hdr[WIRE_CTR_F_OFF + 3]]);
         let x0 = *kv_th.compress_at(&mu, t_h_subset(ctr_f)).as_bytes();
         let Some((j, fors_idx)) = parse_subset(&x0) else {
-            return Err(StreamVerifyError::InvalidImprint);
+            return Err(VerifyError::InvalidImprint);
         };
         let (gi, tree, leaf) = ht_coords(j);
 
@@ -402,7 +453,7 @@ impl SignetId {
         for l in 0..HT_LAYERS {
             let l_u8 = u8::try_from(l).expect("l < 3");
             if wots_digit_sum(&hwots_digests[l]) != WOTS_SIGMA {
-                return Err(StreamVerifyError::InvalidImprint);
+                return Err(VerifyError::InvalidImprint);
             }
             let digits = unpack_wots_digits(&hwots_digests[l]);
             ht_leaves[l] = stream_wots_layer(&pub_th, l_u8, gi[l], &digits, &mut read_exact)?;
@@ -418,7 +469,7 @@ impl SignetId {
         if ct_eq_4_nodes_and_vk(&[computed_val0, cur_l0, cur_l1, cur_l2_lo], &ckpts, &computed_vk, &self.bytes) {
             Ok(())
         } else {
-            Err(StreamVerifyError::InvalidImprint)
+            Err(VerifyError::InvalidImprint)
         }
     }
 
@@ -487,9 +538,9 @@ fn stream_phase1_fors_hwots<E>(
     ctr_w: &[u32; HT_LAYERS],
     ckpts: &[[u8; N]; CKPT_COUNT],
     read_exact: &mut impl FnMut(&mut [u8]) -> Result<(), E>,
-) -> Result<StreamPhase1Out, StreamVerifyError<E>> {
+) -> Result<StreamPhase1Out, VerifyError<E>> {
     let mut p1_in = [[0u8; N]; 19];
-    read_exact(p1_in[..FORS_K].as_flattened_mut()).map_err(StreamVerifyError::Reader)?;
+    read_exact(p1_in[..FORS_K].as_flattened_mut()).map_err(VerifyError::Producer)?;
     let mut p1_ctr = [0u64; 19];
     for m in 0..FORS_K {
         let fl = u16::try_from(m * FORS_T + usize::from(fors_idx[m])).expect("leaf < 16384");
@@ -516,7 +567,7 @@ fn stream_wots_layer<E>(
     gi: u32,
     digits: &[u8; WOTS_LEN],
     read_exact: &mut impl FnMut(&mut [u8]) -> Result<(), E>,
-) -> Result<[u8; N], StreamVerifyError<E>> {
+) -> Result<[u8; N], VerifyError<E>> {
     let mut mid16 = [[0u8; N]; 16];
     let mut grp_buf = [[0u8; N]; 16];
     let mut step_in = [[0u8; N]; 16];
@@ -527,7 +578,7 @@ fn stream_wots_layer<E>(
     for chunk in 0..4 {
         let q_base = chunk * 4;
         let c_base = chunk * 16;
-        read_exact(grp_buf.as_flattened_mut()).map_err(StreamVerifyError::Reader)?;
+        read_exact(grp_buf.as_flattened_mut()).map_err(VerifyError::Producer)?;
         for step in 0..WOTS_STEPS {
             let min_d = WOTS_STEPS - step;
             let mut cnt = 0usize;
@@ -581,7 +632,7 @@ fn stream_merkle_waves<E>(
     ht_leaves: &[[u8; N]; HT_LAYERS],
     ckpt_top_mid: &[u8; N],
     read_exact: &mut impl FnMut(&mut [u8]) -> Result<(), E>,
-) -> Result<[[u8; N]; 4], StreamVerifyError<E>> {
+) -> Result<[[u8; N]; 4], VerifyError<E>> {
     let mut cur = [[0u8; N]; 20];
     cur[..FORS_K].copy_from_slice(cur_fors);
     cur[16] = ht_leaves[0];
@@ -599,7 +650,7 @@ fn stream_merkle_waves<E>(
     let mut cur_l2_hi = [0u8; N];
 
     for (w, &lanes) in WAVE_LANES.iter().enumerate() {
-        read_exact(sib_row[..lanes].as_flattened_mut()).map_err(StreamVerifyError::Reader)?;
+        read_exact(sib_row[..lanes].as_flattened_mut()).map_err(VerifyError::Producer)?;
         let h_u8 = u8::try_from(w + 1).expect("w + 1 <= 10");
         let shift_m = FORS_A - 1 - w;
         for m in 0..FORS_K {
@@ -1020,71 +1071,6 @@ fn order_pair(dst: &mut [u8; 32], cur: &[u8; N], sib: &[u8; N], is_right: bool) 
     }
 }
 
-#[inline]
-fn parse_subset(x0: &[u8; 32]) -> Option<(u32, [u16; FORS_K])> {
-    if (u16::from(x0[4]) & GRIND_F_MASK) != 0 {
-        return None;
-    }
-    let j = u32::from_le_bytes([x0[0], x0[1], x0[2], x0[3]]) & HYPER_MASK;
-    let mask = u64::from(FORS_MASK);
-    let mut fors_idx = [0u16; FORS_K];
-    for g in 0..4 {
-        let o = 12 + g * 5;
-        let v = u64::from(x0[o]) | (u64::from(x0[o + 1]) << 8) | (u64::from(x0[o + 2]) << 16) | (u64::from(x0[o + 3]) << 24) | (u64::from(x0[o + 4]) << 32);
-        fors_idx[4 * g] = u16::try_from(v & mask).expect("masked <= FORS_MASK");
-        fors_idx[4 * g + 1] = u16::try_from((v >> 10) & mask).expect("masked <= FORS_MASK");
-        fors_idx[4 * g + 2] = u16::try_from((v >> 20) & mask).expect("masked <= FORS_MASK");
-        fors_idx[4 * g + 3] = u16::try_from((v >> 30) & mask).expect("masked <= FORS_MASK");
-    }
-    Some((j, fors_idx))
-}
-
-#[inline]
-fn ht_coords(j: u32) -> ([u32; HT_LAYERS], [u32; HT_LAYERS], [u16; HT_LAYERS]) {
-    let gi0 = j;
-    let tree0 = gi0 >> H_L0;
-    let leaf0 = u16::try_from(gi0 & ((1 << H_L0) - 1)).expect("leaf0 < 128");
-    let gi1 = tree0;
-    let tree1 = gi1 >> H_L1;
-    let leaf1 = u16::try_from(gi1 & ((1 << H_L1) - 1)).expect("leaf1 < 256");
-    let gi2 = tree1;
-    let leaf2 = u16::try_from(gi2 & ((1 << H_L2) - 1)).expect("leaf2 < 65536");
-    ([gi0, gi1, gi2], [tree0, tree1, 0], [leaf0, leaf1, leaf2])
-}
-
-#[inline]
-fn wots_digit_sum(hash16: &[u8; N]) -> u16 {
-    let lo = u64::from_le_bytes([hash16[0], hash16[1], hash16[2], hash16[3], hash16[4], hash16[5], hash16[6], hash16[7]]);
-    let hi = u64::from_le_bytes([hash16[8], hash16[9], hash16[10], hash16[11], hash16[12], hash16[13], hash16[14], hash16[15]]);
-    let sum = lo.count_ones() + hi.count_ones() + (lo & 0xAAAA_AAAA_AAAA_AAAA).count_ones() + (hi & 0xAAAA_AAAA_AAAA_AAAA).count_ones();
-    u16::try_from(sum).expect("sum of 64 base-4 digits <= 192")
-}
-
-#[inline]
-fn unpack_wots_digits(hash16: &[u8; N]) -> [u8; WOTS_LEN] {
-    let mut digits = [0u8; WOTS_LEN];
-    for (byte_idx, &b) in hash16.iter().enumerate() {
-        digits[4 * byte_idx] = b & 3;
-        digits[4 * byte_idx + 1] = (b >> 2) & 3;
-        digits[4 * byte_idx + 2] = (b >> 4) & 3;
-        digits[4 * byte_idx + 3] = (b >> 6) & 3;
-    }
-    digits
-}
-
-#[inline]
-fn fold_h_commit(pub_th: &TreeHasher, j: u32, roots: &[[u8; N]; FORS_K]) -> [u8; N] {
-    let (blk0, rem0) = roots.as_flattened().as_chunks::<64>();
-    assert!(rem0.is_empty());
-    let ctr0 = [t_h_commit(j, 0, 0), t_h_commit(j, 0, 1), t_h_commit(j, 0, 2), t_h_commit(j, 0, 3)];
-    let mut mid = [[0u8; N]; 4];
-    pub_th.compress_many_at_trunc16(blk0, &ctr0, &mut mid);
-    let full = *pub_th.compress_at(mid.as_flattened(), t_h_commit(j, 1, 0)).as_bytes();
-    let mut out = [0u8; N];
-    out.copy_from_slice(&full[..N]);
-    out
-}
-
 /// Constant-time equality over four 16-byte checkpoints and the 32-byte verifying key `vk = K_V`
 /// via `blake3-servil-core`'s branchless `Hash::eq` (three non-short-circuiting 32-byte comparisons).
 #[inline]
@@ -1130,5 +1116,17 @@ mod arm_parity_tests {
         let wide = verify_wots_slice(&pub_th, &gi, &digits, &sig);
         let arm = verify_wots_slice_low_stack(&pub_th, &gi, &digits, &sig);
         assert_eq!(arm, wide, "ARM low-stack WOTS verifier diverged from wide ping-pong path");
+    }
+
+    #[test]
+    fn verify_sink_overflow_returns_stream_too_long() {
+        let id = SignetId::from_bytes(&[0x42u8; SIGNET_ID_LEN]);
+        let dummy_sig = [0u8; IMPRINT_LEN];
+        let res = id.verify_with(&dummy_sig, |sink| {
+            sink.set_total_for_test(u64::MAX);
+            sink.update(b"1");
+            Ok::<(), ()>(())
+        });
+        assert_eq!(res, Err(VerifyError::StreamTooLong));
     }
 }

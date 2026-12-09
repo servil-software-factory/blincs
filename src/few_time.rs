@@ -11,8 +11,9 @@
 //! Embedded `#![no_std]` signing (`fors_sign_compact`) streams 4 leaves (= 1 exact `64 B` XOF
 //! block, native 4-lane Cortex-M55 MVE alignment) at a time through a `10`-node Merkle stack.
 
-use crate::engine::{Dispatch, HashEngine};
-use crate::params::{FORS_A, FORS_K, FORS_T, IMPRINT_LEN, N, PublicKey, SecretKey, WAVE_OFFS, WIRE_FORS_LEAVES_OFF, t_fors_leaf, t_fors_node, t_h_commit};
+use crate::params::{
+    FORS_A, FORS_K, FORS_T, IMPRINT_LEN, N, PublicKey, SecretKey, WAVE_OFFS, WIRE_FORS_LEAVES_OFF, compress_at_n, fold_h_commit, t_fors_leaf, t_fors_node,
+};
 #[cfg(feature = "std")]
 use std::cell::RefCell;
 
@@ -21,17 +22,6 @@ pub(crate) struct ForsSigned {
     pub(crate) val0: [u8; N],
     pub(crate) raw_leaves: [[u8; N]; FORS_K],
     pub(crate) sibs: [[[u8; N]; FORS_A]; FORS_K],
-}
-
-/// 4-ary `h_commit`: fold the 16 FORS tree roots (`16 -> 4 -> 1`) into `val_0` (5 single-block compressions).
-#[inline]
-pub(crate) fn fold_h_commit(pub_eng: &HashEngine, j: u32, roots: &[[u8; N]; FORS_K]) -> [u8; N] {
-    let (blk0, rem0) = roots.as_flattened().as_chunks::<64>();
-    assert!(rem0.is_empty());
-    let ctr0 = [t_h_commit(j, 0, 0), t_h_commit(j, 0, 1), t_h_commit(j, 0, 2), t_h_commit(j, 0, 3)];
-    let mut mid4 = [[0u8; N]; 4];
-    pub_eng.compress_many_64(blk0, &ctr0, &mut mid4);
-    pub_eng.compress_at_n(mid4.as_flattened(), t_h_commit(j, 1, 0))
 }
 
 #[cfg(all(feature = "std", target_os = "macos"))]
@@ -74,8 +64,8 @@ impl ForsScratch {
 /// zero-counter strided leaf hashing, and ping-pong sequential-counter Merkle reductions.
 #[cfg(feature = "std")]
 pub(crate) fn fors_sign_host(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &[u16; FORS_K]) -> ForsSigned {
-    let pub_bulk = pk.engine(Dispatch::Bulk);
-    let pub_oc = pk.engine(Dispatch::OnCore);
+    let pub_bulk = pk.pub_bulk();
+    let pub_oc = pk.pub_on_core();
 
     let mut raw_leaves = [[0u8; N]; FORS_K];
     let mut sibs = [[[0u8; N]; FORS_A]; FORS_K];
@@ -88,7 +78,7 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &
             for m in 0..FORS_K {
                 raw_leaves[m] = sc.raw[m * FORS_T + usize::from(fors_idx[m])];
             }
-            pub_bulk.compress_chains_16_strided(&sc.raw, t_fors_leaf(j, 0), 1, 1, &mut sc.cur);
+            pub_bulk.compress_chains_16_strided_trunc16(&sc.raw, t_fors_leaf(j, 0), 1, 1, &mut sc.cur);
 
             let mut stride = FORS_T;
             let mut in_cur = true;
@@ -103,14 +93,14 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &
                     }
                     let (pairs, rem) = sc.cur[..FORS_K * stride].as_flattened().as_chunks::<32>();
                     assert!(rem.is_empty());
-                    eng.compress_many_32_seq(pairs, t_fors_node(j, h_u8, 0), &mut sc.next[..tot]);
+                    eng.compress_many_32_sequential_trunc16(pairs, t_fors_node(j, h_u8, 0), &mut sc.next[..tot]);
                 } else {
                     for (m, sib_row) in sibs.iter_mut().enumerate() {
                         sib_row[h] = sc.next[m * stride + ((usize::from(fors_idx[m]) >> h) ^ 1)];
                     }
                     let (pairs, rem) = sc.next[..FORS_K * stride].as_flattened().as_chunks::<32>();
                     assert!(rem.is_empty());
-                    eng.compress_many_32_seq(pairs, t_fors_node(j, h_u8, 0), &mut sc.cur[..tot]);
+                    eng.compress_many_32_sequential_trunc16(pairs, t_fors_node(j, h_u8, 0), &mut sc.cur[..tot]);
                 }
                 in_cur = !in_cur;
                 stride = np_tree;
@@ -133,7 +123,7 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &
                 for tm in 0..HOST_FORS_TILE_TREES {
                     raw_leaves[m0 + tm] = sc.raw[tm * FORS_T + usize::from(fors_idx[m0 + tm])];
                 }
-                pub_bulk.compress_chains_16_strided(&sc.raw, t_fors_leaf(j, leaf_base_u16), 1, 1, &mut sc.cur);
+                pub_bulk.compress_chains_16_strided_trunc16(&sc.raw, t_fors_leaf(j, leaf_base_u16), 1, 1, &mut sc.cur);
 
                 let mut stride = FORS_T;
                 let mut in_cur = true;
@@ -149,14 +139,14 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &
                         }
                         let (pairs, rem) = sc.cur[..HOST_FORS_TILE_TREES * stride].as_flattened().as_chunks::<32>();
                         assert!(rem.is_empty());
-                        eng.compress_many_32_seq(pairs, t_fors_node(j, h_u8, u_start), &mut sc.next[..tot]);
+                        eng.compress_many_32_sequential_trunc16(pairs, t_fors_node(j, h_u8, u_start), &mut sc.next[..tot]);
                     } else {
                         for (tm, sib_row) in sibs[m0..m0 + HOST_FORS_TILE_TREES].iter_mut().enumerate() {
                             sib_row[h] = sc.next[tm * stride + ((usize::from(fors_idx[m0 + tm]) >> h) ^ 1)];
                         }
                         let (pairs, rem) = sc.next[..HOST_FORS_TILE_TREES * stride].as_flattened().as_chunks::<32>();
                         assert!(rem.is_empty());
-                        eng.compress_many_32_seq(pairs, t_fors_node(j, h_u8, u_start), &mut sc.cur[..tot]);
+                        eng.compress_many_32_sequential_trunc16(pairs, t_fors_node(j, h_u8, u_start), &mut sc.cur[..tot]);
                     }
                     in_cur = !in_cur;
                     stride = np_tree;
@@ -173,14 +163,14 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &
             let (pairs64, rem64) = top64.as_flattened().as_chunks::<32>();
             assert!(rem64.is_empty());
             let mut top32 = [[0u8; N]; FORS_K * 2];
-            pub_bulk.compress_many_32_seq(pairs64, t_fors_node(j, 9, 0), &mut top32);
+            pub_bulk.compress_many_32_sequential_trunc16(pairs64, t_fors_node(j, 9, 0), &mut top32);
 
             for m in 0..FORS_K {
                 sibs[m][9] = top32[m * 2 + ((usize::from(fors_idx[m]) >> 9) ^ 1)];
             }
             let (pairs32, rem32) = top32.as_flattened().as_chunks::<32>();
             assert!(rem32.is_empty());
-            pub_oc.compress_many_32_seq(pairs32, t_fors_node(j, 10, 0), &mut roots);
+            pub_oc.compress_many_32_sequential_trunc16(pairs32, t_fors_node(j, 10, 0), &mut roots);
         }
     });
 
@@ -193,7 +183,7 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &
 /// MVE alignment) through a `10`-slot (`160 B`) Merkle stack and writes the 16 raw leaves and
 /// 160 FORS siblings directly into `out`.
 pub(crate) fn fors_sign_compact(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &[u16; FORS_K], out: &mut [u8; IMPRINT_LEN]) -> [u8; N] {
-    let pub_eng = pk.engine(Dispatch::OnCore);
+    let pub_th = pk.pub_on_core();
     let mut roots = [[0u8; N]; FORS_K];
 
     for (m, &target_u16) in fors_idx.iter().enumerate() {
@@ -215,7 +205,7 @@ pub(crate) fn fors_sign_compact(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx
                 }
             }
             let base_leaf_u16 = u16::try_from(global_leaf_base).expect("leaf < 16384");
-            pub_eng.compress_chains_16_strided(&raw4, t_fors_leaf(j, base_leaf_u16), 1, 1, &mut leaf4);
+            pub_th.compress_chains_16_strided_trunc16(&raw4, t_fors_leaf(j, base_leaf_u16), 1, 1, &mut leaf4);
 
             for (k, &leaf_node) in leaf4.iter().enumerate() {
                 let mut node = leaf_node;
@@ -235,7 +225,7 @@ pub(crate) fn fors_sign_compact(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx
                     let parent_local = idx >> 1;
                     let parent_h = h + 1;
                     let u_global = (m << (FORS_A - parent_h)) + parent_local;
-                    node = pub_eng.compress_at_n(&pair, t_fors_node(j, u8::try_from(parent_h).expect("h <= 10"), u16::try_from(u_global).expect("u < 8192")));
+                    node = compress_at_n(&pub_th, &pair, t_fors_node(j, u8::try_from(parent_h).expect("h <= 10"), u16::try_from(u_global).expect("u < 8192")));
                     idx = parent_local;
                     if parent_h == FORS_A {
                         root = node;
@@ -246,5 +236,5 @@ pub(crate) fn fors_sign_compact(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx
         roots[m] = root;
     }
 
-    fold_h_commit(&pub_eng, j, &roots)
+    fold_h_commit(&pub_th, j, &roots)
 }
