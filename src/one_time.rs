@@ -89,17 +89,14 @@ impl TopCache {
     pub(crate) fn auth_verified(&self, pub_oc: &HashEngine, leaf_idx: usize, expected_root: &[u8; N]) -> [[u8; N]; H_L2] {
         assert!(ct_eq_16(&self.nodes[1], expected_root), "BLINCS L2 cache C1 root mismatch");
         let mut auth = [[0u8; N]; H_L2];
-        let mut cur = self.node(0, leaf_idx);
         let mut idx = leaf_idx;
         for (h, slot) in auth.iter_mut().enumerate() {
-            let sib = self.node(h, idx ^ 1);
-            *slot = sib;
-            let mut pair = [0u8; 32];
-            pack_merkle_pair(&mut pair, &cur, &sib, idx & 1);
+            *slot = self.node(h, idx ^ 1);
             idx >>= 1;
-            cur = pub_oc.compress_at_n(&pair, t_ht_node(2, 0, u8::try_from(h + 1).expect("h <= 14"), u16::try_from(idx).expect("u < 8192")));
         }
-        assert!(ct_eq_16(&cur, expected_root), "BLINCS L2 cache C3 path integrity mismatch");
+        let leaf = self.node(0, leaf_idx);
+        let root = pub_oc.compress_merkle_path(&leaf, &auth, u32::try_from(leaf_idx).expect("leaf < 16384"), t_ht_node(2, 0, 1, 0), 1u64 << 14);
+        assert!(ct_eq_16(&root, expected_root), "BLINCS L2 cache C3 path integrity mismatch");
         auth
     }
 }
@@ -484,29 +481,27 @@ pub(crate) fn verify_core(pub_eng: &HashEngine, expected_root: &[u8; N], x: &[u8
     let (sig_chunks, sig_rem) = sig.as_chunks::<N>();
     assert!(sig_rem.is_empty());
 
-    // 1. FORS: 16 parallel leaves + 11 x 16-lane Merkle waves + QuadFold16 (197 compressions).
-    let mut fors_in = [[0u8; N]; FORS_K];
-    let mut fors_ctr = [0u64; FORS_K];
+    // 1. FORS: fused 16-lane leaves + 11-level Merkle climb + QuadFold16 (197 compressions).
+    let mut fors_indices = [0u32; FORS_K];
+    let mut fors_leaf_ctrs = [0u64; FORS_K];
+    let mut fors_node_bases = [0u64; FORS_K];
     for (i, &fidx) in sel.fors_idx.iter().enumerate() {
-        let rec_chunk = (WIRE_FORS_OFF + i * FORS_RECORD_LEN) / N;
-        fors_in[i] = sig_chunks[rec_chunk];
-        fors_ctr[i] = t_fors_leaf(coords.j, u8::try_from(i).expect("i < 16"), fidx);
+        let i_u8 = u8::try_from(i).expect("i < 16");
+        fors_indices[i] = u32::from(fidx);
+        fors_leaf_ctrs[i] = t_fors_leaf(coords.j, i_u8, fidx);
+        fors_node_bases[i] = t_fors_node(coords.j, i_u8, 1, 0);
     }
     let mut cur_fors = [[0u8; N]; FORS_K];
-    pub_eng.compress_many(&fors_in, &fors_ctr, &mut cur_fors);
-
-    let mut m_in = [[0u8; 32]; FORS_K];
-    let mut m_ctr = [0u64; FORS_K];
-    for h in 0..FORS_A {
-        let h_u8 = u8::try_from(h + 1).expect("h + 1 <= 11");
-        for (i, &fidx) in sel.fors_idx.iter().enumerate() {
-            let idx = usize::from(fidx) >> h;
-            let sib_chunk = (WIRE_FORS_OFF + i * FORS_RECORD_LEN) / N + 1 + h;
-            pack_merkle_pair(&mut m_in[i], &cur_fors[i], &sig_chunks[sib_chunk], idx & 1);
-            m_ctr[i] = t_fors_node(coords.j, u8::try_from(i).expect("i < 16"), h_u8, u16::try_from(idx >> 1).expect("u < 1024"));
-        }
-        pub_eng.compress_many(&m_in, &m_ctr, &mut cur_fors);
-    }
+    pub_eng.compress_merkle_paths_bulk(
+        &sig_chunks[WIRE_FORS_OFF / N..WIRE_FORS_OFF / N + FORS_K * (FORS_RECORD_LEN / N)],
+        FORS_RECORD_LEN / N,
+        FORS_A,
+        &fors_indices,
+        Some(&fors_leaf_ctrs),
+        &fors_node_bases,
+        1u64 << 11,
+        &mut cur_fors,
+    );
     let mut cur = fold_fors_quad(pub_eng, coords.j, &cur_fors);
 
     // 2. Three sequential hypertree layers [8, 8, 14] (each: 89 WOTS + 21 QuadFold64 + h_l HT).
@@ -514,23 +509,16 @@ pub(crate) fn verify_core(pub_eng: &HashEngine, expected_root: &[u8; N], x: &[u8
     let mut wots_sc = WotsVerifyScratch::new();
     let layer_meta: [(usize, usize, usize); HT_LAYERS] =
         [(WIRE_L0_WOTS_OFF, WIRE_L0_AUTH_OFF, H_L0), (WIRE_L1_WOTS_OFF, WIRE_L1_AUTH_OFF, H_L1), (WIRE_L2_WOTS_OFF, WIRE_L2_AUTH_OFF, H_L2)];
-    let mut pair = [0u8; 32];
     for (l, &(wots_off, auth_off, height)) in layer_meta.iter().enumerate() {
         let l_u8 = u8::try_from(l).expect("l < 3");
         let tree = coords.tree[l];
         let leaf = coords.leaf[l];
         #[cfg(not(target_arch = "arm"))]
-        let mut node = verify_wots_layer_with(&mut wots_sc, pub_eng, l_u8, tree, leaf, &cur, &sig[wots_off..wots_off + WOTS_LAYER_LEN]);
+        let node = verify_wots_layer_with(&mut wots_sc, pub_eng, l_u8, tree, leaf, &cur, &sig[wots_off..wots_off + WOTS_LAYER_LEN]);
         #[cfg(target_arch = "arm")]
-        let mut node = verify_wots_layer_low_stack(pub_eng, l_u8, tree, leaf, &cur, &sig[wots_off..wots_off + WOTS_LAYER_LEN]);
-        let mut idx = usize::from(leaf);
+        let node = verify_wots_layer_low_stack(pub_eng, l_u8, tree, leaf, &cur, &sig[wots_off..wots_off + WOTS_LAYER_LEN]);
         let auth_chunk = auth_off / N;
-        for h in 0..height {
-            pack_merkle_pair(&mut pair, &node, &sig_chunks[auth_chunk + h], idx & 1);
-            idx >>= 1;
-            node = pub_eng.compress_at_n(&pair, t_ht_node(l_u8, tree, u8::try_from(h + 1).expect("h <= 14"), u16::try_from(idx).expect("u < 8192")));
-        }
-        cur = node;
+        cur = pub_eng.compress_merkle_path(&node, &sig_chunks[auth_chunk..auth_chunk + height], u32::from(leaf), t_ht_node(l_u8, tree, 1, 0), 1u64 << 14);
     }
 
     ct_eq_16(&cur, expected_root)

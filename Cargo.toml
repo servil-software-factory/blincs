@@ -52,7 +52,7 @@ std = []
 glitch-hardening = []
 
 [dependencies]
-blake3-servil-core = { version = "=0.17.0", default-features = false }
+blake3-servil-core = { version = "=0.18.0", default-features = false }
 
 [dev-dependencies]
 blincs-verify = { path = "crates/blincs-verify" }

@@ -95,7 +95,38 @@ impl HashEngine {
     pub(crate) fn compress_many_32<const B: usize>(&self, inputs: &[[u8; B]], counters: &[u64], out: &mut [[u8; 32]]) {
         assert_eq!(inputs.len(), out.len());
         assert_eq!(counters.len(), out.len());
-        self.hasher.compress_many_at(inputs, counters, out);
+        for ((inp, &ctr), dst) in inputs.iter().zip(counters.iter()).zip(out.iter_mut()) {
+            *dst = self.compress_at(inp, ctr);
+        }
+    }
+
+    /// Walk one binary Merkle authentication path of `auth_path.len()` levels starting at `leaf`
+    /// and `leaf_index`, advancing the per-level counter by `level_stride` from `base_counter`.
+    #[inline]
+    pub(crate) fn compress_merkle_path(&self, leaf: &[u8; N], auth_path: &[[u8; N]], leaf_index: u32, base_counter: u64, level_stride: u64) -> [u8; N] {
+        self.hasher.compress_merkle_path_trunc16(leaf, auth_path, leaf_index, base_counter, level_stride)
+    }
+
+    /// Walk `out.len()` parallel binary Merkle paths of uniform `height` stored at fixed
+    /// `record_stride` slots in `records` via the bulk SIMD backend on AArch64 (permitting single-
+    /// `smstart` SME2 `merkle16` on Apple M4/M6) and the configured on-core/wide backend elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn compress_merkle_paths_bulk(
+        &self,
+        records: &[[u8; N]],
+        record_stride: usize,
+        height: usize,
+        indices: &[u32],
+        leaf_counters: Option<&[u64]>,
+        node_base_counters: &[u64],
+        level_stride: u64,
+        out: &mut [[u8; N]],
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        self.bulk.compress_merkle_paths_trunc16(records, record_stride, height, indices, leaf_counters, node_base_counters, level_stride, out);
+        #[cfg(not(target_arch = "aarch64"))]
+        self.hasher.compress_merkle_paths_trunc16(records, record_stride, height, indices, leaf_counters, node_base_counters, level_stride, out);
     }
 
     /// Compress `inputs.len()` 32-byte inputs at consecutive 64-bit counters `start..start+inputs.len()`

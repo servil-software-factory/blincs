@@ -608,49 +608,58 @@ fn verify_slice_from_x(pub_bulk: &TreeHasher, pub_th: &TreeHasher, expected_root
     let (sig_chunks, sig_rem) = sig.as_chunks::<N>();
     assert!(sig_rem.is_empty());
 
-    let mut fors_in = [[0u8; N]; FORS_K];
-    let mut fors_ctr = [0u64; FORS_K];
+    let mut fors_indices = [0u32; FORS_K];
+    let mut fors_leaf_ctrs = [0u64; FORS_K];
+    let mut fors_node_bases = [0u64; FORS_K];
     for (i, &fidx) in fors_idx.iter().enumerate() {
-        let rec_chunk = (WIRE_FORS_OFF + i * FORS_RECORD_LEN) / N;
-        fors_in[i] = sig_chunks[rec_chunk];
-        fors_ctr[i] = t_fors_leaf(j, u8::try_from(i).expect("i < 16"), fidx);
+        let i_u8 = u8::try_from(i).expect("i < 16");
+        fors_indices[i] = u32::from(fidx);
+        fors_leaf_ctrs[i] = t_fors_leaf(j, i_u8, fidx);
+        fors_node_bases[i] = t_fors_node(j, i_u8, 1, 0);
     }
     let mut cur_fors = [[0u8; N]; FORS_K];
-    pub_th.compress_many_at_trunc16(&fors_in, &fors_ctr, &mut cur_fors);
-
-    let mut m_in = [[0u8; 32]; FORS_K];
-    let mut m_ctr = [0u64; FORS_K];
-    for h in 0..FORS_A {
-        let h_u8 = u8::try_from(h + 1).expect("h <= 11");
-        for (i, &fidx) in fors_idx.iter().enumerate() {
-            let idx = usize::from(fidx) >> h;
-            let sib_chunk = (WIRE_FORS_OFF + i * FORS_RECORD_LEN) / N + 1 + h;
-            order_pair(&mut m_in[i], &cur_fors[i], &sig_chunks[sib_chunk], (idx & 1) != 0);
-            m_ctr[i] = t_fors_node(j, u8::try_from(i).expect("i < 16"), h_u8, u16::try_from(idx >> 1).expect("u < 1024"));
-        }
-        pub_th.compress_many_at_trunc16(&m_in, &m_ctr, &mut cur_fors);
-    }
+    #[cfg(target_arch = "aarch64")]
+    pub_bulk.compress_merkle_paths_trunc16(
+        &sig_chunks[WIRE_FORS_OFF / N..WIRE_FORS_OFF / N + FORS_K * (FORS_RECORD_LEN / N)],
+        FORS_RECORD_LEN / N,
+        FORS_A,
+        &fors_indices,
+        Some(&fors_leaf_ctrs),
+        &fors_node_bases,
+        1u64 << 11,
+        &mut cur_fors,
+    );
+    #[cfg(not(target_arch = "aarch64"))]
+    pub_th.compress_merkle_paths_trunc16(
+        &sig_chunks[WIRE_FORS_OFF / N..WIRE_FORS_OFF / N + FORS_K * (FORS_RECORD_LEN / N)],
+        FORS_RECORD_LEN / N,
+        FORS_A,
+        &fors_indices,
+        Some(&fors_leaf_ctrs),
+        &fors_node_bases,
+        1u64 << 11,
+        &mut cur_fors,
+    );
     let mut cur = fold_fors_quad(pub_th, j, &cur_fors);
 
     #[cfg(not(target_arch = "arm"))]
     let mut wots_sc = WotsVerifyScratch::new();
     let layer_meta: [(usize, usize, usize); HT_LAYERS] =
         [(WIRE_L0_WOTS_OFF, WIRE_L0_AUTH_OFF, H_L0), (WIRE_L1_WOTS_OFF, WIRE_L1_AUTH_OFF, H_L1), (WIRE_L2_WOTS_OFF, WIRE_L2_AUTH_OFF, H_L2)];
-    let mut pair = [0u8; 32];
     for (l, &(wots_off, auth_off, height)) in layer_meta.iter().enumerate() {
         let l_u8 = u8::try_from(l).expect("l < 3");
         #[cfg(not(target_arch = "arm"))]
-        let mut node = verify_wots_slice_with(&mut wots_sc, pub_bulk, pub_th, l_u8, trees[l], leaves[l], &cur, &sig[wots_off..wots_off + WOTS_LAYER_LEN]);
+        let node = verify_wots_slice_with(&mut wots_sc, pub_bulk, pub_th, l_u8, trees[l], leaves[l], &cur, &sig[wots_off..wots_off + WOTS_LAYER_LEN]);
         #[cfg(target_arch = "arm")]
-        let mut node = verify_wots_slice_low_stack(pub_th, l_u8, trees[l], leaves[l], &cur, &sig[wots_off..wots_off + WOTS_LAYER_LEN]);
-        let mut idx = usize::from(leaves[l]);
+        let node = verify_wots_slice_low_stack(pub_th, l_u8, trees[l], leaves[l], &cur, &sig[wots_off..wots_off + WOTS_LAYER_LEN]);
         let auth_chunk = auth_off / N;
-        for h in 0..height {
-            order_pair(&mut pair, &node, &sig_chunks[auth_chunk + h], (idx & 1) != 0);
-            idx >>= 1;
-            node = compress_at_n(pub_th, &pair, t_ht_node(l_u8, trees[l], u8::try_from(h + 1).expect("h <= 14"), u16::try_from(idx).expect("u < 8192")));
-        }
-        cur = node;
+        cur = pub_th.compress_merkle_path_trunc16(
+            &node,
+            &sig_chunks[auth_chunk..auth_chunk + height],
+            u32::from(leaves[l]),
+            t_ht_node(l_u8, trees[l], 1, 0),
+            1u64 << 14,
+        );
     }
     ct_eq_16(&cur, expected_root)
 }
