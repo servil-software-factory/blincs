@@ -178,13 +178,143 @@ fn wots_mt_unrank_masks(digest16: &[u8; N]) -> (u64, u64, u64, u64) {
     (pm0, pm1, pm2, pm3)
 }
 
+/// Host-only (`22 KiB`, L1D-resident) lookup tables for 2-bit speculative CNS unranking:
+/// `BINOM` (`12 KiB`), `C15_9` (`8 KiB` direct 12-bit mask), and `BYTE_POS` (`2 KiB` byte-to-indices).
+/// Embedded 32-bit ARM targets (`#[cfg(target_arch = "arm")]`) and standalone `blincs-verify` keep `0 B` ROM.
+#[cfg(not(target_arch = "arm"))]
+const BINOM: [[u64; 24]; 64] = {
+    let mut t = [[0u64; 24]; 64];
+    let mut n = 0usize;
+    while n < 64 {
+        t[n][0] = 1;
+        let mut k = 1usize;
+        while k < 24 && k <= n {
+            t[n][k] = t[n - 1][k - 1] + t[n - 1][k];
+            k += 1;
+        }
+        n += 1;
+    }
+    t
+};
+
+#[cfg(not(target_arch = "arm"))]
+const C15_9: [u16; 4096] = {
+    let mut out = [0u16; 4096];
+    let mut ri = 0usize;
+    while ri < 4096 {
+        let mut r = ri as u64;
+        let mut m = 9usize;
+        let mut pm = 0u16;
+        let mut x = 14usize;
+        while x >= 1 {
+            let c = BINOM[x][m];
+            if m > 0 && r >= c {
+                pm |= 1u16 << x;
+                r -= c;
+                m -= 1;
+            }
+            x -= 1;
+        }
+        if m > 0 {
+            pm |= 1;
+        }
+        out[ri] = pm;
+        ri += 1;
+    }
+    out
+};
+
+#[cfg(not(target_arch = "arm"))]
+const BYTE_POS: [[u8; 8]; 256] = {
+    let mut t = [[0u8; 8]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut n = 0usize;
+        let mut i = 0u8;
+        while i < 8 {
+            if ((b >> i) & 1) != 0 {
+                t[b][n] = i;
+                n += 1;
+            }
+            i += 1;
+        }
+        b += 1;
+    }
+    t
+};
+
+#[cfg(not(target_arch = "arm"))]
+#[inline(always)]
+fn step2_binom<const X: usize>(m: &mut usize, r: &mut u64, pm: &mut u64) {
+    let row0 = &BINOM[X];
+    let row1 = &BINOM[X - 1];
+    let cm = *m;
+    let c0 = row0[cm];
+    let c1s = row1[cm];
+    let c1p = row1[cm.saturating_sub(1)];
+    let p0 = (cm > 0) && (*r >= c0);
+    let r1 = if p0 { *r - c0 } else { *r };
+    let m1 = cm - usize::from(p0);
+    let c1 = if p0 { c1p } else { c1s };
+    let p1 = (m1 > 0) && (r1 >= c1);
+    *r = if p1 { r1 - c1 } else { r1 };
+    *m = m1 - usize::from(p1);
+    *pm |= (u64::from(p0) << X) | (u64::from(p1) << (X - 1));
+}
+
 /// Branchless direct active-bucket unranking for wide `WOTS-MT` verification: returns `active[0..41]`
 /// where `active[0..6]` = `v=4`, `[6..15]` = `v=3`, `[15..27]` = `v=2`, `[27..41]` = `v=1`.
 #[cfg(not(target_arch = "arm"))]
 #[inline]
 pub(crate) fn wots_mt_unrank_active(digest16: &[u8; N]) -> [u8; 41] {
-    let (pm0, pm1, pm2, pm3) = wots_mt_unrank_masks(digest16);
-    let mut a1 = [0u8; 42];
+    let lo = u64::from_le_bytes([digest16[0], digest16[1], digest16[2], digest16[3], digest16[4], digest16[5], digest16[6], digest16[7]]);
+    let hi = u64::from_le_bytes([digest16[8], digest16[9], digest16[10], digest16[11], digest16[12], digest16[13], digest16[14], digest16[15]]);
+
+    let mut r0 = lo & ((1u64 << 57) - 1);
+    let mut r1 = ((lo >> 57) | (hi << 7)) & ((1u64 << 35) - 1);
+    let mut r2 = (hi >> 28) & ((1u64 << 24) - 1);
+    let r3 = usize::try_from((hi >> 52) & 0xFFF).expect("12-bit rank");
+
+    let (mut m0, mut pm0) = (23usize, 0u64);
+    let (mut m1, mut pm1) = (14usize, 0u64);
+    let (mut m2, mut pm2) = (12usize, 0u64);
+
+    let c63 = BINOM[63][23];
+    if r0 >= c63 {
+        r0 -= c63;
+        m0 = 22;
+        pm0 = 1u64 << 63;
+    }
+    macro_rules! u0 {
+        ($($x:literal),*) => { $( step2_binom::<$x>(&mut m0, &mut r0, &mut pm0); )* };
+    }
+    macro_rules! u01 {
+        ($($x:literal),*) => { $( step2_binom::<$x>(&mut m0, &mut r0, &mut pm0); step2_binom::<$x>(&mut m1, &mut r1, &mut pm1); )* };
+    }
+    macro_rules! u012 {
+        ($($x:literal),*) => { $( step2_binom::<$x>(&mut m0, &mut r0, &mut pm0); step2_binom::<$x>(&mut m1, &mut r1, &mut pm1); step2_binom::<$x>(&mut m2, &mut r2, &mut pm2); )* };
+    }
+    u0!(62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42);
+    u01!(40, 38, 36, 34, 32, 30, 28);
+    u012!(26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2);
+    pm0 |= u64::from(m0 > 0);
+    pm1 |= u64::from(m1 > 0);
+    pm2 |= u64::from(m2 > 0);
+    let pm3 = u64::from(C15_9[r3]);
+
+    // Unpack the 41 active positions of !pm0 in 8 unaligned u64 stores (1 byte-table load + 1 add each).
+    // Maximum pre-store `n1` is `41` (all 41 active bits in earlier bytes), so `n1 + 8 <= 49`.
+    let mut a1 = [0u8; 49];
+    let mut n1 = 0usize;
+    let inv0 = !pm0;
+    for k in 0..8usize {
+        let b = usize::try_from((inv0 >> (k * 8)) & 0xFF).expect("byte");
+        let base = u64::try_from(k * 8).expect("k < 8") * 0x0101_0101_0101_0101u64;
+        let w = u64::from_le_bytes(BYTE_POS[b]) + base;
+        a1[n1..n1 + 8].copy_from_slice(&w.to_le_bytes());
+        n1 += usize::try_from(b.count_ones()).expect("popcnt <= 8");
+    }
+
     let mut a2 = [0u8; 28];
     let mut a3 = [0u8; 16];
     let mut b1 = [0u8; 15];
@@ -192,12 +322,6 @@ pub(crate) fn wots_mt_unrank_active(digest16: &[u8; N]) -> [u8; 41] {
     let mut b3 = [0u8; 10];
     let mut b4 = [0u8; 7];
 
-    let mut n1 = 0usize;
-    for i in 0..64usize {
-        let keep = usize::from(((pm0 >> i) & 1) == 0);
-        a1[n1] = u8::try_from(i).expect("i < 64");
-        n1 += keep;
-    }
     let (mut p1, mut n2) = (0usize, 0usize);
     for (i, &ch) in a1.iter().enumerate().take(41) {
         let bit = usize::from(((pm1 >> i) & 1) != 0);

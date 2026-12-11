@@ -22,27 +22,13 @@ use std::cell::RefCell;
 /// (5 single-block `64 B` compressions under `0x7 FORS_QUAD`).
 #[inline]
 pub(crate) fn fold_fors_quad(pub_eng: &HashEngine, j: u32, roots: &[[u8; N]; FORS_K]) -> [u8; N] {
-    #[cfg(not(target_arch = "arm"))]
-    {
-        let mut blk8 = [[0u8; 64]; 8];
-        let (blk4, rem0) = roots.as_flattened().as_chunks::<64>();
-        assert!(rem0.is_empty());
-        blk8[..4].copy_from_slice(blk4);
-        let b0 = t_fors_quad(j, 0, 0);
-        let ctr8 = [b0, b0 + 1, b0 + 2, b0 + 3, b0, b0, b0, b0];
-        let mut mid8 = [[0u8; N]; 8];
-        pub_eng.compress_many(&blk8, &ctr8, &mut mid8);
-        pub_eng.compress_at_n(mid8[..4].as_flattened(), t_fors_quad(j, 1, 0))
-    }
-    #[cfg(target_arch = "arm")]
-    {
-        let (blk0, rem0) = roots.as_flattened().as_chunks::<64>();
-        assert!(rem0.is_empty());
-        let ctr0 = [t_fors_quad(j, 0, 0), t_fors_quad(j, 0, 1), t_fors_quad(j, 0, 2), t_fors_quad(j, 0, 3)];
-        let mut mid4 = [[0u8; N]; 4];
-        pub_eng.compress_many(blk0, &ctr0, &mut mid4);
-        pub_eng.compress_at_n(mid4.as_flattened(), t_fors_quad(j, 1, 0))
-    }
+    let (blk0, rem0) = roots.as_flattened().as_chunks::<64>();
+    assert!(rem0.is_empty());
+    let b0 = t_fors_quad(j, 0, 0);
+    let ctr0 = [b0, b0 + 1, b0 + 2, b0 + 3];
+    let mut mid4 = [[0u8; N]; 4];
+    pub_eng.compress_many(blk0, &ctr0, &mut mid4);
+    pub_eng.compress_at_n(mid4.as_flattened(), t_fors_quad(j, 1, 0))
 }
 
 #[cfg(feature = "std")]
@@ -50,9 +36,9 @@ struct ForsTreeScratch {
     raw: [[u8; N]; FORS_T],
     cur: [[u8; N]; FORS_T],
     next: [[u8; N]; FORS_T / 2],
-    top512: [[u8; N]; FORS_K * 32],
-    top_b: [[u8; N]; FORS_K * 16],
-    top_ctrs: [u64; FORS_K * 16],
+    top_a: [[u8; N]; FORS_K * 128],
+    top_b: [[u8; N]; FORS_K * 64],
+    top_ctrs: [u64; FORS_K * 64],
 }
 
 #[cfg(feature = "std")]
@@ -67,9 +53,9 @@ impl ForsTreeScratch {
             raw: [[0u8; N]; FORS_T],
             cur: [[0u8; N]; FORS_T],
             next: [[0u8; N]; FORS_T / 2],
-            top512: [[0u8; N]; FORS_K * 32],
-            top_b: [[0u8; N]; FORS_K * 16],
-            top_ctrs: [0u64; FORS_K * 16],
+            top_a: [[0u8; N]; FORS_K * 128],
+            top_b: [[0u8; N]; FORS_K * 64],
+            top_ctrs: [0u64; FORS_K * 64],
         })
     }
 
@@ -92,7 +78,9 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &
     let mut roots = [[0u8; N]; FORS_K];
 
     ForsTreeScratch::with(|sc| {
-        // Phase 1: Per-tree L1D-hot reduction (`2,048` leaves = 32 KiB) down to height h = 6 (32 nodes/tree).
+        // Phase 1: Per-tree L1D-hot reduction (`2,048` leaves = 32 KiB) down to height h = 4
+        // (128 nodes/tree; fusing 2 levels earlier cuts 32 short per-tree SME2 transitions on M4/M6
+        // while keeping the cross-tree buffer `16 x 128 x 16 B = 32 KiB` L1D-hot).
         for (i, &target_u16) in fors_idx.iter().enumerate() {
             let i_u8 = u8::try_from(i).expect("i < 16");
             let target = usize::from(target_u16);
@@ -104,9 +92,9 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &
 
             let mut stride = FORS_T;
             let mut in_cur = true;
-            for h in 0..6usize {
+            for h in 0..4usize {
                 let np = stride / 2;
-                let h_u8 = u8::try_from(h + 1).expect("h + 1 <= 6");
+                let h_u8 = u8::try_from(h + 1).expect("h + 1 <= 4");
                 let auth_off = rec_base + (1 + h) * N;
                 let sib_idx = (target >> h) ^ 1;
                 if in_cur {
@@ -123,15 +111,17 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &
                 in_cur = !in_cur;
                 stride = np;
             }
-            // After 6 iterations (even), result sits in `sc.cur[..32]`.
-            assert!(in_cur && stride == 32);
-            sc.top512[i * 32..(i + 1) * 32].copy_from_slice(&sc.cur[..32]);
+            // After 4 iterations (even), result sits in `sc.cur[..128]`.
+            assert!(in_cur && stride == 128);
+            sc.top_a[i * 128..(i + 1) * 128].copy_from_slice(&sc.cur[..128]);
         }
 
-        // Phase 2: Unified cross-tree SIMD waves across all 16 trees for h = 6..11 (256 -> 128 -> 64 -> 32 -> 16).
-        let mut per_tree = 32usize;
+        // Phase 2: Unified cross-tree SIMD waves across all 16 trees for h = 4..11
+        // (1024 -> 512 -> 256 -> 128 -> 64 -> 32 -> 16). Waves < 128 stay OnCore to avoid
+        // paying SME2 entry/exit on tiny batches on Apple M4/M6.
+        let mut per_tree = 128usize;
         let mut in_a = true;
-        for h in 6..FORS_A {
+        for h in 4..FORS_A {
             let np = per_tree / 2;
             let tot = FORS_K * np;
             let h_u8 = u8::try_from(h + 1).expect("h + 1 <= 11");
@@ -139,17 +129,17 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &
                 let i_u8 = u8::try_from(i).expect("i < 16");
                 let base_ctr = t_fors_node(j, i_u8, h_u8, 0);
                 for u in 0..np {
-                    sc.top_ctrs[i * np + u] = base_ctr + u64::try_from(u).expect("u < 16");
+                    sc.top_ctrs[i * np + u] = base_ctr + u64::try_from(u).expect("u < 64");
                 }
             }
-            let eng = if tot >= 32 { &pub_bulk } else { &pub_oc };
+            let eng = if tot >= 128 { &pub_bulk } else { &pub_oc };
             if in_a {
                 for (i, &target_u16) in fors_idx.iter().enumerate() {
                     let sib_idx = (usize::from(target_u16) >> h) ^ 1;
                     let auth_off = WIRE_FORS_OFF + i * FORS_RECORD_LEN + (1 + h) * N;
-                    out[auth_off..auth_off + N].copy_from_slice(&sc.top512[i * per_tree + sib_idx]);
+                    out[auth_off..auth_off + N].copy_from_slice(&sc.top_a[i * per_tree + sib_idx]);
                 }
-                let (pairs, rem) = sc.top512[..FORS_K * per_tree].as_flattened().as_chunks::<32>();
+                let (pairs, rem) = sc.top_a[..FORS_K * per_tree].as_flattened().as_chunks::<32>();
                 assert!(rem.is_empty());
                 eng.compress_many(pairs, &sc.top_ctrs[..tot], &mut sc.top_b[..tot]);
             } else {
@@ -160,7 +150,7 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &
                 }
                 let (pairs, rem) = sc.top_b[..FORS_K * per_tree].as_flattened().as_chunks::<32>();
                 assert!(rem.is_empty());
-                eng.compress_many(pairs, &sc.top_ctrs[..tot], &mut sc.top512[..tot]);
+                eng.compress_many(pairs, &sc.top_ctrs[..tot], &mut sc.top_a[..tot]);
             }
             in_a = !in_a;
             per_tree = np;

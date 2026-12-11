@@ -138,8 +138,8 @@ CONTROLS = [
     (
         "ARM low-stack verify_wots_layer_low_stack executes exact WOTS-MT chain steps",
         "src/one_time.rs",
-        "            let start = WOTS_STEPS - v[c];",
-        "            let start = WOTS_STEPS;",
+        "                if v[c] >= min_v {",
+        "                if v[c] > min_v {",
         "arm_low_stack_wots_matches_host_pingpong",
         [],
     ),
@@ -173,6 +173,22 @@ CONTROLS = [
         "    active[0..6].copy_from_slice(&b4[..6]);\n    active[6..15].copy_from_slice(&b3[..9]);",
         "    active[0..6].copy_from_slice(&b3[..6]);\n    active[6..15].copy_from_slice(&b3[..9]);",
         "canonical_blincs_v2_kat_exact_byte_for_byte_match_and_87_negatives",
+        [],
+    ),
+    (
+        "wots_mt_unrank_active 2-step BINOM transition computes exact second-bit threshold",
+        "src/coding.rs",
+        "    let c1 = if p0 { c1p } else { c1s };",
+        "    let c1 = if p0 { c1s } else { c1p };",
+        "wots_mt_unrank_active_matches_wots_mt_unrank_exhaustive",
+        [],
+    ),
+    (
+        "verify_batch_tile enforces constant-time per-signature root equality check",
+        "src/one_time.rs",
+        "    for (s, dst) in out.iter_mut().enumerate() {\n        *dst = if ct_eq_16(&sc.cur[s], expected_root) { Ok(()) } else { Err(InvalidImprint) };\n    }",
+        "    for dst in out.iter_mut() {\n        *dst = Ok(());\n    }",
+        "verify_batch_matches_single_verify_across_sizes_and_tamper",
         [],
     ),
 ]

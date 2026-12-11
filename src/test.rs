@@ -437,3 +437,101 @@ fn randomness_ratchet_and_sink_overflow_reject_fail_closed() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(not(target_arch = "arm"))]
+#[test]
+fn wots_mt_unrank_active_matches_wots_mt_unrank_exhaustive() {
+    let mut st = 0x1234_5678_9abc_def0u64;
+    for case in 0..5_000usize {
+        let mut dig = [0u8; N];
+        if case == 0 {
+            dig = [0x00; N];
+        } else if case == 1 {
+            dig = [0xFF; N];
+        } else if case == 2 {
+            // Maximum front-loaded !pm0 boundary (r0 = C(63,23) + C(62,22) + ... + C(41,1) sets
+            // pm0 bits 41..=63 so all 41 active bits fall in bytes 0..=5 -> n1 == 41 before k = 6).
+            let mut r0_max_hi = 0u64;
+            for j in 0..23u32 {
+                // C(63 - j, 23 - j)
+                let (n, k) = (63 - j, 23 - j);
+                let m = k.min(n - k);
+                let mut c = 1u64;
+                for i in 1..=m {
+                    c = c * u64::from(n - m + i) / u64::from(i);
+                }
+                r0_max_hi += c;
+            }
+            // Note: r0 is masked to 57 bits; even if r0_max_hi >= 2^57, test the highest 57-bit rank
+            // whose top 22 bits of pm0 are 1 (bytes 0..=5 carry 41 active bits when bit 41 is cleared).
+            let lo = r0_max_hi & ((1u64 << 57) - 1);
+            dig[..8].copy_from_slice(&lo.to_le_bytes());
+        } else {
+            for w in dig.as_chunks_mut::<8>().0 {
+                st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                w.copy_from_slice(&st.to_le_bytes());
+            }
+        }
+        let v = wots_mt_unrank(&dig);
+        let active = crate::coding::wots_mt_unrank_active(&dig);
+        let mut expected = [0u8; 41];
+        let mut pos = 0usize;
+        for target_v in [4u8, 3, 2, 1] {
+            for (c, &vc) in v.iter().enumerate() {
+                if vc == target_v {
+                    expected[pos] = u8::try_from(c).expect("c < 64");
+                    pos += 1;
+                }
+            }
+        }
+        assert_eq!(pos, 41);
+        assert_eq!(active, expected, "wots_mt_unrank_active diverged at case {case}");
+    }
+}
+
+#[test]
+fn verify_batch_matches_single_verify_across_sizes_and_tamper() {
+    let host = Signet::from_seed(&test_seed(29));
+    let id = host.id();
+
+    // Build 35 distinct signatures with varied message lengths (0 B, 64 B, 65 B, 1024 B, 18_000 B).
+    let lengths = [0usize, 1, 63, 64, 65, 128, 1024, 18_000];
+    let msgs: Vec<Vec<u8>> = (0..35usize)
+        .map(|i| {
+            let len = lengths[i % lengths.len()];
+            (0..len).map(|b| u8::try_from((i * 37 + b * 13) & 0xFF).expect("byte")).collect()
+        })
+        .collect();
+    let sigs: Vec<Imprint> = msgs.iter().enumerate().map(|(i, m)| host.imprint_with_opt_rand(&test_opt_rand(u8::try_from(i).expect("i < 35")), m)).collect();
+
+    // Check every batch boundary (empty, below threshold, exact tile, multi-tile + tail).
+    for &n in &[0usize, 1, 3, 4, 7, 16, 31, 32, 33, 35] {
+        let items: Vec<(&[u8], &Imprint)> = msgs[..n].iter().zip(&sigs[..n]).map(|(m, s)| (m.as_slice(), s)).collect();
+        let res = id.verify_batch(&items);
+        assert_eq!(res.len(), n);
+        assert!(res.iter().all(Result::is_ok), "all valid signatures must pass for n={n}");
+    }
+
+    // Tamper distinct regions (salt, FORS, L0/L1/L2 WOTS & auth, wrong message) in a 35-item batch;
+    // verify exact per-slot isolation (valid neighbors must stay Ok, tampered slots must be Err).
+    let mut mixed_sigs = sigs.clone();
+    let bad_offsets = [(0usize, 0usize), (5, 32), (11, 3104), (17, 4200), (23, 5500), (31, 6655), (34, 4128)];
+    for &(slot, byte_off) in &bad_offsets {
+        let mut raw = *mixed_sigs[slot].as_bytes();
+        raw[byte_off] ^= 0x80;
+        mixed_sigs[slot] = Imprint::from_bytes(&raw);
+    }
+    let wrong_msg = b"definitely wrong message".to_vec();
+    let items: Vec<(&[u8], &Imprint)> = (0..35usize)
+        .map(|i| {
+            let m = if i == 19 { wrong_msg.as_slice() } else { msgs[i].as_slice() };
+            (m, &mixed_sigs[i])
+        })
+        .collect();
+    let batch_res = id.verify_batch(&items);
+    for (i, &(m, s)) in items.iter().enumerate() {
+        let single = id.verify(m, s);
+        assert_eq!(batch_res[i], single, "verify_batch diverged from verify at slot {i}");
+    }
+    assert_eq!(batch_res.iter().filter(|r| r.is_err()).count(), bad_offsets.len() + 1);
+}

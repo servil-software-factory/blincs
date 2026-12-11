@@ -482,27 +482,13 @@ fn wots_mt_unrank(digest16: &[u8; N]) -> [u8; WOTS_LEN] {
 
 #[inline]
 fn fold_fors_quad(pub_th: &TreeHasher, j: u32, roots: &[[u8; N]; FORS_K]) -> [u8; N] {
-    #[cfg(not(target_arch = "arm"))]
-    {
-        let mut blk8 = [[0u8; 64]; 8];
-        let (blk4, rem0) = roots.as_flattened().as_chunks::<64>();
-        assert!(rem0.is_empty());
-        blk8[..4].copy_from_slice(blk4);
-        let b0 = t_fors_quad(j, 0, 0);
-        let ctr8 = [b0, b0 + 1, b0 + 2, b0 + 3, b0, b0, b0, b0];
-        let mut mid8 = [[0u8; N]; 8];
-        pub_th.compress_many_at_trunc16(&blk8, &ctr8, &mut mid8);
-        compress_at_n(pub_th, mid8[..4].as_flattened(), t_fors_quad(j, 1, 0))
-    }
-    #[cfg(target_arch = "arm")]
-    {
-        let (blk0, rem0) = roots.as_flattened().as_chunks::<64>();
-        assert!(rem0.is_empty());
-        let ctr0 = [t_fors_quad(j, 0, 0), t_fors_quad(j, 0, 1), t_fors_quad(j, 0, 2), t_fors_quad(j, 0, 3)];
-        let mut mid4 = [[0u8; N]; 4];
-        pub_th.compress_many_at_trunc16(blk0, &ctr0, &mut mid4);
-        compress_at_n(pub_th, mid4.as_flattened(), t_fors_quad(j, 1, 0))
-    }
+    let (blk0, rem0) = roots.as_flattened().as_chunks::<64>();
+    assert!(rem0.is_empty());
+    let b0 = t_fors_quad(j, 0, 0);
+    let ctr0 = [b0, b0 + 1, b0 + 2, b0 + 3];
+    let mut mid4 = [[0u8; N]; 4];
+    pub_th.compress_many_at_trunc16(blk0, &ctr0, &mut mid4);
+    compress_at_n(pub_th, mid4.as_flattened(), t_fors_quad(j, 1, 0))
 }
 
 #[inline(never)]
@@ -667,20 +653,30 @@ fn verify_slice_from_x(pub_th: &TreeHasher, expected_root: &[u8; N], x: &[u8; 32
 }
 
 #[cfg(not(target_arch = "arm"))]
+const WOTS_WAVE_CAP: usize = if cfg!(target_arch = "aarch64") { 23 } else { 32 };
+
+#[cfg(not(target_arch = "arm"))]
 struct WotsVerifyScratch {
     endpoints: [[u8; N]; WOTS_LEN],
-    w_a: [[u8; N]; 41],
-    w_b: [[u8; N]; 41],
-    w_ctr: [u64; 41],
-    mid32: [[u8; N]; 32],
-    mid8: [[u8; N]; 8],
+    w_a: [[u8; N]; WOTS_WAVE_CAP],
+    w_b: [[u8; N]; WOTS_WAVE_CAP],
+    w_ctr: [u64; WOTS_WAVE_CAP],
+    mid16: [[u8; N]; 16],
+    mid4: [[u8; N]; 4],
 }
 
 #[cfg(not(target_arch = "arm"))]
 impl WotsVerifyScratch {
     #[inline]
     fn new() -> Self {
-        Self { endpoints: [[0u8; N]; WOTS_LEN], w_a: [[0u8; N]; 41], w_b: [[0u8; N]; 41], w_ctr: [0u64; 41], mid32: [[0u8; N]; 32], mid8: [[0u8; N]; 8] }
+        Self {
+            endpoints: [[0u8; N]; WOTS_LEN],
+            w_a: [[0u8; N]; WOTS_WAVE_CAP],
+            w_b: [[0u8; N]; WOTS_WAVE_CAP],
+            w_ctr: [0u64; WOTS_WAVE_CAP],
+            mid16: [[0u8; N]; 16],
+            mid4: [[0u8; N]; 4],
+        }
     }
 }
 
@@ -698,44 +694,131 @@ fn verify_wots_slice_with(sc: &mut WotsVerifyScratch, pub_th: &TreeHasher, layer
     assert!(rem.is_empty() && wots_chunks.len() == WOTS_LEN);
     let w_dst = wots_mt_unrank_active(digest);
 
-    const C4: usize = 6;
-    const C43: usize = 15;
-    const C432: usize = 27;
-    const N_NZ: usize = 41;
-
     sc.endpoints.copy_from_slice(wots_chunks);
 
-    for (s, &c_u8) in w_dst.iter().enumerate().take(C4) {
-        sc.w_a[s] = wots_chunks[usize::from(c_u8)];
-        sc.w_ctr[s] = t_wots_chain(layer, tree, leaf, c_u8, 0);
+    #[cfg(target_arch = "aarch64")]
+    {
+        for (s, &c_u8) in w_dst[0..6].iter().enumerate() {
+            sc.w_a[s] = wots_chunks[usize::from(c_u8)];
+            sc.w_ctr[s] = t_wots_chain(layer, tree, leaf, c_u8, 0);
+        }
+        for (s, &c_u8) in w_dst[6..15].iter().enumerate() {
+            sc.w_a[6 + s] = wots_chunks[usize::from(c_u8)];
+            sc.w_ctr[6 + s] = t_wots_chain(layer, tree, leaf, c_u8, 1);
+        }
+        for (s, &c_u8) in w_dst[15..22].iter().enumerate() {
+            sc.w_a[15 + s] = wots_chunks[usize::from(c_u8)];
+            sc.w_ctr[15 + s] = t_wots_chain(layer, tree, leaf, c_u8, 2);
+        }
+        pub_th.compress_many_at_trunc16(&sc.w_a[..22], &sc.w_ctr[..22], &mut sc.w_b[..22]);
+        for ctr in &mut sc.w_ctr[..22] {
+            *ctr += 1;
+        }
+        pub_th.compress_many_at_trunc16(&sc.w_b[..22], &sc.w_ctr[..22], &mut sc.w_a[..22]);
+        for (&c_u8, &val) in w_dst[15..22].iter().zip(&sc.w_a[15..22]) {
+            sc.endpoints[usize::from(c_u8)] = val;
+        }
+        for ctr in &mut sc.w_ctr[..15] {
+            *ctr += 1;
+        }
+        for (s, &c_u8) in w_dst[22..27].iter().enumerate() {
+            sc.w_a[15 + s] = wots_chunks[usize::from(c_u8)];
+            sc.w_ctr[15 + s] = t_wots_chain(layer, tree, leaf, c_u8, 2);
+        }
+        for (s, &c_u8) in w_dst[27..29].iter().enumerate() {
+            sc.w_a[20 + s] = wots_chunks[usize::from(c_u8)];
+            sc.w_ctr[20 + s] = t_wots_chain(layer, tree, leaf, c_u8, 3);
+        }
+        pub_th.compress_many_at_trunc16(&sc.w_a[..22], &sc.w_ctr[..22], &mut sc.w_b[..22]);
+        for (&c_u8, &val) in w_dst[6..15].iter().zip(&sc.w_b[6..15]) {
+            sc.endpoints[usize::from(c_u8)] = val;
+        }
+        for (&c_u8, &val) in w_dst[27..29].iter().zip(&sc.w_b[20..22]) {
+            sc.endpoints[usize::from(c_u8)] = val;
+        }
+        for ctr in &mut sc.w_ctr[..6] {
+            *ctr += 1;
+        }
+        for s in 0..5 {
+            sc.w_b[6 + s] = sc.w_b[15 + s];
+            sc.w_ctr[6 + s] = sc.w_ctr[15 + s] + 1;
+        }
+        for (s, &c_u8) in w_dst[29..41].iter().enumerate() {
+            sc.w_b[11 + s] = wots_chunks[usize::from(c_u8)];
+            sc.w_ctr[11 + s] = t_wots_chain(layer, tree, leaf, c_u8, 3);
+        }
+        pub_th.compress_many_at_trunc16(&sc.w_b[..23], &sc.w_ctr[..23], &mut sc.w_a[..23]);
+        for (&c_u8, &val) in w_dst[0..6].iter().zip(&sc.w_a[0..6]) {
+            sc.endpoints[usize::from(c_u8)] = val;
+        }
+        for (&c_u8, &val) in w_dst[22..27].iter().zip(&sc.w_a[6..11]) {
+            sc.endpoints[usize::from(c_u8)] = val;
+        }
+        for (&c_u8, &val) in w_dst[29..41].iter().zip(&sc.w_a[11..23]) {
+            sc.endpoints[usize::from(c_u8)] = val;
+        }
     }
-    pub_th.compress_many_at_trunc16(&sc.w_a[..8], &sc.w_ctr[..8], &mut sc.w_b[..8]);
-    for ctr in &mut sc.w_ctr[..C4] {
-        *ctr += 1;
-    }
-    for (s, &c_u8) in w_dst.iter().enumerate().take(C43).skip(C4) {
-        sc.w_b[s] = wots_chunks[usize::from(c_u8)];
-        sc.w_ctr[s] = t_wots_chain(layer, tree, leaf, c_u8, 1);
-    }
-    pub_th.compress_many_at_trunc16(&sc.w_b[..16], &sc.w_ctr[..16], &mut sc.w_a[..16]);
-    for ctr in &mut sc.w_ctr[..C43] {
-        *ctr += 1;
-    }
-    for (s, &c_u8) in w_dst.iter().enumerate().take(C432).skip(C43) {
-        sc.w_a[s] = wots_chunks[usize::from(c_u8)];
-        sc.w_ctr[s] = t_wots_chain(layer, tree, leaf, c_u8, 2);
-    }
-    pub_th.compress_many_at_trunc16(&sc.w_a[..32], &sc.w_ctr[..32], &mut sc.w_b[..32]);
-    for ctr in &mut sc.w_ctr[..C432] {
-        *ctr += 1;
-    }
-    for (s, &c_u8) in w_dst.iter().enumerate().take(N_NZ).skip(C432) {
-        sc.w_b[s] = wots_chunks[usize::from(c_u8)];
-        sc.w_ctr[s] = t_wots_chain(layer, tree, leaf, c_u8, 3);
-    }
-    pub_th.compress_many_at_trunc16(&sc.w_b[..N_NZ], &sc.w_ctr[..N_NZ], &mut sc.w_a[..N_NZ]);
-    for (&c_u8, &val) in w_dst.iter().zip(sc.w_a.iter()) {
-        sc.endpoints[usize::from(c_u8)] = val;
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (s, &c_u8) in w_dst[0..6].iter().enumerate() {
+            sc.w_a[s] = wots_chunks[usize::from(c_u8)];
+            sc.w_ctr[s] = t_wots_chain(layer, tree, leaf, c_u8, 0);
+        }
+        for (s, &c_u8) in w_dst[6..15].iter().enumerate() {
+            sc.w_a[6 + s] = wots_chunks[usize::from(c_u8)];
+            sc.w_ctr[6 + s] = t_wots_chain(layer, tree, leaf, c_u8, 1);
+        }
+        for (s, &c_u8) in w_dst[15..27].iter().enumerate() {
+            sc.w_a[15 + s] = wots_chunks[usize::from(c_u8)];
+            sc.w_ctr[15 + s] = t_wots_chain(layer, tree, leaf, c_u8, 2);
+        }
+        for (s, &c_u8) in w_dst[27..32].iter().enumerate() {
+            sc.w_a[27 + s] = wots_chunks[usize::from(c_u8)];
+            sc.w_ctr[27 + s] = t_wots_chain(layer, tree, leaf, c_u8, 3);
+        }
+        pub_th.compress_many_at_trunc16(&sc.w_a[..32], &sc.w_ctr[..32], &mut sc.w_b[..32]);
+        for (&c_u8, &val) in w_dst[27..32].iter().zip(&sc.w_b[27..32]) {
+            sc.endpoints[usize::from(c_u8)] = val;
+        }
+        for ctr in &mut sc.w_ctr[..27] {
+            *ctr += 1;
+        }
+        for (s, &c_u8) in w_dst[32..37].iter().enumerate() {
+            sc.w_b[27 + s] = wots_chunks[usize::from(c_u8)];
+            sc.w_ctr[27 + s] = t_wots_chain(layer, tree, leaf, c_u8, 3);
+        }
+        pub_th.compress_many_at_trunc16(&sc.w_b[..32], &sc.w_ctr[..32], &mut sc.w_a[..32]);
+        for (&c_u8, &val) in w_dst[15..27].iter().zip(&sc.w_a[15..27]) {
+            sc.endpoints[usize::from(c_u8)] = val;
+        }
+        for (&c_u8, &val) in w_dst[32..37].iter().zip(&sc.w_a[27..32]) {
+            sc.endpoints[usize::from(c_u8)] = val;
+        }
+        for ctr in &mut sc.w_ctr[..15] {
+            *ctr += 1;
+        }
+        sc.w_a[15] = wots_chunks[usize::from(w_dst[37])];
+        sc.w_ctr[15] = t_wots_chain(layer, tree, leaf, w_dst[37], 3);
+        pub_th.compress_many_at_trunc16(&sc.w_a[..16], &sc.w_ctr[..16], &mut sc.w_b[..16]);
+        for (&c_u8, &val) in w_dst[6..15].iter().zip(&sc.w_b[6..15]) {
+            sc.endpoints[usize::from(c_u8)] = val;
+        }
+        sc.endpoints[usize::from(w_dst[37])] = sc.w_b[15];
+        for ctr in &mut sc.w_ctr[..6] {
+            *ctr += 1;
+        }
+        for (s, &c_u8) in w_dst[38..41].iter().enumerate() {
+            sc.w_b[6 + s] = wots_chunks[usize::from(c_u8)];
+            sc.w_ctr[6 + s] = t_wots_chain(layer, tree, leaf, c_u8, 3);
+        }
+        pub_th.compress_many_at_trunc16(&sc.w_b[..9], &sc.w_ctr[..9], &mut sc.w_a[..9]);
+        for (&c_u8, &val) in w_dst[0..6].iter().zip(&sc.w_a[0..6]) {
+            sc.endpoints[usize::from(c_u8)] = val;
+        }
+        for (&c_u8, &val) in w_dst[38..41].iter().zip(&sc.w_a[6..9]) {
+            sc.endpoints[usize::from(c_u8)] = val;
+        }
     }
 
     let base0 = t_wots_quad(layer, tree, leaf, 0, 0);
@@ -744,14 +827,14 @@ fn verify_wots_slice_with(sc: &mut WotsVerifyScratch, pub_th: &TreeHasher, layer
     }
     let (blk0, rem0) = sc.endpoints.as_flattened().as_chunks::<64>();
     assert!(rem0.is_empty());
-    pub_th.compress_many_at_trunc16(blk0, &sc.w_ctr[..16], &mut sc.mid32[..16]);
+    pub_th.compress_many_at_trunc16(blk0, &sc.w_ctr[..16], &mut sc.mid16);
 
     let base1 = t_wots_quad(layer, tree, leaf, 1, 0);
-    let ctr8 = [base1, base1 + 1, base1 + 2, base1 + 3, base1, base1, base1, base1];
-    let (blk8, rem1) = sc.mid32.as_flattened().as_chunks::<64>();
+    let ctr4 = [base1, base1 + 1, base1 + 2, base1 + 3];
+    let (blk4, rem1) = sc.mid16.as_flattened().as_chunks::<64>();
     assert!(rem1.is_empty());
-    pub_th.compress_many_at_trunc16(blk8, &ctr8, &mut sc.mid8);
-    compress_at_n(pub_th, sc.mid8[..4].as_flattened(), t_wots_quad(layer, tree, leaf, 2, 0))
+    pub_th.compress_many_at_trunc16(blk4, &ctr4, &mut sc.mid4);
+    compress_at_n(pub_th, sc.mid4.as_flattened(), t_wots_quad(layer, tree, leaf, 2, 0))
 }
 
 #[cfg(any(target_arch = "arm", test))]
