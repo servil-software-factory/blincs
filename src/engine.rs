@@ -1,4 +1,4 @@
-//! Internal `BLINCS-128` (`PID = 0x62`) hashing engine wrapping `blake3-servil-core`'s
+//! Internal `BLINCS-128` (`SLINCS-128[BLAKE3]`) hashing engine wrapping `blake3-servil-core`'s
 //! Z3-proved 64-bit counter-tweak single-block primitives behind one narrow boundary.
 
 use crate::params::{N, WOTS_STEPS};
@@ -8,8 +8,8 @@ use blake3_servil_core::throughput::TreeHasher;
 /// Execution dispatch policy for single-threaded `blake3-servil-core` batch operations.
 ///
 /// Both modes execute strictly on the calling thread (`blake3-servil-core` never spawns worker
-/// threads or touches a thread pool); `Bulk` permits wide SIMD execution units (AVX-512 / SME2)
-/// on the calling core whereas `OnCore` stays on lightweight on-core SIMD (`TreeHasher::on_this_core`).
+/// threads); `Bulk` permits wide SIMD execution units (AVX-512 / SME2) on the calling core
+/// whereas `OnCore` stays on lightweight on-core SIMD (`TreeHasher::on_this_core`).
 #[derive(Clone, Copy)]
 pub(crate) enum Dispatch {
     /// Wide bulk signing/keygen waves on the calling thread (AVX-512 / SME2 when available).
@@ -19,17 +19,7 @@ pub(crate) enum Dispatch {
     OnCore,
 }
 
-/// Prepare a `TreeHasher` for `key` under `dispatch`.
-#[inline]
-pub(crate) fn tree_hasher(key: &[u8; 32], dispatch: Dispatch) -> TreeHasher {
-    match dispatch {
-        #[cfg(feature = "std")]
-        Dispatch::Bulk => TreeHasher::new(Mode::Keyed(key)),
-        Dispatch::OnCore => TreeHasher::new(Mode::Keyed(key)).on_this_core(),
-    }
-}
-
-/// Prepared keyed hashing engine for all 13 structured `BLINCS-128` counter-tweak domains (`0x1..0xD`).
+/// Prepared keyed hashing engine for all 12 structured `BLINCS-128` counter-tweak domains (`0x1..0xC`).
 pub(crate) struct HashEngine {
     hasher: TreeHasher,
 }
@@ -37,10 +27,15 @@ pub(crate) struct HashEngine {
 impl HashEngine {
     #[inline]
     pub(crate) fn new(key: [u8; 32], dispatch: Dispatch) -> Self {
-        Self { hasher: tree_hasher(&key, dispatch) }
+        let hasher = match dispatch {
+            #[cfg(feature = "std")]
+            Dispatch::Bulk => TreeHasher::new(Mode::Keyed(&key)),
+            Dispatch::OnCore => TreeHasher::new(Mode::Keyed(&key)).on_this_core(),
+        };
+        Self { hasher }
     }
 
-    /// Compress one single-block (`<= 64 B`) input at exact counter `t` (`flags = 27`).
+    /// Compress one single-block (`<= 64 B`) input at exact counter `t` (`flags = 0x1B`).
     #[inline]
     pub(crate) fn compress_at(&self, input: &[u8], counter: u64) -> [u8; 32] {
         *self.hasher.compress_at(input, counter).as_bytes()
@@ -55,30 +50,17 @@ impl HashEngine {
         out
     }
 
-    /// Compress one fixed single-block (`<= 64 B`) input across consecutive counters `start..start+out.len()`.
-    #[cfg(not(feature = "std"))]
+    /// Compress an empty single-block input (`0 B`) at consecutive 64-bit counters
+    /// `start_counter..start_counter + out.len()` into 32-byte folded digests (`0x4`/`0x8` Dual PRF).
     #[inline]
-    pub(crate) fn compress_counter_range(&self, input: &[u8], start: u64, out: &mut [[u8; 32]]) {
-        self.hasher.compress_counter_range(input, start, out);
+    pub(crate) fn compress_counter_range_empty_32(&self, start_counter: u64, out: &mut [[u8; 32]]) {
+        self.hasher.compress_counter_range(&[], start_counter, out);
     }
 
-    /// Compress one fixed single-block (`<= 64 B`) input across consecutive counters, truncated to 16 bytes.
+    /// Compress `inputs.len()` fixed-width (`16`, `32`, or `64` B) inputs with per-lane 64-bit
+    /// counters into 16-byte digests.
     #[inline]
-    pub(crate) fn compress_counter_range_n(&self, input: &[u8], start: u64, out: &mut [[u8; N]]) {
-        self.hasher.compress_counter_range_trunc16(input, start, out);
-    }
-
-    /// Compress `inputs.len()` 16-byte inputs with per-lane 64-bit counters into 16-byte digests.
-    #[inline]
-    pub(crate) fn compress_many_16(&self, inputs: &[[u8; 16]], counters: &[u64], out: &mut [[u8; N]]) {
-        assert_eq!(inputs.len(), out.len());
-        assert_eq!(counters.len(), out.len());
-        self.hasher.compress_many_at_trunc16(inputs, counters, out);
-    }
-
-    /// Compress `inputs.len()` 32-byte inputs with per-lane 64-bit counters into 16-byte digests.
-    #[inline]
-    pub(crate) fn compress_many_32(&self, inputs: &[[u8; 32]], counters: &[u64], out: &mut [[u8; N]]) {
+    pub(crate) fn compress_many<const B: usize>(&self, inputs: &[[u8; B]], counters: &[u64], out: &mut [[u8; N]]) {
         assert_eq!(inputs.len(), out.len());
         assert_eq!(counters.len(), out.len());
         self.hasher.compress_many_at_trunc16(inputs, counters, out);
@@ -91,14 +73,6 @@ impl HashEngine {
     pub(crate) fn compress_many_32_seq(&self, inputs: &[[u8; 32]], start_counter: u64, out: &mut [[u8; N]]) {
         assert_eq!(inputs.len(), out.len());
         self.hasher.compress_many_32_sequential_trunc16(inputs, start_counter, out);
-    }
-
-    /// Compress `inputs.len()` 64-byte inputs with per-lane 64-bit counters into 16-byte digests.
-    #[inline]
-    pub(crate) fn compress_many_64(&self, inputs: &[[u8; 64]], counters: &[u64], out: &mut [[u8; N]]) {
-        assert_eq!(inputs.len(), out.len());
-        assert_eq!(counters.len(), out.len());
-        self.hasher.compress_many_at_trunc16(inputs, counters, out);
     }
 
     /// Advance `init.len()` 16-byte Winternitz chains by `steps` fixed iterations, incrementing each
@@ -119,13 +93,5 @@ impl HashEngine {
         assert_eq!(init.len(), out.len());
         assert!(steps <= u32::from(WOTS_STEPS));
         self.hasher.compress_chains_16_strided_trunc16(init, start_counter, lane_stride, steps, out);
-    }
-
-    /// Find the smallest offset `i < count` where compressing `input` at `start + i` yields
-    /// `(w0 & word0_mask) == 0 && (w1 & word1_mask) == 0`.
-    #[cfg(feature = "std")]
-    #[inline]
-    pub(crate) fn find_counter_range_at(&self, input: &[u8], start: u64, count: u32, word0_mask: u32, word1_mask: u32) -> Option<u32> {
-        self.hasher.find_counter_range_at(input, start, count, word0_mask, word1_mask)
     }
 }
