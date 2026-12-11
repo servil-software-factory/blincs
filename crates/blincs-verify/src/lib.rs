@@ -165,7 +165,8 @@ impl SignetId {
     /// Verify a `6,656 B` wire signature over an in-memory `message` using the wide-batched SIMD path.
     pub fn verify(&self, message: &[u8], sig: &[u8; IMPRINT_LEN]) -> Result<(), InvalidImprint> {
         let (p, root) = self.split();
-        let pub_th = TreeHasher::new(Mode::Keyed(&p)).on_this_core();
+        let pub_bulk = TreeHasher::new(Mode::Keyed(&p));
+        let pub_th = pub_bulk.clone().on_this_core();
         let mut r = [0u8; SALT_LEN];
         r.copy_from_slice(&sig[WIRE_SALT_OFF..WIRE_SALT_OFF + SALT_LEN]);
         let k_msg = *pub_th.compress_at(&r, t_k_msg()).as_bytes();
@@ -175,7 +176,7 @@ impl SignetId {
             *convenience::hash_with(Mode::Keyed(&k_msg), message).as_bytes()
         };
         let x = *pub_th.compress_at(&d_msg, t_h_msg_fin()).as_bytes();
-        if verify_slice_from_x(&pub_th, &root, &x, sig) { Ok(()) } else { Err(InvalidImprint) }
+        if verify_slice_from_x(&pub_bulk, &pub_th, &root, &x, sig) { Ok(()) } else { Err(InvalidImprint) }
     }
 
     /// Single-pass forward-streaming verification consuming the `6,656 B` signature strictly
@@ -599,7 +600,9 @@ fn stream_ht_path<E>(
     Ok(cur)
 }
 
-fn verify_slice_from_x(pub_th: &TreeHasher, expected_root: &[u8; N], x: &[u8; 32], sig: &[u8; IMPRINT_LEN]) -> bool {
+fn verify_slice_from_x(pub_bulk: &TreeHasher, pub_th: &TreeHasher, expected_root: &[u8; N], x: &[u8; 32], sig: &[u8; IMPRINT_LEN]) -> bool {
+    #[cfg(target_arch = "arm")]
+    let _ = pub_bulk;
     let (fors_idx, j) = parse_selector(x);
     let (trees, leaves) = ht_coords(j);
     let (sig_chunks, sig_rem) = sig.as_chunks::<N>();
@@ -637,7 +640,7 @@ fn verify_slice_from_x(pub_th: &TreeHasher, expected_root: &[u8; N], x: &[u8; 32
     for (l, &(wots_off, auth_off, height)) in layer_meta.iter().enumerate() {
         let l_u8 = u8::try_from(l).expect("l < 3");
         #[cfg(not(target_arch = "arm"))]
-        let mut node = verify_wots_slice_with(&mut wots_sc, pub_th, l_u8, trees[l], leaves[l], &cur, &sig[wots_off..wots_off + WOTS_LAYER_LEN]);
+        let mut node = verify_wots_slice_with(&mut wots_sc, pub_bulk, pub_th, l_u8, trees[l], leaves[l], &cur, &sig[wots_off..wots_off + WOTS_LAYER_LEN]);
         #[cfg(target_arch = "arm")]
         let mut node = verify_wots_slice_low_stack(pub_th, l_u8, trees[l], leaves[l], &cur, &sig[wots_off..wots_off + WOTS_LAYER_LEN]);
         let mut idx = usize::from(leaves[l]);
@@ -684,12 +687,22 @@ impl WotsVerifyScratch {
 #[inline]
 fn verify_wots_slice(pub_th: &TreeHasher, layer: u8, tree: u32, leaf: u16, digest: &[u8; N], wots_wire: &[u8]) -> [u8; N] {
     let mut sc = WotsVerifyScratch::new();
-    verify_wots_slice_with(&mut sc, pub_th, layer, tree, leaf, digest, wots_wire)
+    verify_wots_slice_with(&mut sc, pub_th, pub_th, layer, tree, leaf, digest, wots_wire)
 }
 
 #[cfg(not(target_arch = "arm"))]
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn verify_wots_slice_with(sc: &mut WotsVerifyScratch, pub_th: &TreeHasher, layer: u8, tree: u32, leaf: u16, digest: &[u8; N], wots_wire: &[u8]) -> [u8; N] {
+fn verify_wots_slice_with(
+    sc: &mut WotsVerifyScratch,
+    pub_bulk: &TreeHasher,
+    pub_th: &TreeHasher,
+    layer: u8,
+    tree: u32,
+    leaf: u16,
+    digest: &[u8; N],
+    wots_wire: &[u8],
+) -> [u8; N] {
     let (wots_chunks, rem) = wots_wire.as_chunks::<N>();
     assert!(rem.is_empty() && wots_chunks.len() == WOTS_LEN);
     let w_dst = wots_mt_unrank_active(digest);
@@ -827,7 +840,7 @@ fn verify_wots_slice_with(sc: &mut WotsVerifyScratch, pub_th: &TreeHasher, layer
     }
     let (blk0, rem0) = sc.endpoints.as_flattened().as_chunks::<64>();
     assert!(rem0.is_empty());
-    pub_th.compress_many_at_trunc16(blk0, &sc.w_ctr[..16], &mut sc.mid16);
+    pub_bulk.compress_many_at_trunc16(blk0, &sc.w_ctr[..16], &mut sc.mid16);
 
     let base1 = t_wots_quad(layer, tree, leaf, 1, 0);
     let ctr4 = [base1, base1 + 1, base1 + 2, base1 + 3];

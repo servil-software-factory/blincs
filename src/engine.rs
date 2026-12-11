@@ -22,17 +22,26 @@ pub(crate) enum Dispatch {
 /// Prepared keyed hashing engine for all 12 structured `BLINCS-128` counter-tweak domains (`0x1..0xC`).
 pub(crate) struct HashEngine {
     hasher: TreeHasher,
+    #[cfg(target_arch = "aarch64")]
+    bulk: TreeHasher,
 }
 
 impl HashEngine {
     #[inline]
     pub(crate) fn new(key: [u8; 32], dispatch: Dispatch) -> Self {
+        let bulk = TreeHasher::new(Mode::Keyed(&key));
         let hasher = match dispatch {
             #[cfg(feature = "std")]
-            Dispatch::Bulk => TreeHasher::new(Mode::Keyed(&key)),
-            Dispatch::OnCore => TreeHasher::new(Mode::Keyed(&key)).on_this_core(),
+            Dispatch::Bulk => bulk.clone(),
+            Dispatch::OnCore => bulk.clone().on_this_core(),
         };
-        Self { hasher }
+        #[cfg(target_arch = "aarch64")]
+        return Self { hasher, bulk };
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = bulk;
+            Self { hasher }
+        }
     }
 
     /// Compress one single-block (`<= 64 B`) input at exact counter `t` (`flags = 0x1B`).
@@ -63,6 +72,19 @@ impl HashEngine {
     pub(crate) fn compress_many<const B: usize>(&self, inputs: &[[u8; B]], counters: &[u64], out: &mut [[u8; N]]) {
         assert_eq!(inputs.len(), out.len());
         assert_eq!(counters.len(), out.len());
+        self.hasher.compress_many_at_trunc16(inputs, counters, out);
+    }
+
+    /// Compress `inputs.len()` fixed-width inputs via the bulk SIMD backend (permitting Apple
+    /// M4/M6 SME2 on 16-lane `64 B` `QuadFold64` waves while keeping small WOTS waves on-core).
+    #[cfg(not(target_arch = "arm"))]
+    #[inline]
+    pub(crate) fn compress_many_bulk<const B: usize>(&self, inputs: &[[u8; B]], counters: &[u64], out: &mut [[u8; N]]) {
+        assert_eq!(inputs.len(), out.len());
+        assert_eq!(counters.len(), out.len());
+        #[cfg(target_arch = "aarch64")]
+        self.bulk.compress_many_at_trunc16(inputs, counters, out);
+        #[cfg(not(target_arch = "aarch64"))]
         self.hasher.compress_many_at_trunc16(inputs, counters, out);
     }
 

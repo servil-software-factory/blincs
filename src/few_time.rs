@@ -32,10 +32,14 @@ pub(crate) fn fold_fors_quad(pub_eng: &HashEngine, j: u32, roots: &[[u8; N]; FOR
 }
 
 #[cfg(feature = "std")]
+const FORS_CHUNK_TREES: usize = 4;
+
+#[cfg(feature = "std")]
 struct ForsTreeScratch {
-    raw: [[u8; N]; FORS_T],
-    cur: [[u8; N]; FORS_T],
+    raw: [[u8; N]; FORS_CHUNK_TREES * FORS_T],
+    cur: [[u8; N]; FORS_CHUNK_TREES * FORS_T],
     next: [[u8; N]; FORS_T / 2],
+    tree_cur: [[u8; N]; FORS_T / 4],
     top_a: [[u8; N]; FORS_K * 128],
     top_b: [[u8; N]; FORS_K * 64],
     top_ctrs: [u64; FORS_K * 64],
@@ -50,9 +54,10 @@ thread_local! {
 impl ForsTreeScratch {
     fn new_boxed() -> Box<Self> {
         Box::new(Self {
-            raw: [[0u8; N]; FORS_T],
-            cur: [[0u8; N]; FORS_T],
+            raw: [[0u8; N]; FORS_CHUNK_TREES * FORS_T],
+            cur: [[0u8; N]; FORS_CHUNK_TREES * FORS_T],
             next: [[0u8; N]; FORS_T / 2],
+            tree_cur: [[0u8; N]; FORS_T / 4],
             top_a: [[0u8; N]; FORS_K * 128],
             top_b: [[0u8; N]; FORS_K * 64],
             top_ctrs: [0u64; FORS_K * 64],
@@ -78,42 +83,58 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, pk: &PublicKey, j: u32, fors_idx: &
     let mut roots = [[0u8; N]; FORS_K];
 
     ForsTreeScratch::with(|sc| {
-        // Phase 1: Per-tree L1D-hot reduction (`2,048` leaves = 32 KiB) down to height h = 4
-        // (128 nodes/tree; fusing 2 levels earlier cuts 32 short per-tree SME2 transitions on M4/M6
-        // while keeping the cross-tree buffer `16 x 128 x 16 B = 32 KiB` L1D-hot).
-        for (i, &target_u16) in fors_idx.iter().enumerate() {
-            let i_u8 = u8::try_from(i).expect("i < 16");
-            let target = usize::from(target_u16);
-            let rec_base = WIRE_FORS_OFF + i * FORS_RECORD_LEN;
+        // Phase 1: Process 4 trees per fused PRF+LEAF chunk (`8,192` contiguous leaves = `128 KiB`
+        // raw + `128 KiB` cur, cutting SME2 transitions 4x and eliminating 14-lane per-tree tails
+        // on Apple M4/M6 while staying L2-hot on x86-64), then reduce each tree down to h = 4.
+        for chunk in 0..(FORS_K / FORS_CHUNK_TREES) {
+            let base_tree = chunk * FORS_CHUNK_TREES;
+            let base_tree_u8 = u8::try_from(base_tree).expect("tree < 16");
+            sk.fors_prf_range(j, base_tree_u8, 0, &mut sc.raw);
+            pub_bulk.compress_chains_16_strided(&sc.raw, t_fors_leaf(j, base_tree_u8, 0), 1, 1, &mut sc.cur);
 
-            sk.fors_prf_range(j, i_u8, 0, &mut sc.raw);
-            out[rec_base..rec_base + N].copy_from_slice(&sc.raw[target]);
-            pub_bulk.compress_chains_16_strided(&sc.raw, t_fors_leaf(j, i_u8, 0), 1, 1, &mut sc.cur);
+            for rel in 0..FORS_CHUNK_TREES {
+                let i = base_tree + rel;
+                let i_u8 = u8::try_from(i).expect("i < 16");
+                let target = usize::from(fors_idx[i]);
+                let rec_base = WIRE_FORS_OFF + i * FORS_RECORD_LEN;
+                let leaf_off = rel * FORS_T;
 
-            let mut stride = FORS_T;
-            let mut in_cur = true;
-            for h in 0..4usize {
-                let np = stride / 2;
-                let h_u8 = u8::try_from(h + 1).expect("h + 1 <= 4");
-                let auth_off = rec_base + (1 + h) * N;
-                let sib_idx = (target >> h) ^ 1;
-                if in_cur {
-                    out[auth_off..auth_off + N].copy_from_slice(&sc.cur[sib_idx]);
-                    let (pairs, rem) = sc.cur[..stride].as_flattened().as_chunks::<32>();
-                    assert!(rem.is_empty());
-                    pub_bulk.compress_many_32_seq(pairs, t_fors_node(j, i_u8, h_u8, 0), &mut sc.next[..np]);
-                } else {
-                    out[auth_off..auth_off + N].copy_from_slice(&sc.next[sib_idx]);
-                    let (pairs, rem) = sc.next[..stride].as_flattened().as_chunks::<32>();
-                    assert!(rem.is_empty());
-                    pub_bulk.compress_many_32_seq(pairs, t_fors_node(j, i_u8, h_u8, 0), &mut sc.cur[..np]);
+                out[rec_base..rec_base + N].copy_from_slice(&sc.raw[leaf_off + target]);
+
+                // h = 0: 2,048 leaves in `sc.cur[leaf_off..]` -> 1,024 parents in `sc.next[..1024]`.
+                let sib0 = target ^ 1;
+                out[rec_base + N..rec_base + 2 * N].copy_from_slice(&sc.cur[leaf_off + sib0]);
+                let (pairs0, rem0) = sc.cur[leaf_off..leaf_off + FORS_T].as_flattened().as_chunks::<32>();
+                assert!(rem0.is_empty());
+                pub_bulk.compress_many_32_seq(pairs0, t_fors_node(j, i_u8, 1, 0), &mut sc.next);
+
+                // h = 1..4: ping-pong `sc.next` <-> `sc.tree_cur` (1024 -> 512 -> 256 -> 128).
+                let mut stride = FORS_T / 2;
+                let mut in_next = true;
+                for h in 1..4usize {
+                    let np = stride / 2;
+                    let h_u8 = u8::try_from(h + 1).expect("h + 1 <= 4");
+                    let auth_off = rec_base + (1 + h) * N;
+                    let sib_idx = (target >> h) ^ 1;
+                    if in_next {
+                        out[auth_off..auth_off + N].copy_from_slice(&sc.next[sib_idx]);
+                        let (pairs, rem) = sc.next[..stride].as_flattened().as_chunks::<32>();
+                        assert!(rem.is_empty());
+                        pub_bulk.compress_many_32_seq(pairs, t_fors_node(j, i_u8, h_u8, 0), &mut sc.tree_cur[..np]);
+                    } else {
+                        out[auth_off..auth_off + N].copy_from_slice(&sc.tree_cur[sib_idx]);
+                        let (pairs, rem) = sc.tree_cur[..stride].as_flattened().as_chunks::<32>();
+                        assert!(rem.is_empty());
+                        pub_bulk.compress_many_32_seq(pairs, t_fors_node(j, i_u8, h_u8, 0), &mut sc.next[..np]);
+                    }
+                    in_next = !in_next;
+                    stride = np;
                 }
-                in_cur = !in_cur;
-                stride = np;
+                // After h = 1 (next->tree_cur), h = 2 (tree_cur->next), h = 3 (next->tree_cur):
+                // 128 nodes sit in `sc.tree_cur[..128]`.
+                assert!(!in_next && stride == 128);
+                sc.top_a[i * 128..(i + 1) * 128].copy_from_slice(&sc.tree_cur[..128]);
             }
-            // After 4 iterations (even), result sits in `sc.cur[..128]`.
-            assert!(in_cur && stride == 128);
-            sc.top_a[i * 128..(i + 1) * 128].copy_from_slice(&sc.cur[..128]);
         }
 
         // Phase 2: Unified cross-tree SIMD waves across all 16 trees for h = 4..11
