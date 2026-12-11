@@ -1,12 +1,12 @@
-# BLINCS-128 (`SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`) Design Rationale
+# BLINCS (`SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`) Design Rationale
 
-This document explains the architectural choices behind **`BLINCS-128`** (`SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`, crates `blincs` and `blincs-verify`). For the normative byte-level specification, see [`SPEC.md`](SPEC.md).
+This document explains the architectural choices behind **`BLINCS`** (`SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`, crates `blincs` and `blincs-verify`). For the normative byte-level specification, see [`SPEC.md`](SPEC.md).
 
 ---
 
 ## 1. Security Target and Standard BLAKE3 Primitives
 
-BLINCS-128 (`rev 2026-12-10-r2`) targets $\ge 128$-bit QROM EU-CMA/SUF-CMA security at **$q_s = 2^{30}$ signatures across $U = 2^{50}$ concurrent users** while keeping every tree, chain, and PRF call inside a **single 64-byte standard BLAKE3 compression** with zero signature-time grinding (`p99 = mean` work):
+BLINCS (`rev 2026-12-10-r2`) targets $\ge 128$-bit QROM EU-CMA/SUF-CMA security at **$q_s = 2^{30}$ signatures across $U = 2^{50}$ concurrent users** while keeping every tree, chain, and PRF call inside a **single 64-byte standard BLAKE3 compression** with zero signature-time grinding (`p99 = mean` work):
 
 - **48-byte verifying key (`32 B pk_seed || 16 B root`) and 64-byte signing seed (`32 B sk_seed || 32 B pk_seed`):** a full 256-bit `pk_seed` used directly as the BLAKE3 keyed-hash key gives $> 128$-bit multi-user collision resistance even at $U = 2^{50}$ without carrying `pk_seed` inside each signature or hashing an extra start-of-verify key derivation block.
 - **Standard BLAKE3 counter-tweak (`t < 2^{58}`) with 32-byte folded Dual PRF (`0x4`/`0x8`):** encoding the 4-bit domain (`0x1..=0xF`) and all tree/leaf/chain coordinates directly into the 64-bit BLAKE3 block counter `t` (with `bits [63:58] = 0`) eliminates in-block ADRS headers completely. Secret PRF domains `0x4 FORS_PRF` and `0x8 WOTS_PRF` emit only the 32-byte folded root digest (`2 × 16 B` paired secrets per compression, never reading upper XOF bytes `32..63`), keeping every output strictly inside standard BLAKE3's folded output boundary.

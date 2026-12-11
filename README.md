@@ -1,6 +1,6 @@
 # BLINCS (`blincs` & `blincs-verify`)
 
-**BLINCS-128** (`SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`) produces stateless hash-based post-quantum digital signatures in Rust on standard BLAKE3: **48-byte verifying keys** (`pk_seed || root`), **6,656-byte signatures**, **zero lookup tables**, and **no signature counters** to synchronize across hosts.
+**BLINCS** (`SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`) produces stateless hash-based post-quantum digital signatures in Rust on standard BLAKE3: **48-byte verifying keys** (`pk_seed || root`), **6,656-byte signatures**, **zero lookup tables**, and **no signature counters** to synchronize across hosts.
 
 > **Pre-1.0 experimental software (unsupported):** APIs may change before 1.0, and no independent human cryptographic audit has been completed. See [`SECURITY.md`](SECURITY.md) for current boundaries and operational requirements.
 
@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Property | Value |
 |---|---|
-| Algorithm / Suite ID | **BLINCS-128** (`SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`, `BLINCS-128-w5-L64-S89-f16a11-h30-[8,8,14]`) |
+| Algorithm / Suite ID | **BLINCS** (`SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`, `BLINCS-128-w5-L64-S89-f16a11-h30-[8,8,14]`) |
 | Verifying key (`SignetId`) | **48 bytes** (`32 B pk_seed || 16 B root`) |
 | Signature (`Imprint`) | **6,656 bytes** (`6.50 KiB`, fixed zero-grinding wire layout) |
 | Signing key seed (`Signet::seed`) | **64 bytes** (`32 B sk_seed || 32 B pk_seed`) |
@@ -71,7 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Documentation
 
-- [`SPEC.md`](SPEC.md) — Normative byte-level specification for BLINCS-128 (`SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`)
+- [`SPEC.md`](SPEC.md) — Normative byte-level specification for BLINCS (`SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`)
 - [`DESIGN.md`](DESIGN.md) — Architectural rationale and single-threaded SIMD design
 - [`BENCHMARKS.md`](BENCHMARKS.md) — Compression counts, multi-host silicon results, and Cortex-M footprint
 - [`QUALITY.md`](QUALITY.md) — Verification layers, domain separation checks, and planted-fault controls

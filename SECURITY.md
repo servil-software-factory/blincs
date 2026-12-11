@@ -2,7 +2,7 @@
 
 ## Status
 
-> **Pre-1.0 — Experimental & Unsupported.** `blincs` (`0.1.0`, implementing **BLINCS-128** / `SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`) is under active development. APIs may still change before 1.0, there is no support commitment, and **no independent human cryptographic audit has been completed**. Do not rely on `blincs` to protect high-value assets until independent review is complete.
+> **Pre-1.0 — Experimental & Unsupported.** `blincs` (`0.1.0`, implementing **BLINCS** / `SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`) is under active development. APIs may still change before 1.0, there is no support commitment, and **no independent human cryptographic audit has been completed**. Do not rely on `blincs` to protect high-value assets until independent review is complete.
 
 ## Reporting a vulnerability
 
@@ -13,7 +13,7 @@ Report suspected security vulnerabilities privately through GitHub's private vul
 Callers and operators must uphold the following boundaries (see [`SPEC.md`](SPEC.md) and [`DESIGN.md`](DESIGN.md) for protocol and cryptographic details):
 
 - **Authenticate the verifying key (`SignetId`):** receiving a `SignetId` alongside a message does not identify the sender. Always verify against an expected `SignetId` obtained from a pinned configuration or authenticated channel.
-- **Per-key signing budget ($q_s = 2^{30}$ signatures across $U = 2^{50}$ users at $\ge 128$-bit QROM security):** keep aggregate signing across all copies and replicas of one signing key within the target security budget (every signing call, including retries, counts; `blincs` does not count signatures). For most deployments, bound **aggregate signing rate × key lifespan**. Unlike stateful schemes where a single counter rollback causes immediate forgery, BLINCS-128 (`rev 2026-12-10-r2`) degrades gradually if exceeded, with full 256-bit `pk_seed` in the 48-byte verifying key (`pk_seed || root`) and 32-byte folded Dual PRF on `0x4`/`0x8`.
+- **Per-key signing budget ($q_s = 2^{30}$ signatures across $U = 2^{50}$ users at $\ge 128$-bit QROM security):** keep aggregate signing across all copies and replicas of one signing key within the target security budget (every signing call, including retries, counts; `blincs` does not count signatures). For most deployments, bound **aggregate signing rate × key lifespan**. Unlike stateful schemes where a single counter rollback causes immediate forgery, BLINCS (`rev 2026-12-10-r2`) degrades gradually if exceeded, with full 256-bit `pk_seed` in the 48-byte verifying key (`pk_seed || root`) and 32-byte folded Dual PRF on `0x4`/`0x8`.
 - **Randomness and OS RNG failure:**
   - Host `Signet::imprint` / `imprint_with` draw 32 fresh bytes from the OS CSPRNG (`getrandom(2)` on Linux, `getentropy(2)` on macOS) on every call and mix them into a fast-key-erasure ratcheting key seeded from the local state file (overwriting the in-memory key on every draw so a later memory capture cannot recover randomness from past signatures). If the OS CSPRNG fails, signing panics immediately rather than producing a signature with weak or fixed randomness.
   - `#![no_std]` `CompactSignet` callers must supply 32 fresh bytes from a 256-bit-strength hardware TRNG/RBG on every production signing call and abort on any RNG error.
