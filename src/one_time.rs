@@ -492,7 +492,7 @@ pub(crate) fn verify_core(pub_eng: &HashEngine, expected_root: &[u8; N], x: &[u8
         fors_node_bases[i] = t_fors_node(coords.j, i_u8, 1, 0);
     }
     let mut cur_fors = [[0u8; N]; FORS_K];
-    pub_eng.compress_merkle_paths_bulk(
+    pub_eng.compress_merkle_paths(
         &sig_chunks[WIRE_FORS_OFF / N..WIRE_FORS_OFF / N + FORS_K * (FORS_RECORD_LEN / N)],
         FORS_RECORD_LEN / N,
         FORS_A,
@@ -716,7 +716,7 @@ fn verify_wots_layer_with(sc: &mut WotsVerifyScratch, pub_eng: &HashEngine, laye
     }
     let (blk0, rem0) = sc.endpoints.as_flattened().as_chunks::<64>();
     assert!(rem0.is_empty());
-    pub_eng.compress_many_bulk(blk0, &sc.w_ctr[..16], &mut sc.mid16);
+    pub_eng.compress_many(blk0, &sc.w_ctr[..16], &mut sc.mid16);
 
     let base1 = t_wots_quad(layer, tree, leaf, 1, 0);
     let ctr4 = [base1, base1 + 1, base1 + 2, base1 + 3];

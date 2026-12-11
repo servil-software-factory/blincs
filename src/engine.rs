@@ -22,8 +22,6 @@ pub(crate) enum Dispatch {
 /// Prepared keyed hashing engine for all 12 structured `BLINCS-128` counter-tweak domains (`0x1..0xC`).
 pub(crate) struct HashEngine {
     hasher: TreeHasher,
-    #[cfg(target_arch = "aarch64")]
-    bulk: TreeHasher,
 }
 
 impl HashEngine {
@@ -32,16 +30,10 @@ impl HashEngine {
         let bulk = TreeHasher::new(Mode::Keyed(&key));
         let hasher = match dispatch {
             #[cfg(feature = "std")]
-            Dispatch::Bulk => bulk.clone(),
-            Dispatch::OnCore => bulk.clone().on_this_core(),
+            Dispatch::Bulk => bulk,
+            Dispatch::OnCore => bulk.on_this_core(),
         };
-        #[cfg(target_arch = "aarch64")]
-        return Self { hasher, bulk };
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            let _ = bulk;
-            Self { hasher }
-        }
+        Self { hasher }
     }
 
     /// Compress one single-block (`<= 64 B`) input at exact counter `t` (`flags = 0x1B`).
@@ -75,19 +67,6 @@ impl HashEngine {
         self.hasher.compress_many_at_trunc16(inputs, counters, out);
     }
 
-    /// Compress `inputs.len()` fixed-width inputs via the bulk SIMD backend (permitting Apple
-    /// M4/M6 SME2 on 16-lane `64 B` `QuadFold64` waves while keeping small WOTS waves on-core).
-    #[cfg(not(target_arch = "arm"))]
-    #[inline]
-    pub(crate) fn compress_many_bulk<const B: usize>(&self, inputs: &[[u8; B]], counters: &[u64], out: &mut [[u8; N]]) {
-        assert_eq!(inputs.len(), out.len());
-        assert_eq!(counters.len(), out.len());
-        #[cfg(target_arch = "aarch64")]
-        self.bulk.compress_many_at_trunc16(inputs, counters, out);
-        #[cfg(not(target_arch = "aarch64"))]
-        self.hasher.compress_many_at_trunc16(inputs, counters, out);
-    }
-
     /// Compress `inputs.len()` fixed-width (`16`, `32`, or `64` B) inputs with per-lane 64-bit
     /// counters into full 32-byte digests.
     #[cfg(feature = "std")]
@@ -108,11 +87,14 @@ impl HashEngine {
     }
 
     /// Walk `out.len()` parallel binary Merkle paths of uniform `height` stored at fixed
-    /// `record_stride` slots in `records` via the bulk SIMD backend on AArch64 (permitting single-
-    /// `smstart` SME2 `merkle16` on Apple M4/M6) and the configured on-core/wide backend elsewhere.
+    /// `record_stride` slots in `records` using this engine's configured SIMD backend.
+    ///
+    /// Keeping Verify strictly `OnCore` (`NEON` on Apple M4/M6) avoids the `-740 MHz` core
+    /// downclock and pipeline-drain penalty measured when entering streaming `SME2` inside short
+    /// interleaved verify calls (`11.22 us` @ 4048 MHz vs `~8.7 us` @ 4787 MHz on Apple M6).
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub(crate) fn compress_merkle_paths_bulk(
+    pub(crate) fn compress_merkle_paths(
         &self,
         records: &[[u8; N]],
         record_stride: usize,
@@ -123,9 +105,6 @@ impl HashEngine {
         level_stride: u64,
         out: &mut [[u8; N]],
     ) {
-        #[cfg(target_arch = "aarch64")]
-        self.bulk.compress_merkle_paths_trunc16(records, record_stride, height, indices, leaf_counters, node_base_counters, level_stride, out);
-        #[cfg(not(target_arch = "aarch64"))]
         self.hasher.compress_merkle_paths_trunc16(records, record_stride, height, indices, leaf_counters, node_base_counters, level_stride, out);
     }
 
