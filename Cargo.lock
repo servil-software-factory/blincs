@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "blake3-servil-core"
-version = "0.18.0+249db98d58603a4dd4e2f33f02d417cdcc8dcf73"
+version = "0.19.0+e312713f1377cb7fbcfaa8edfc3a3612133d3bf8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7df1b36093f339a3b9b84d2c80c0470e4beb51fc22e0761f6b91856eecc2df3e"
+checksum = "57d51b6a4fa2f2284fa55c85406281c31a993fb359af0261948f0aa1875c1cc3"
 dependencies = [
  "blake3-servil-version",
 ]
 
 [[package]]
 name = "blake3-servil-version"
-version = "0.18.0+249db98d58603a4dd4e2f33f02d417cdcc8dcf73"
+version = "0.19.0+e312713f1377cb7fbcfaa8edfc3a3612133d3bf8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf4f283a1b8ed1a8a62ae5b5aaeb7faaae5d79a70c78b6a5c8e49d6394bc88f3"
+checksum = "e1d04cd8fafefdfbc5ea474924898e7dc1ca2a0e183cabb1267634be018200a4"
 
 [[package]]
 name = "blincs"
@@ -33,5 +33,5 @@ dependencies = [
 ]
 
 [metadata]
-"hashset blake3-servil-core 0.18.0+249db98d58603a4dd4e2f33f02d417cdcc8dcf73 (registry+https://github.com/rust-lang/crates.io-index)" = "blake3-inwltuu2ygws44zuc6lnde7n6etnoh2xpufr7j5bneazep4mgtla.sha256-pxy3gyet6m42honyjuwibqchbzf6wup4elqhmh3lsgcw53gc347a"
-"hashset blake3-servil-version 0.18.0+249db98d58603a4dd4e2f33f02d417cdcc8dcf73 (registry+https://github.com/rust-lang/crates.io-index)" = "blake3-p5k5cbqvnmxfqw7bbgumqm6c6k424o5nii3qkeesnyrox63awssq.sha256-x5hsqoq3r3i2rjrk4w22v237vkxf26nhbr4lnjoi4sowhff4rdzq"
+"hashset blake3-servil-core 0.19.0+e312713f1377cb7fbcfaa8edfc3a3612133d3bf8 (registry+https://github.com/rust-lang/crates.io-index)" = "blake3-km5kqo2lhrdauafv5arcgjrha3hxlmme5ceqtip4juvddp32bo7a.sha256-k7krw2spulzcqt5flscuayubymnjsp5tlgxqeymur4fkdb24dtbq"
+"hashset blake3-servil-version 0.19.0+e312713f1377cb7fbcfaa8edfc3a3612133d3bf8 (registry+https://github.com/rust-lang/crates.io-index)" = "blake3-r34smpggna5rbyeal5fqkfwk34mj7n6lp3iaatbex6h5gwide75q.sha256-4hiezwh27367xrpki5esjcmopxa4ukqoda6kxmjgoy2l4amcacsa"
