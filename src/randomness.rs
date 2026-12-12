@@ -147,6 +147,25 @@ const O_NOFOLLOW: i32 = 0x0100;
         target_arch = "powerpc64"
     )
 ))]
+const O_NONBLOCK: i32 = 0o0000_4000;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x0004;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
 const ELOOP: i32 = 40;
 #[cfg(target_os = "macos")]
 const ELOOP: i32 = 62;
@@ -176,7 +195,7 @@ compile_error!(
 fn open_private_regular_file(path: &Path) -> io::Result<File> {
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(path).map_err(|e| {
+        OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(path).map_err(|e| {
             if e.raw_os_error() == Some(ELOOP) { io::Error::new(ErrorKind::InvalidInput, "BLINCS randomness state path must not be a symlink") } else { e }
         })?
     };
@@ -332,6 +351,21 @@ impl Randomness {
         out[32..64].try_into().unwrap()
     }
 
+    fn ratchet_draw_64(&self, os_a: [u8; 32], os_b: [u8; 32]) -> [u8; 64] {
+        ensure_init();
+        let mut st = self.state.lock().expect("randomness state poisoned");
+        let counter = st.count;
+        st.count = st.count.checked_add(1).expect("randomness draw counter exhausted");
+        let mut input = [0u8; 72];
+        input[..32].copy_from_slice(&os_a);
+        input[32..64].copy_from_slice(&os_b);
+        input[64..72].copy_from_slice(&counter.to_le_bytes());
+        let mut out = [0u8; 96];
+        convenience::hash_xof(Mode::Keyed(&st.keygen_key), &input).fill(&mut out);
+        st.keygen_key.copy_from_slice(&out[..32]);
+        out[32..96].try_into().unwrap()
+    }
+
     pub(crate) fn draw_with_os(&self, os_result: io::Result<[u8; 32]>) -> [u8; 32] {
         let os_bytes = os_result.expect("BLINCS: OS cryptographic randomness failed");
         self.ratchet_draw(false, os_bytes)
@@ -344,11 +378,13 @@ impl Randomness {
         self.draw_with_os(read_os_randomness())
     }
 
-    /// Draw a domain-separated 32-byte value for [`crate::Signet::generate`], mixing fresh OS
-    /// cryptographic randomness into the ratcheting `keygen_key` and returning any OS RNG error.
-    pub(crate) fn draw_for_keygen(&self) -> io::Result<[u8; 32]> {
-        let os_bytes = read_os_randomness()?;
-        Ok(self.ratchet_draw(true, os_bytes))
+    /// Draw an indivisible 64-byte keypair seed (`sk_seed(32) || P(32)`) for
+    /// [`crate::Signet::generate`], mixing 64 fresh OS bytes into the ratcheting `keygen_key`
+    /// and returning any OS RNG error fail-closed.
+    pub(crate) fn draw_for_keygen_64(&self) -> io::Result<[u8; 64]> {
+        let os_a = read_os_randomness()?;
+        let os_b = read_os_randomness()?;
+        Ok(self.ratchet_draw_64(os_a, os_b))
     }
 
     #[cfg(test)]
