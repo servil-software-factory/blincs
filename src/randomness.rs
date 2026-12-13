@@ -58,9 +58,27 @@ pub(crate) fn read_os_randomness() -> io::Result<[u8; 32]> {
         Ok(bytes)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
     {
-        compile_error!("blincs `std` requires Linux (`getrandom(2)`) or macOS (`getentropy(2)`); for bare-metal targets build with `default-features = false`")
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(h_algorithm: *mut core::ffi::c_void, pb_buffer: *mut u8, cb_buffer: u32, dw_flags: u32) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        // Sound: `bytes` is valid writable memory of length 32; `h_algorithm = null` with
+        // `BCRYPT_USE_SYSTEM_PREFERRED_RNG` draws from the Windows kernel CSPRNG.
+        let status = unsafe { BCryptGenRandom(core::ptr::null_mut(), bytes.as_mut_ptr(), 32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+        if status != 0 {
+            return Err(io::Error::other(format!("Windows BCryptGenRandom failed with NTSTATUS 0x{:08x}", status as u32)));
+        }
+        Ok(bytes)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        compile_error!(
+            "blincs `std` requires Linux (`getrandom(2)`), macOS (`getentropy(2)`), or Windows (`BCryptGenRandom`); for bare-metal targets build with `default-features = false`"
+        )
     }
 }
 
@@ -172,6 +190,7 @@ const ELOOP: i32 = 62;
 
 #[cfg(not(any(
     target_os = "macos",
+    target_os = "windows",
     all(
         target_os = "linux",
         any(
@@ -189,9 +208,10 @@ const ELOOP: i32 = 62;
     )
 )))]
 compile_error!(
-    "blincs `std` requires an explicit atomic O_NOFOLLOW + ELOOP ABI definition (Linux on supported arches or macOS); use `default-features = false` for `#![no_std]`"
+    "blincs `std` requires an explicit atomic no-follow ABI definition (Linux on supported arches, macOS, or Windows); use `default-features = false` for `#![no_std]`"
 );
 
+#[cfg(unix)]
 fn open_private_regular_file(path: &Path) -> io::Result<File> {
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -203,12 +223,31 @@ fn open_private_regular_file(path: &Path) -> io::Result<File> {
     if !meta.file_type().is_file() {
         return Err(io::Error::new(ErrorKind::InvalidInput, "BLINCS randomness state path must be a regular file"));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 {
-            return Err(io::Error::new(ErrorKind::PermissionDenied, "BLINCS randomness state file must have no group or world permission bits"));
-        }
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(ErrorKind::PermissionDenied, "BLINCS randomness state file must have no group or world permission bits"));
+    }
+    Ok(file)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_file_attrs_reject_reparse(attrs: u32) -> io::Result<()> {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "BLINCS randomness state path must not be a symlink"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn open_private_regular_file(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let file = OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let meta = file.metadata()?;
+    windows_file_attrs_reject_reparse(meta.file_attributes())?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "BLINCS randomness state path must be a regular file"));
     }
     Ok(file)
 }
@@ -295,7 +334,9 @@ impl Randomness {
         let _ = fs::remove_file(&tmp);
         link_res?;
 
-        File::open(parent_dir(path)?)?.sync_all()
+        #[cfg(unix)]
+        File::open(parent_dir(path)?)?.sync_all()?;
+        Ok(())
     }
 
     /// Read the existing 32-byte state file at `path`, mix it with OS randomness (`getrandom` /
@@ -326,6 +367,7 @@ impl Randomness {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
+        #[cfg(unix)]
         File::open(parent_dir(path)?)?.sync_all()?;
 
         Ok(Self { state: Mutex::new(RatchetState { run_key, keygen_key, count: 0 }) })

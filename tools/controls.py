@@ -66,8 +66,8 @@ CONTROLS = [
     (
         "Randomness::initialize rejects non-private file permissions (mode & 0o077 != 0)",
         "src/randomness.rs",
-        "        if meta.permissions().mode() & 0o077 != 0 {",
-        "        if false {",
+        "    if meta.permissions().mode() & 0o077 != 0 {",
+        "    if false {",
         "randomness_ratchet_and_sink_overflow_reject_fail_closed",
         [],
     ),

@@ -7,8 +7,9 @@
 Ratcheted zero-tolerance counts over shipped Rust files (`src/*.rs` excluding `src/test.rs` and
 `#[cfg(test)]` items/blocks, stripping comments and string literals):
   unsafe_blocks      `unsafe` keyword occurrences outside the audited OS CSPRNG wrapper in
-                     `src/randomness.rs` (0 outside `src/randomness.rs`; <= 4 documented in
-                     `src/randomness.rs`, and `crates/blincs-verify` keeps `#![forbid(unsafe_code)]`)
+                     `src/randomness.rs` (0 outside `src/randomness.rs`; <= 6 documented in
+                     `src/randomness.rs` for Linux `getrandom`, macOS `getentropy`, and Windows
+                     `BCryptGenRandom`, and `crates/blincs-verify` keeps `#![forbid(unsafe_code)]`)
   debug_asserts      `debug_assert*!` invocations (invariants must hold in release builds too)
   truncation_allows  `allow(...cast_possible_truncation...)` attributes
   print_macros       `print!` / `println!` / `eprint!` / `eprintln!` / `dbg!`
@@ -117,7 +118,7 @@ def non_test_code(text):
 
 
 ALLOWED_OS_RNG_UNSAFE_FILE = os.path.join("src", "randomness.rs")
-MAX_OS_RNG_UNSAFE = 4
+MAX_OS_RNG_UNSAFE = 6
 
 
 def measure_map(files):

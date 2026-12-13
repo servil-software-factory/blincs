@@ -381,7 +381,6 @@ fn streaming_imprint_with_and_verify_with_reject_mutation() {
 #[test]
 fn randomness_ratchet_and_sink_overflow_reject_fail_closed() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = std::env::temp_dir().join(format!("blincs_rng_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -391,20 +390,34 @@ fn randomness_ratchet_and_sink_overflow_reject_fail_closed() {
     Randomness::create(&salt).unwrap();
     assert!(Randomness::create(&salt).is_err(), "create must not overwrite existing salt");
 
-    // Reject symlinks, FIFOs (must NOT block!), and non-private permissions.
-    let link = dir.join("link.salt");
-    std::os::unix::fs::symlink(&salt, &link).unwrap();
-    assert!(Randomness::initialize(&link).is_err(), "initialize must reject symlink");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Reject symlinks, FIFOs (must NOT block!), and non-private permissions.
+        let link = dir.join("link.salt");
+        std::os::unix::fs::symlink(&salt, &link).unwrap();
+        assert!(Randomness::initialize(&link).is_err(), "initialize must reject symlink");
 
-    let fifo = dir.join("fifo.salt");
-    let mkfifo_ok = std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false);
-    assert!(mkfifo_ok, "mkfifo failed");
-    assert_eq!(Randomness::initialize(&fifo).unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "initialize must reject FIFO without blocking");
+        let fifo = dir.join("fifo.salt");
+        let mkfifo_ok = std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false);
+        assert!(mkfifo_ok, "mkfifo failed");
+        assert_eq!(Randomness::initialize(&fifo).unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "initialize must reject FIFO without blocking");
 
-    let bad_perm = dir.join("world.salt");
-    std::fs::copy(&salt, &bad_perm).unwrap();
-    std::fs::set_permissions(&bad_perm, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(Randomness::initialize(&bad_perm).is_err(), "initialize must reject 0644 permissions");
+        let bad_perm = dir.join("world.salt");
+        std::fs::copy(&salt, &bad_perm).unwrap();
+        std::fs::set_permissions(&bad_perm, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Randomness::initialize(&bad_perm).is_err(), "initialize must reject 0644 permissions");
+    }
+    #[cfg(windows)]
+    {
+        assert!(Randomness::initialize(&dir).is_err(), "initialize must reject a directory");
+    }
+    assert!(crate::randomness::windows_file_attrs_reject_reparse(0x0000_0020).is_ok());
+    assert_eq!(
+        crate::randomness::windows_file_attrs_reject_reparse(0x0000_0400).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput,
+        "Windows reparse point attribute must be rejected fail-closed"
+    );
 
     let rng = Randomness::initialize(&salt).unwrap();
     let k0 = rng.run_key_snapshot();
