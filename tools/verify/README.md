@@ -7,7 +7,7 @@ independent of the machine running the checker. A successful run is not a
 certificate for a compiled binary or every build configuration.
 
 ```sh
-python3 tools/verify/run.py --controls    # fresh proofs, kernel replay, then 13 planted Rust faults
+python3 tools/verify/run.py --controls    # fresh proofs, kernel replay, then 17 planted Rust faults
 python3 tools/verify/test_verify.py       # fast completeness, pin and failure-path tests
 ```
 
@@ -22,10 +22,10 @@ its temporary output is removed. Omit `--controls` for just the positive proof.
 
 ## Guarantees that do not assume a correct signature or digest
 
-The following three slices are separately extracted in **dev and release**.
-Their raw Lean modules (including generated external templates) and local
-source digests must match across profiles. A change to either side stops the
-run; checked and wrapping arithmetic are not silently interchanged.
+The first three slices and the three message gates below are separately
+extracted in **dev and release**. Local source digests and raw Lean modules
+(including external templates) must match between profiles, except for one
+addition in `QuickVerify`. We compile and prove **both** bodies there.
 
 - **`Intake` — framing.** The two downstream slice clients use the crates'
   actual `TryFrom` conversions. Neither can return `true` unless the key is
@@ -48,6 +48,49 @@ run; checked and wrapping arithmetic are not silently interchanged.
   is the one in the extracted signer. `black_box` has identity value semantics.
   This is not a timing or physical fault-resistance result. See
   [HardenProof.lean](proof/HardenProof.lean).
+
+## What changes if long-message hashing is unavailable?
+
+Consider a caller with a supplied seed and hedge using the host `std` slice
+API. For a **0–64 byte message**, the values returned by `from_seed`, ordinary
+and hardened `imprint`, and the two in-memory verifier clients do not depend
+on how the long-message workers reply. This includes arbitrary candidate
+bytes, bad framing and a failed hedge draw. The result is about replies in
+the functional model, not timing, stateful side effects or code size.
+
+- **`Blockgate`** proves the 0.20 `TreeHasher::hash` split, including the full
+  64-byte block, and the pinned `compress_at` path to the packed worker.
+  [BlockRoute.lean](proof/BlockRoute.lean) assumes platform detection returns
+  a platform. The keyed constructor uses the separately proved **dev** model.
+- **`ShortHost`** proves that the salt pass and message-digest pass each use
+  the original slice and their respective derived keys. Initialization is
+  still required. [SliceCalls.lean](proof/SliceCalls.lean) needs no successful
+  worker reply.
+- **`QuickVerify`** proves the standalone `SignetId::verify` dispatch. It
+  hashes this slice with counter zero, without the cold `hash_with` branch.
+  [QuickRoute.lean](proof/QuickRoute.lean) proves that checked and wrapping
+  salt-end calculations both yield 32 and the two bodies agree at **all**
+  lengths, including failures, with the same callee replies.
+
+[ShortMode.lean](proof/ShortMode.lean) replaces the cold, chunk, two-child,
+parent and serial services together. As a boundary check, the modeled host
+raw digest fails for **every** longer message when all five fail.
+[GateLink.lean](proof/GateLink.lean) installs the dev workers behind the new
+gates. [ShortComplete.lean](proof/ShortComplete.lean) proves, with the
+remaining services interpreted mathematically and the long ones failing:
+
+- `same_block`: both ways of hashing a raw short slice equal one BLAKE3
+  compression with the actual byte length, counter zero and flags 27.
+- `candidate`: the composed standalone gate returns exactly the specified
+  success or invalid-imprint error for every typed candidate.
+- `roundtrip`: the two signing gates return the same **specified bytes**, and
+  both clients and the composed standalone gate accept them.
+
+This neither adds a short-only protocol nor removes the general hash from
+the product. In particular the OS randomness path is **not** replaced by a
+single compression: the key-generation ratchet uses 72 bytes. Startup,
+allocation, the supplied seed/hedge and the lower services still matter. No
+claim about the compact signer, `no_std` host or streaming paths.
 
 ## Connecting successful operations to the specification
 
@@ -92,22 +135,26 @@ See [SECURITY.md](../../SECURITY.md) for operational requirements.
 ## What CI checks
 
 - [extract_lib.py](extract_lib.py) runs pinned Charon 0.1.341 and Aeneas
-  `nightly-2026.12.12-b89ab1e` on 22 dev slices plus the 3 release repeats.
+  `nightly-2026.12.12-b89ab1e` on 25 dev slices plus the 6 release repeats.
   It checks the target, runtime checks, Cargo archives and source files, and
   compares generated files after explicit binder, name-disambiguation and
   whitespace edits. It also compares `--consts=values` with `--consts=bytes`
   for `BINOM`, `C15_9`, `BYTE_POS`, and checks the AArch64 `ct::eq_32`
   template against [DigestBlock.lean](proof/DigestBlock.lean).
-- [check.py](check.py) rebuilds 266 modules with Lean 4.36.0 and warnings as
-  errors. It audits the export of 27 theorem roots for standard axioms only
+- [check.py](check.py) rebuilds 286 modules with Lean 4.36.0 and warnings as
+  errors. It audits the export of 42 theorem roots for standard axioms only
   (`propext`, `Classical.choice`, `Quot.sound`), checks 36 required paths from
-  `deployment` and 25 additional safety paths, and replays the certificate
+  `deployment` and 78 additional safety paths, and replays the certificate
   with `leanchecker` and `leanchecker-paranoid`. Retained evidence is in
   `check/summary.json` and `check/kernel/proof.ndjson`.
 - [controls.py](controls.py) changes a domain, selector mask, selector byte,
   two Merkle writes, verifier decision, cache sibling, final message tweak,
   length check, release assertion, comparison accumulator, parent order and
-  owner tag in disposable copies. The three gate faults use release. Each
-  must change extracted functions, build the prerequisites, then fail with a
-  proof diagnostic in the intended module. A timeout, extraction failure,
-  crash or lint alone does not count. See `controls/controls_summary.json`.
+  owner tag in disposable copies. The new controls hash the salt instead
+  of the message, misroute exactly 64 bytes, drop core pinning, and set the
+  message counter to one. The last applies to **both** profiles so they still
+  agree but fail the dispatch theorem; other dual-profile faults use release.
+  Each must change the extracted function, build the prerequisites, then
+  fail with a proof diagnostic in the intended module. Timeouts, extraction
+  failures, crashes, lints alone and mixed unrelated errors do not count.
+  See `controls/controls_summary.json`.

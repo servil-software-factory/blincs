@@ -37,8 +37,12 @@ _ADDR = ' '.join(
 # These small slices treat the callee results as arbitrary. Keep the
 # pre-output checks themselves transparent, including the hardened loop.
 _GATE_CUTS = 'randomness::_ content::derive_r_x_from_slice one_time::verify_core _::sign_once'
-DUAL = ('Intake', 'Barrier', 'Harden')
+DUAL = ('Intake', 'Barrier', 'Harden', 'ShortHost', 'Blockgate', 'QuickVerify')
 PLAN = {
+    'ShortHost': ('root', 'short_host', 'rust_short_host', 'content::derive_r_x_from_slice',
+                  'params::_::derive_k_salt params::_::derive_k_msg params::_::finalize_h_msg'),
+    'QuickVerify': ('verify', 'quick_verify', 'rust_quick', 'SignetId::verify',
+                    '_::split t_k_msg t_h_msg_fin verify_slice_from_x'),
     'Barrier': ('root', 'barrier', 'rust_barrier', 'Signet::imprint', _GATE_CUTS),
     'Harden': ('root', 'harden', 'rust_harden', 'Signet::imprint', _GATE_CUTS),
     'Blincs': ('root', 'blincs', '', _ADDR + ' coding::parse_selector params::HtCoords::from_j one_time::pack_merkle_pair', ''),
@@ -81,8 +85,14 @@ PACKED = '''compress_one_at compress_many_at_on compress_many_32_seq_on compress
 FOCUS = [n + '::' + s for n in ('blincs', 'blincs_verify') for s in ['SignetId', '_::try_from', '_::as_bytes', '_::from_bytes']] + [
     'blincs::Imprint', 'blincs::params::ensure_init',
 ]
-CORE_SLICES = {'Office', 'Startup'}
+CORE_SLICES = {'Office', 'Startup', 'Blockgate'}
 LOWER_PLANS = {
+    'Blockgate': (
+        ['throughput::TreeHasher::hash', 'throughput::TreeHasher::on_this_core',
+         'Hash::as_bytes', 'initialize', 'throughput::TreeHasher::compress_at'],
+        ['throughput::_::hash_long', 'hash_one_block_root', 'platform::_::detect',
+         'self_test::ensure', 'ffi_packed::compress_one_at'], [],
+    ),
     'Intake': ('host standalone host_bytes standalone_bytes'.split(), [], FOCUS),
     'Compare': (['same'], [], ['blake3_servil_core::_::eq', 'blake3_servil_core::Hash']),
     'Startup': (['platform::Platform::detect', 'self_test::ensure'], ['self_test::run_checks', 'self_test::_::drop'], []),
@@ -100,6 +110,9 @@ LOWER_PLANS = {
 ALL = tuple(PLAN) + tuple(LOWER_PLANS)
 
 BIND_PLAN = {
+    'Blockgate': ('rust_blockgate', '[gate : Routes]'),
+    'ShortHost': ('rust_short_host', '[ops : Calls]'),
+    'QuickVerify': ('rust_quick', '[ops : Calls]'),
     'Barrier': ('rust_barrier', '[gate : ReleaseOps]'),
     'Harden': ('rust_harden', '[gate : ReleaseOps]'),
     'Host': ('rust_host', '[lib : blincs_verify.Engine] [ops : Workers]'),
@@ -222,6 +235,18 @@ def stage_consumer(src_root: Path, work_dir: Path, env: dict) -> Path:
 def bind_slice_bytes(sl: str, filename: str, source: bytes) -> bytes:
     """Apply the audited binder/disambiguation transform from raw Aeneas output to proof/<sl>/<file>."""
     assert not re.search(rb'\b(?:admit|sorry|sorryAx|axiom|unsafe|native_decide|extern)\b', source)
+    if sl == 'Blockgate' and filename == 'Types.lean':
+        # Order the auto-named platform discriminants after Office and Startup.
+        anchor = b'public import Aeneas\n'
+        assert source.count(anchor) == 1 and b'Startup.Types' not in source
+        return source.replace(anchor, anchor + b'public import Startup.Types\n')
+    if sl == 'QuickVerify' and filename == 'Release.lean':
+        # Compile BOTH bodies, without rewriting the release wrapping add.
+        bound = bind_slice_bytes(sl, 'Funs.lean', source)
+        ns = b'rust_quick'
+        assert bound.count(ns) == 2 and b'rust_quick.release' not in bound
+        assert b'namespace rust_quick\n' in bound and b'end rust_quick\n' in bound
+        return bound.replace(ns, ns + b'.release')
     if sl in BASIC:
         if sl == 'BlincsVerify' and filename == 'Funs.lean':
             tag = b'\nnamespace blincs_verify\n'
@@ -561,10 +586,21 @@ def verify_digest_eq(core_src: Path) -> dict:
     return {'arm64_template': sha(code.encode()), 'lean': sha(lean.encode()), 'instructions': len(ins)}
 
 
-def check_dual(sl: str, dev: dict, release: dict) -> None:
+def check_dual(sl: str, dev: dict, release: dict, *, bodies: tuple[bytes, bytes] | None = None) -> None:
     assert set(dev['files']) >= {'Types.lean', 'Funs.lean'} and dev['inputs'], sl
-    for key in ('inputs', 'files'):
-        assert dev[key] == release[key], f'{sl}: dev/release {key} differ; separately verify changed code'
+    assert dev['inputs'] == release['inputs'], f'{sl}: dev/release inputs differ'
+    expected = dev['files'].copy()
+    if sl == 'QuickVerify':
+        # Audit the only different line. This comparison is NOT a proof
+        # input: each file is compiled verbatim after binding its namespace.
+        assert bodies is not None
+        d, r = bodies
+        checked = 'let i ← WIRE_SALT_OFF + SALT_LEN'.encode()
+        wrapped = 'let i ← lift (Std.Usize.wrapping_add WIRE_SALT_OFF SALT_LEN)'.encode()
+        assert d.count(checked) == r.count(wrapped) == 1
+        assert sha(d) == expected['Funs.lean'] and d.replace(checked, wrapped) == r
+        expected['Funs.lean'] = sha(r)
+    assert expected == release['files'], f'{sl}: unaudited dev/release difference'
 
 
 def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tuple[dict, dict[str, Path]]:
@@ -585,14 +621,18 @@ def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tup
             expected = (proof_dir(sl) / fn).read_bytes()
             assert bound == expected, f'extracted {sl}/{fn} diverged from checked-in proof/{sl}/{fn}'
         if sl in DUAL:
-            # Independent release lowering. Only share the Lean proof for these
-            # slices if the complete RAW modules agree, before binder insertion.
+            # Share Lean modules only on byte-identical raw translations.
             rel = work_dir / 'release' / sl
             if sl in PLAN:
                 other = extract_direct_slice(sl, src_root, rel, env, release=True)
             else:
                 other = extract_lower_slice(sl, src_root, consumer_dir, core_src, rel, env, release=True)
-            check_dual(sl, meta, other)
+            if sl == 'QuickVerify':
+                raw = (rel / 'Funs.lean').read_bytes()
+                check_dual(sl, meta, other, bodies=((d / 'Funs.lean').read_bytes(), raw))
+                assert bind_slice_bytes(sl, 'Release.lean', raw) == (proof_dir(sl) / 'Release.lean').read_bytes()
+            else:
+                check_dual(sl, meta, other)
             meta['release'] = other
         return sl, d, meta
 
@@ -605,7 +645,8 @@ def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tup
             sl, d, meta = fut.result()
             slice_dirs[sl] = d
             slice_meta[sl] = meta
-            extra = f', identical release {meta["release"]["seconds"]}s' if 'release' in meta else ''
+            replay = 'separate' if sl == 'QuickVerify' else 'identical'
+            extra = f', {replay} release {meta["release"]["seconds"]}s' if 'release' in meta else ''
             print(f'[blincs-extract] PASS {sl} (dev {meta["seconds"]}s{extra})', flush=True)
     assert set(slice_meta) == set(ALL)
     assert {sl for sl, meta in slice_meta.items() if 'release' in meta} == set(DUAL)

@@ -37,19 +37,22 @@ class TestBlincsVerify(unittest.TestCase):
 
     def test_module_dag_and_static_hygiene(self):
         job_list = check.tasks()
-        self.assertEqual(len(job_list), 266)
+        self.assertEqual(len(job_list), 286)
         check.static_hygiene(job_list)
         built = {VER / d / (m + '.lean') for _, d, m in job_list}
         for d in ('proof', 'base', 'compat'):
             self.assertFalse(set((VER / d).rglob('*.lean')) - built)
         slices = {p.parent.name for p in built if p.name == 'Funs.lean'}
         self.assertEqual(slices, set(extract_lib.ALL))
-        self.assertEqual(len(slices), 22)
-        self.assertEqual(set(extract_lib.DUAL), {'Intake', 'Barrier', 'Harden'})
+        self.assertEqual(len(slices), 25)
+        self.assertEqual(set(extract_lib.DUAL), {'Intake', 'Barrier', 'Harden', 'ShortHost', 'QuickVerify', 'Blockgate'})
+        self.assertEqual({p.parent.name for p in built if p.name == 'Release.lean'}, {'QuickVerify'})
         self.assertEqual(set(extract_lib.BIND_PLAN) | extract_lib.BASIC, slices)
         self.assertEqual(len(check.REQUIRED_CHAIN), 36)
-        self.assertEqual(len(check.ROOTS), 27)
-        self.assertEqual(sum(map(len, check.SAFETY_CHAINS.values())), 25)
+        self.assertEqual(len(check.ROOTS), 42)
+        self.assertEqual(sum(map(len, check.SAFETY_CHAINS.values())), 78)
+        self.assertIn('rust_quick.release.SignetId.verify', check.SAFETY_CHAINS['Source.SingleBlock.roundtrip'])
+        self.assertIn('Source.SliceCalls.derive', check.SAFETY_CHAINS['Source.SingleBlock.roundtrip'])
         for root in check.ROOTS:
             self.assertIn('#print axioms ' + root, (VER / 'proof/FinalAudit.lean').read_text().splitlines())
 
@@ -64,6 +67,7 @@ class TestBlincsVerify(unittest.TestCase):
         self.assertIn(f'{check.MODULES} modules', readme)
         self.assertIn(f'{len(check.ROOTS)} theorem roots', readme)
         self.assertIn(f'{len(check.REQUIRED_CHAIN)} required paths', readme)
+        self.assertIn(f'{sum(map(len, check.SAFETY_CHAINS.values()))} additional safety paths', readme)
         self.assertIn(f'{len(extract_lib.ALL)} dev slices', readme)
         self.assertIn(f'{len(extract_lib.DUAL)} release repeats', readme)
 
@@ -88,13 +92,42 @@ class TestBlincsVerify(unittest.TestCase):
         files = {'Funs.lean': 'a', 'Types.lean': 'b', 'FunsExternal_Template.lean': 'c'}
         dev = {'files': files, 'inputs': {'src/lib.rs': 'd'}, 'llbc': 'dev'}
         rel = dev | {'llbc': 'release'}
-        extract_lib.check_dual('Harden', dev, rel)
-        for key in ('files', 'inputs'):
-            for k in dev[key]:
-                with self.assertRaises(AssertionError):
-                    extract_lib.check_dual('Harden', dev, rel | {key: dev[key] | {k: 'changed'}})
+        for sl in set(extract_lib.DUAL) - {'QuickVerify'}:
+            extract_lib.check_dual(sl, dev, rel)
+            for key in ('files', 'inputs'):
+                for k in dev[key]:
+                    with self.assertRaises(AssertionError):
+                        extract_lib.check_dual(sl, dev, rel | {key: dev[key] | {k: 'changed'}})
         with self.assertRaises(AssertionError):
             extract_lib.check_dual('Harden', dev | {'files': {}}, rel | {'files': {}})
+
+    def test_both_standalone_bodies_survive_binding(self):
+        folder = extract_lib.proof_dir('QuickVerify')
+        d = (folder / 'Funs.lean').read_bytes()
+        r = (folder / 'Release.lean').read_bytes()
+        binder = b'variable [ops : Calls]\n'
+        raw_d = d.replace(binder, b'')
+        raw_r = r.replace(binder, b'').replace(b'rust_quick.release', b'rust_quick')
+        self.assertEqual(extract_lib.bind_slice_bytes('QuickVerify', 'Funs.lean', raw_d), d)
+        self.assertEqual(extract_lib.bind_slice_bytes('QuickVerify', 'Release.lean', raw_r), r)
+        self.assertNotIn(b'wrapping_add', d)
+        self.assertEqual(r.count(b'Std.Usize.wrapping_add'), 1)
+
+        def meta(body):
+            return {'inputs': {'src/lib.rs': 'x'}, 'files': {'Types.lean': 'a', 'Funs.lean': extract_lib.sha(body)}}
+
+        dev = meta(raw_d)
+        release = meta(raw_r)
+        extract_lib.check_dual('QuickVerify', dev, release, bodies=(raw_d, raw_r))
+        for bad in (raw_d, raw_r + b' ', raw_r.replace(b'WIRE_SALT_OFF SALT_LEN', b'SALT_LEN SALT_LEN')):
+            with self.assertRaises(AssertionError):
+                extract_lib.check_dual('QuickVerify', dev, meta(bad), bodies=(raw_d, bad))
+        for bad in (dev, meta(raw_r + b' '), release | {'inputs': {}},
+                    release | {'files': release['files'] | {'Types.lean': 'b'}}):
+            with self.assertRaises(AssertionError):
+                extract_lib.check_dual('QuickVerify', dev, bad, bodies=(raw_d, raw_r))
+        with self.assertRaises(AssertionError):
+            extract_lib.check_dual('QuickVerify', dev, release)
 
     def test_controls_match_unique_source_lines_and_cones(self):
         names = set()
@@ -107,14 +140,17 @@ class TestBlincsVerify(unittest.TestCase):
             if sl in controls.CORE_SLICES:
                 # Bootstrap tests run before Cargo is provisioned. The control
                 # itself requires one match in authenticated registry bytes.
-                self.assertEqual(rel, {'Office': 'src/throughput.rs', 'Startup': 'src/self_test.rs'}[sl])
+                paths = {'Office': 'src/throughput.rs', 'Blockgate': 'src/throughput.rs', 'Startup': 'src/self_test.rs'}
+                self.assertEqual(rel, paths[sl])
             else:
                 src = (ROOT / rel).read_text()
                 self.assertEqual(src.count(old), 1, f'{name} in {rel}')
             cone = controls.cone_to_target(sl, mod)
             self.assertEqual(cone[-1][2], mod)
+            if sl == 'QuickVerify':
+                self.assertTrue({'QuickVerify/Release', 'QuickVerify/Funs'} <= {m for _, _, m in cone})
             slices.add(sl)
-        self.assertEqual(len(names), 13)
+        self.assertEqual(len(names), 17)
         self.assertTrue(controls.CORE_SLICES | set(extract_lib.DUAL) <= slices)
 
     def test_overlay_clean_siblings_use_full_module_names(self):
@@ -146,6 +182,16 @@ class TestBlincsVerify(unittest.TestCase):
                     'object file does not exist', 'failed to synthesize', 'interrupted'):
             for message in (why + '\n' + err, err + '\nGuard: ' + why):
                 self.assertIsNone(controls.proof_error(1, message, 'Guards'))
+
+    def test_mixed_or_unlocated_diagnostics_are_not_evidence(self):
+        err = 'QuickRoute.lean:71:3: error: unsolved goals'
+        for other in ('error: interrupted', 'lean: error: command failed', 'error(kernel): bad input',
+                      'Other.lean:1:1: error: unsolved goals', 'QuickRoute.lean:2:7: error: unexpected token',
+                      'QuickRoute.lean:2:8: error(lean.unknown): some new diagnostic',
+                      'QuickRoute.lean:5:1: error: Tactic `simp` failed: maximum number of steps exceeded',
+                      'QuickRoute.lean:3:1: error: Tactic `apply` failed: deep recursion'):
+            for pair in ((err, other), (other, err)):
+                self.assertIsNone(controls.proof_error(1, '\n'.join(pair), 'QuickRoute'))
 
     def test_no_optimized_python_or_skip_extract(self):
         for script in ('run.py', 'check.py', 'controls.py'):

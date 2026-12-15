@@ -137,14 +137,49 @@ CONTROLS: tuple[tuple[str, str, str, str, str, str], ...] = (
         'Startup',
         'Initialize',
     ),
+    (
+        'second_pass_hashes_salt',
+        'src/content.rs',
+        '    let d_msg = hash_message_slice(&k_msg, message);',
+        '    let d_msg = hash_message_slice(&k_msg, &r);',
+        'ShortHost',
+        'SliceCalls',
+    ),
+    (
+        'full_block_sent_to_tree',
+        'src/throughput.rs',
+        '            if input.len() <= crate::BLOCK_LEN {',
+        '            if input.len() < crate::BLOCK_LEN {',
+        'Blockgate',
+        'BlockRoute',
+    ),
+    (
+        'lose_core_pinning',
+        'src/throughput.rs',
+        '        self.on_this_core = true;',
+        '        self.on_this_core = false;',
+        'Blockgate',
+        'BlockRoute',
+    ),
+    (
+        'standalone_nonzero_message_counter',
+        'crates/blincs-verify/src/lib.rs',
+        '.on_this_core().compress_at(message, 0)',
+        '.on_this_core().compress_at(message, 1)',
+        'QuickVerify',
+        'QuickRoute',
+    ),
 )
 
 # Same positive diagnostic policy as BLAKE3 tools/verify/api/control_result.py.
 # A linter message can accompany a failed proof but is never enough by itself.
 _LOCATION = re.compile(r'^(.+\.lean):\d+:\d+: error(?:\([^)]*\))?: (.*)$')
+_UNLOCATED = re.compile(r'(?:^|:)\s*error(?:\([^)]*\))?:', re.I)
+_SECONDARY = {'This simp argument is unused:', 'unused termination hints, function is not recursive'}
 _PROOF_ERRORS = ('unsolved goals', 'Tactic `', 'Type mismatch', 'Application type mismatch',
-                 'omega could not', '`simp` made no progress')
-_INVALID = ('timeout', 'timed out', 'maximum number of heartbeats', 'maximum recursion depth',
+                 'Not a definitional equality: the left-hand side', 'omega could not', '`simp` made no progress')
+_INVALID = ('timeout', 'timed out', 'maximum number of steps', 'maximum number of heartbeats',
+            'maximum recursion depth', 'deep recursion', 'excessive memory consumption',
             'out of memory', 'stack overflow', 'unknown identifier', 'unknown constant',
             'unknown module', 'object file', 'failed to import', 'failed to synthesize',
             'internal error', 'segmentation fault', 'panicked', 'interrupted')
@@ -159,11 +194,17 @@ def proof_error(rc: int, output: str, module: str) -> str | None:
         message = loc[2] if loc else line
         if any(word in message.lower() for word in _INVALID):
             return None
-        if loc:
-            if not ('/' + loc[1]).endswith('/' + module + '.lean'):
+        if not loc:
+            if _UNLOCATED.search(line):
                 return None
-            if not found and message.startswith(_PROOF_ERRORS):
-                found = line
+            continue
+        if not ('/' + loc[1]).endswith('/' + module + '.lean'):
+            return None
+        if message in _SECONDARY:
+            continue
+        if not message.startswith(_PROOF_ERRORS):
+            return None
+        found = found or line
     return found
 
 
@@ -211,6 +252,8 @@ def cone_to_target(slice_name: str, target_mod: str) -> list[tuple[str, str, str
                 changed = True
 
     assert target_mod in dirty, f'{target_mod} does not depend on {slice_name}'
+    if slice_name == 'QuickVerify':
+        assert {'QuickVerify/Funs', 'QuickVerify/Release'} <= dirty & anc
     return [t for t in all_tasks if t[2] in dirty]
 
 
@@ -255,10 +298,21 @@ def run_control(
     # 1. Re-extract ONLY the mutated slice with Charon + Aeneas
     sdir = cdir / 'slice'
     release = sl in extract_lib.DUAL
-    if sl in extract_lib.PLAN:
+    profile = 'release' if release else 'dev'
+    sources = {fn: sdir / fn for fn in ('Types.lean', 'Funs.lean')}
+    if sl == 'QuickVerify':
+        # Plant the same fault in BOTH profiles. Equality of the two
+        # replies must survive; the dispatch specification must not.
+        profile = 'dev+release'
+        dev = extract_lib.extract_direct_slice(sl, csrc, sdir, env)
+        rel = extract_lib.extract_direct_slice(sl, csrc, cdir / 'release', env, release=True)
+        sources['Release.lean'] = cdir / 'release/Funs.lean'
+        bodies = (sources['Funs.lean'].read_bytes(), sources['Release.lean'].read_bytes())
+        extract_lib.check_dual(sl, dev, rel, bodies=bodies)
+    elif sl in extract_lib.PLAN:
         extract_lib.extract_direct_slice(sl, csrc, sdir, env, release=release)
     elif sl in CORE_SLICES:
-        extract_lib.extract_lower_slice(sl, ROOT, None, csrc, sdir, env)
+        extract_lib.extract_lower_slice(sl, ROOT, None, csrc, sdir, env, release=release)
     else:
         client = extract_lib.stage_consumer(csrc, cdir, env)
         extract_lib.extract_lower_slice(sl, csrc, client, core_src, sdir, env, release=release)
@@ -273,15 +327,17 @@ def run_control(
         # A line-number change in a doc comment is not a mutation.
         return re.sub(rb'/-.*?-/', b'', src, flags=re.S)
 
-    for fn in ('Types.lean', 'Funs.lean'):
-        bound = extract_lib.bind_slice_bytes(sl, fn, (sdir / fn).read_bytes())
+    for fn, src in sources.items():
+        bound = extract_lib.bind_slice_bytes(sl, fn, src.read_bytes())
         orig = (extract_lib.proof_dir(sl) / fn).read_bytes()
-        if fn == 'Funs.lean':
+        if fn in ('Funs.lean', 'Release.lean'):
             assert body(bound) != body(orig), f'{name}: mutation did not change {sl} functions'
         (overlay_src / sl / fn).write_bytes(bound)
 
     # 3. Recompile ONLY the minimal dependency cone from `sl` -> `expected_mod`
     cone = cone_to_target(sl, expected_mod)
+    dirty = {sl + '/' + Path(fn).stem for fn in sources}
+    assert dirty <= {mod for _, _, mod in cone} and cone[-1][2] == expected_mod
     seed_siblings(cone, lean_build, overlay_obj)
     libs = [overlay_obj, lean_build / 'core', lean_build / 'lean', lean_build / 'mine', aeb / '.lake/build/lib/lean']
     for pkg in sorted((aeb / '.lake/packages').iterdir()):
@@ -293,7 +349,7 @@ def run_control(
     lean_exe = str(leanbin / 'lean')
 
     for _, subdir, mod in cone:
-        if mod in (f'{sl}/Types', f'{sl}/Funs'):
+        if mod in dirty:
             root_dir = overlay_src
         else:
             root_dir = VER / subdir
@@ -313,10 +369,9 @@ def run_control(
             assert p.returncode == 0 and obj.is_file(), f'{name}: prerequisite {mod} failed (rc={p.returncode}):\n{p.stdout[-1200:]}'
         else:
             evidence = proof_error(p.returncode, p.stdout, mod)
-            if not evidence:
+            if not evidence or obj.exists():
                 raise AssertionError(f'{name}: expected proof error in {mod}, rc={p.returncode}; see {log}\n{p.stdout[:1200]}')
             elapsed = round(time.monotonic() - t0, 2)
-            profile = 'release' if release else 'dev'
             print(f'[blincs-control] PASS {name} ({sl}/{profile}) -> {evidence} ({elapsed}s)', flush=True)
             return {'name': name, 'slice': sl, 'profile': profile, 'rejected_in': mod,
                     'diagnostic': evidence, 'cone_len': len(cone), 'seconds': elapsed}

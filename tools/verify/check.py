@@ -24,7 +24,7 @@ sys.path.insert(0, str(VER))
 import extract_lib
 from run import fresh_dir
 
-MODULES = 266
+MODULES = 286
 RUST = '739adecd444342128b4ef32cbbd8352856cb1651'
 CHARON = '0.1.341'
 AENEAS = 'nightly-2026.12.12-b89ab1e'
@@ -59,7 +59,12 @@ ROOTS = (
     'Source.Guards.checked_release Source.Guards.imprint_checked Source.Guards.host_gate '
     'Source.Hardening.compare Source.Hardening.split_sign Source.Hardening.gate_reply '
     'Source.Hardening.disagree Source.Hardening.public_result Source.Hardening.imprint_checked '
-    'Source.Hardware.both_gates Source.Hardware.gated_roundtrip'
+    'Source.Hardware.both_gates Source.Hardware.gated_roundtrip '
+    'Source.BlockRoute.hash Source.BlockRoute.compress Source.SliceCalls.derive '
+    'Source.QuickRoute.profiles Source.QuickRoute.dispatch Source.QuickRoute.short '
+    'Source.SingleBlock.unavailable Source.SingleBlock.boot Source.SingleBlock.signing '
+    'Source.SingleBlock.hardened_signing Source.SingleBlock.verification Source.SingleBlock.offline_verify '
+    'Source.SingleBlock.same_block Source.SingleBlock.candidate Source.SingleBlock.roundtrip'
 ).split()
 
 REQUIRED_CHAIN = (
@@ -93,6 +98,38 @@ SAFETY_CHAINS = {
         'rust_intake.host', 'rust_intake.standalone', 'Blincs.sign',
     ),
     'Source.Startup.foreign_owner': ('rust_startup.self_test.ensure_slow_loop.body', 'Source.Startup.running'),
+    'Source.SliceCalls.derive': (
+        'rust_short_host.content.derive_r_x_from_slice', 'rust_short_host.content.hash_message_slice',
+        'rust_blockgate.throughput.TreeHasher.hash', 'Source.BlockRoute.hash', 'Source.Hardware.constructor',
+    ),
+    'Source.QuickRoute.short': (
+        'rust_quick.release.SignetId.verify', 'rust_quick.SignetId.verify',
+        'Source.QuickRoute.profiles', 'Source.QuickRoute.checked', 'Source.QuickRoute.wrapped',
+        'Source.QuickRoute.dispatch', 'Source.BlockRoute.compress', 'rust_blockgate.throughput.TreeHasher.compress_at',
+    ),
+    'Source.SingleBlock.hardened_signing': (
+        'Source.SingleBlock.signing', 'Source.SingleBlock.message', 'Source.Locality.imprint',
+        'Source.Hardware.both_gates', 'rust_host.Signet.imprint', 'rust_harden.Signet.imprint',
+    ),
+    'Source.SingleBlock.offline_verify': (
+        'Source.SingleBlock.verification', 'Source.Locality.clients', 'Source.Locality.standalone',
+        'Source.Locality.verify_bytes', 'rust_intake.host', 'rust_intake.standalone', 'Blincs.verify',
+    ),
+    'Source.SingleBlock.same_block': (
+        'Source.SingleBlock.raw_message', 'Source.SingleBlock.raw_compatible', 'Blincs.B3.short_eq',
+        'Blincs.B3.compress', 'Source.SliceCalls.digest', 'Source.QuickRoute.one',
+    ),
+    'Source.SingleBlock.candidate': (
+        'Source.SingleBlock.release_verify', 'Source.GateLink.same_verifier', 'Source.QuickRoute.short',
+        'blincs_verify.SignetId.verify', 'blincs_verify.verify_slice_from_x', 'Blincs.verify',
+    ),
+    'Source.SingleBlock.roundtrip': (
+        'Source.SingleBlock.failures', 'Source.SingleBlock.offline_roundtrip', 'Source.SingleBlock.boot',
+        'Source.SingleBlock.candidate', 'Source.SingleBlock.offline_verify', 'Source.SingleBlock.release_sign',
+        'Source.GateLink.same_pair', 'Source.SliceCalls.derive', 'Source.Hardware.exchange',
+        'rust_host.Signet.from_seed', 'rust_barrier.Signet.imprint', 'rust_harden.Signet.imprint',
+        'rust_quick.release.SignetId.verify', 'Blincs.keygen', 'Blincs.sign',
+    ),
 }
 
 REPORT_RE = re.compile(r"^'([^'\n]+)' (?:does not depend on any axioms|depends on axioms: \[([^\]]*)\])$", re.M)
@@ -184,6 +221,8 @@ def static_hygiene(job_list: list[tuple[str, str, str]]) -> None:
     assert len(files) == len(set(files)) == MODULES, len(files)
     assert len(ROOTS) == len(set(ROOTS)) and set(SAFETY_CHAINS) <= set(ROOTS)
     assert len(REQUIRED_CHAIN) == len(set(REQUIRED_CHAIN))
+    for root, path in SAFETY_CHAINS.items():
+        assert path and root not in path and len(set(path)) == len(path), root
     for m in CORE_MODS:
         assert (VER / 'reference' / 'lean' / (m + '.lean')).read_bytes() == (VER / 'base' / 'src' / 'base' / 'lean' / (m + '.lean')).read_bytes()
     assert (VER / 'reference' / 'lean' / 'Blincs' / 'Spec' / 'Transfer.lean').read_bytes() == (VER / 'base' / 'src' / 'prior' / 'Transfer.lean').read_bytes()

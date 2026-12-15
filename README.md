@@ -64,6 +64,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Run `python3 tools/verify/run.py --controls` on your checkout. The [Lean 4 proofs](tools/verify/README.md) check that both in-memory clients reject wrong wire lengths, and that `Signet::imprint` cannot return bytes unless its self-check accepted those bytes. With `glitch-hardening`, a mismatch anywhere in the two 6,656-byte results prevents release. These checks cover dev and release Rust extractions targeting `aarch64-apple-darwin`.
 
+For in-memory messages of **0–64 bytes**, the proofs also check how both signing passes and the standalone verifier hash the original message. In the model, with a supplied seed and hedge and the other services working, even failure of all long-message hash workers leaves the signature and verification decisions unchanged. This does not remove the need for startup, secure randomness or general hashing elsewhere in the product.
+
 The full signing, verification and security-reduction proofs use dev extraction and explicit contracts for lower-level services. They do not certify the compiled binary, OS entropy or physical fault resistance. For a streamed signature, **enforce the frame boundary yourself**: successful `verify_streaming` does not mean EOF.
 
 ## Documentation

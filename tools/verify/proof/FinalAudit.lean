@@ -1,6 +1,7 @@
 import Bindings
 import AdapterLaws
 import SafeRelease
+import ShortComplete
 
 /- One import must close over the complete signer and both verifiers. These
    names and the allowed axiom set are checked again outside Lean. -/
@@ -101,6 +102,29 @@ import SafeRelease
 #print axioms Source.Hardening.imprint_checked
 #print axioms Source.Hardware.both_gates
 #print axioms Source.Hardware.gated_roundtrip
+#print axioms rust_blockgate.throughput.TreeHasher.hash
+#print axioms rust_blockgate.throughput.TreeHasher.compress_at
+#print axioms rust_short_host.content.derive_r_x_from_slice
+#print axioms rust_quick.SignetId.verify
+#print axioms rust_quick.release.SignetId.verify
+#print axioms Source.BlockRoute.hash
+#print axioms Source.BlockRoute.compress
+#print axioms Source.SliceCalls.derive
+#print axioms Source.QuickRoute.profiles
+#print axioms Source.QuickRoute.dispatch
+#print axioms Source.QuickRoute.short
+#print axioms Source.SingleBlock.unavailable
+#print axioms Source.SingleBlock.boot
+#print axioms Source.SingleBlock.signing
+#print axioms Source.SingleBlock.hardened_signing
+#print axioms Source.SingleBlock.verification
+#print axioms Source.SingleBlock.offline_verify
+#print axioms Source.SingleBlock.raw_compatible
+#print axioms Source.SingleBlock.raw_message
+#print axioms Source.SingleBlock.offline_roundtrip
+#print axioms Source.SingleBlock.same_block
+#print axioms Source.SingleBlock.candidate
+#print axioms Source.SingleBlock.roundtrip
 #print axioms Source.Hardware.Encoding.le_bytes
 #print axioms Source.Hardware.Encoding.parent
 #print axioms Source.Hardware.Values.message
