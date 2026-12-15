@@ -1,0 +1,456 @@
+"""End-to-end Rust -> BLINCS spec -> SLINCS-128 -> SlincsV2Capped MU-EUF-CMA
+Lean 4 verification driver for servil-software-factory/blincs.
+
+Run from the repository root:
+    python3 tools/verify/check.py [OUTPUT_DIR]
+"""
+from __future__ import annotations
+
+import argparse
+from array import array
+from collections import Counter, deque
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+VER = ROOT / 'tools' / 'verify'
+sys.path.insert(0, str(VER))
+import extract_lib
+from run import fresh_dir
+
+MODULES = 266
+RUST = '739adecd444342128b4ef32cbbd8352856cb1651'
+CHARON = '0.1.341'
+AENEAS = 'nightly-2026.12.12-b89ab1e'
+LEAN = '611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9'
+ALLOWED = {'propext', 'Classical.choice', 'Quot.sound'}
+
+CORE_MODS = (
+    'S1_Formal SlincsV2Fors SlincsV2Reduction SlincsV2EndToEnd SlincsV2Prob '
+    'SlincsV2MuNa SlincsV2Log SlincsV2Registration SlincsV2Views SlincsV2Sampling '
+    'SlincsV2Targets SlincsV2Capped SlincsV2Wire'
+).split()
+
+BASE_MODS = (
+    'Adapters Blincs/Types Blincs/FunsExternal Blincs/Funs Selector/Types Selector/FunsExternal Selector/Funs '
+    'BlincsVerify/TypesExternal BlincsVerify/Types BlincsVerify/FunsExternal BlincsVerify/Funs '
+    'Masks/Types Masks/FunsExternal Masks/Funs Active/Types Active/FunsExternal Active/Funs '
+    'Words Addresses Octets Select Coordinates Slices MerklePair Layout For Contract Fused Group Layers Verifier '
+    'Refold Seeds Step ActiveProof Satisfiable Security Audit'
+).split()
+
+REF_MODS = (
+    'Spec/Blake3 Compress Hash Digits Tree Core API CompressProof PackProof HashProof Spec '
+    'NodeProof VerifyProof SignProof Correctness Game'
+).split()
+
+ROOTS = (
+    'Source.Hardware.end_to_end Source.Hardware.mu_euf Source.Hardware.agreement '
+    'Source.Hardware.deployment Source.Hardware.same_event Source.Hardware.compare Source.Hardware.model_eq '
+    'Source.Optimized.Loans.transcript Source.Optimized.Loans.starts Source.Optimized.generate_error '
+    'Source.Startup.ready_bound Source.Startup.value Source.Startup.foreign_owner '
+    'Source.Guards.wrong_length Source.Guards.accepted_lengths Source.Guards.draw_failure '
+    'Source.Guards.checked_release Source.Guards.imprint_checked Source.Guards.host_gate '
+    'Source.Hardening.compare Source.Hardening.split_sign Source.Hardening.gate_reply '
+    'Source.Hardening.disagree Source.Hardening.public_result Source.Hardening.imprint_checked '
+    'Source.Hardware.both_gates Source.Hardware.gated_roundtrip'
+).split()
+
+REQUIRED_CHAIN = (
+    'rust_host.Signet.from_seed rust_host.Signet.imprint rust_host.Signet.id rust_host.SignetId.verify '
+    'rust_host.SignetId.verify_bytes blincs_verify.SignetId.verify rust_farms.one_time.build_top_cache '
+    'rust_farms.one_time.sign_hypertree_host rust_farms.few_time.fors_sign_host '
+    'rust_lanes.one_time.gen_wots_leaves_tile rust_rapid.one_time.verify_wots_layer_with '
+    'rust_wave.verify_wots_slice_with rust_bin.coding.wots_mt_unrank_active '
+    'rust_intake.host rust_intake.standalone rust_issue.Signet.generate '
+    'rust_office.throughput.TreeHasher.new rust_office.throughput.TreeHasher.hash '
+    'rust_office.throughput.TreeHasher.hash_long rust_office.throughput.aarch64_parent_compress '
+    'rust_office.hasher.le_bytes Source.Hardware.Encoding.le_bytes Source.Hardware.Encoding.parent '
+    'Source.Hardware.Values.message rust_office.convenience.hash_with Source.Const.exactTables '
+    'Source.Hardware.forwarding Source.Hardware.Values.lower Source.Digest.replacement '
+    'Blincs.keygen Blincs.sign Blincs.verify Blincs.Game.refines Blincs.Game.euf_bound '
+    'Review.Transfer.implementation_bound SlincsV2Prob.Capped.slincs128_packed_capped_mu_suf_cma'
+).split()
+
+# Safety claims are separate from the capped experiment. Require paths
+# from their own exported roots, not just membership in the same export.
+SAFETY_CHAINS = {
+    'Source.Guards.accepted_lengths': ('Source.Guards.wrong_length', 'rust_intake.host', 'rust_intake.standalone'),
+    'Source.Guards.imprint_checked': ('rust_barrier.Signet.imprint', 'Source.Guards.checked_release',
+                                     'rust_barrier.Signet.sign_once', 'rust_barrier.one_time.verify_core'),
+    'Source.Hardening.disagree': ('Source.Hardening.gate_reply', 'Source.Hardening.compare',
+                                  'rust_harden.Signet.sign_from_r_x_loop.body', 'rust_harden.params.IMPRINT_LEN'),
+    'Source.Hardware.gated_roundtrip': (
+        'Source.Hardware.both_gates', 'Source.Hardware.exchange', 'Source.Guards.host_gate',
+        'Source.Hardening.public_result', 'Source.Hardening.split_sign', 'Source.Hardening.gate_reply',
+        'rust_harden.Signet.imprint', 'rust_host.Signet.imprint', 'rust_harden.one_time.verify_core',
+        'rust_intake.host', 'rust_intake.standalone', 'Blincs.sign',
+    ),
+    'Source.Startup.foreign_owner': ('rust_startup.self_test.ensure_slow_loop.body', 'Source.Startup.running'),
+}
+
+REPORT_RE = re.compile(r"^'([^'\n]+)' (?:does not depend on any axioms|depends on axioms: \[([^\]]*)\])$", re.M)
+IMPORT_RE = re.compile(r'^(?:public )?import ([A-Za-z0-9_.]+)\s*$', re.M)
+BAD_RE = re.compile(
+    r'\b(?:sorry|sorryAx|admit|native_decide|axiom|Lean\.ofReduceBool|Lean\.ofReduceNat|addDecl|run_cmd|elab)\b'
+    r'|debug\.skipKernelTC|^\s*#exit\b|@\[(?:implemented_by|extern)\b|^\s*(?:unsafe|opaque|initialize)\b',
+    re.M,
+)
+
+
+def digest(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def pinned(env: dict, aeb: Path, leanbin: Path) -> None:
+    def check_out(cmd):
+        return sp.check_output(cmd, env=env, stderr=sp.STDOUT, text=True, timeout=20)
+
+    assert f'commit-hash: {RUST}' in check_out(['rustc', '-vV'])
+    assert CHARON in check_out(['charon', 'version'])
+    assert AENEAS in check_out(['aeneas', '-version'])
+    assert LEAN in check_out([str(leanbin / 'lean'), '--version'])
+    for tool in ('leanexport', 'leanchecker', 'leanchecker-paranoid'):
+        assert (leanbin / tool).is_file(), f'missing {tool} in {leanbin}'
+    assert (aeb / '.lake' / 'build' / 'lib' / 'lean' / 'Aeneas.olean').is_file()
+
+
+def proof_topo_order() -> list[str]:
+    root = VER / 'proof'
+    mods = {p.relative_to(root).with_suffix('').as_posix(): p for p in root.rglob('*.lean')}
+    emitted: set[str] = set()
+    order: list[str] = []
+
+    def emit(m: str, stack: list[str]) -> None:
+        if m in emitted:
+            return
+        assert m not in stack, (m, stack)
+        for n in IMPORT_RE.findall(mods[m].read_text()):
+            s = n.replace('.', '/')
+            if s in mods:
+                emit(s, stack + [m])
+            else:
+                assert n in ('Aeneas', 'Transfer', 'Blincs.Game') or s in BASE_MODS, (m, n)
+        emitted.add(m)
+        order.append(m)
+
+    emit('FinalAudit', [])
+    assert set(mods) == emitted, ('orphan proof module(s)', set(mods) - emitted)
+    return order
+
+
+def tasks() -> list[tuple[str, str, str]]:
+    out: list[tuple[str, str, str]] = []
+    for m in CORE_MODS:
+        out.append(('core', 'base/src/base/lean', m))
+    out.append(('core', 'base/src/devon/lean', 'BlincsVerifyImpl'))
+    for m in ('Transfer', 'CnsBridge', 'WotsBridge'):
+        out.append(('core', 'base/src/prior', m))
+    early = ['DigestBlock', 'Compare/Types', 'Compare/FunsExternal', 'Compare/Funs']
+    for m in early:
+        out.append(('mine', 'proof', m))
+    for m in BASE_MODS:
+        if m == 'MerklePair':
+            out.append(('mine', 'proof', 'CompareLaw'))
+        out.append(('lean', 'base/proof', m))
+    out.append(('lean', 'compat', 'Blincs/Spec/Transfer'))
+    for m in REF_MODS:
+        out.append(('lean', 'reference/lean', 'Blincs/' + m))
+    for m in proof_topo_order():
+        if m not in early + ['CompareLaw']:
+            out.append(('mine', 'proof', m))
+    return out
+
+
+def input_sha256() -> str:
+    """Bind retained baselines to the Rust, extractor and Lean inputs they checked."""
+    paths = [ROOT / 'Cargo.toml', ROOT / 'Cargo.lock', ROOT / 'crates/blincs-verify/Cargo.toml',
+             VER / 'extract_lib.py', VER / 'check.py']
+    paths += [VER / d / (m + '.lean') for _, d, m in tasks()]
+    for directory in ('src', 'crates/blincs-verify/src'):
+        paths.extend((ROOT / directory).rglob('*.rs'))
+    files = {p.relative_to(ROOT).as_posix(): digest(p) for p in paths}
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+def static_hygiene(job_list: list[tuple[str, str, str]]) -> None:
+    files = [VER / d / (m + '.lean') for _, d, m in job_list]
+    assert len(files) == len(set(files)) == MODULES, len(files)
+    assert len(ROOTS) == len(set(ROOTS)) and set(SAFETY_CHAINS) <= set(ROOTS)
+    assert len(REQUIRED_CHAIN) == len(set(REQUIRED_CHAIN))
+    for m in CORE_MODS:
+        assert (VER / 'reference' / 'lean' / (m + '.lean')).read_bytes() == (VER / 'base' / 'src' / 'base' / 'lean' / (m + '.lean')).read_bytes()
+    assert (VER / 'reference' / 'lean' / 'Blincs' / 'Spec' / 'Transfer.lean').read_bytes() == (VER / 'base' / 'src' / 'prior' / 'Transfer.lean').read_bytes()
+    for line in (VER / 'reference' / 'lean' / 'Blincs' / 'SHA256SUMS').read_text().splitlines():
+        h, name = line.split('  ', 1)
+        if name.startswith('lean/'):
+            assert digest(VER / 'reference' / name) == h, name
+    for p in files:
+        text = p.read_text()
+        while '/-' in text:
+            z = re.sub(r'/-((?!/-|-/).)*-/', ' ', text, flags=re.S)
+            assert z != text, ('unclosed comment', p)
+            text = z
+        text = re.sub(r'--[^\n]*', ' ', text)
+        m = BAD_RE.search(text)
+        if m:
+            raise AssertionError(f'disallowed token {m.group(0)!r} in {p}')
+
+
+def rebuild_lean(work_dir: Path, env: dict, aeb: Path, leanbin: Path) -> tuple[Path, dict]:
+    out = work_dir / 'lean_build'
+    for d in ('core', 'lean', 'mine', 'logs'):
+        (out / d).mkdir(parents=True)
+    job_list = tasks()
+    static_hygiene(job_list)
+    lib = [aeb / '.lake/build/lib/lean'] + [
+        p / '.lake/build/lib/lean' for p in sorted((aeb / '.lake/packages').iterdir()) if (p / '.lake/build/lib/lean').is_dir()
+    ]
+    own = [out / 'core', out / 'lean', out / 'mine']
+    base_env = dict(env)
+    base_env.pop('LEAN_SRC_PATH', None)
+    base_env.pop('LEAN_SYSROOT', None)
+    base_env['LEAN_PATH'] = os.pathsep.join(map(str, own + lib))
+    lean_exe = str(leanbin / 'lean')
+    t0 = time.monotonic()
+    found: set[str] = set()
+    total_reports = 0
+    for idx, (bucket, subdir, mod) in enumerate(job_list, 1):
+        src = VER / subdir / (mod + '.lean')
+        obj = out / bucket / (mod + '.olean')
+        log = out / 'logs' / (mod.replace('/', '.') + '.log')
+        obj.parent.mkdir(parents=True, exist_ok=True)
+        expect = re.findall(r'^#print axioms\s+(\S+)', src.read_text(), re.M)
+        m_env = dict(base_env)
+        if bucket == 'core':
+            m_env['LEAN_PATH'] = str(out / 'core')
+        cmd = [
+            'timeout', '-k', '2s', '300s', lean_exe, '-s', '256000',
+            '-Dweak.linter.concreteInstances=false', '-DwarningAsError=true',
+            '-o', str(obj), mod + '.lean',
+        ]
+        with log.open('w') as fp:
+            res = sp.run(cmd, cwd=VER / subdir, env=m_env, stdout=fp, stderr=sp.STDOUT, timeout=310)
+        output = log.read_text()
+        if res.returncode != 0 or not obj.is_file() or re.search(r'(?:error|warning)[:(]|sorryAx', output):
+            sys.stderr.write(f'[blincs-lean] FAILED {subdir}/{mod} (rc={res.returncode})\n{output[-1500:]}\n')
+            raise SystemExit(1)
+        names = []
+        for n, raw in REPORT_RE.findall(output):
+            extra = {a.strip() for a in raw.split(',') if a.strip()} - ALLOWED
+            assert not extra, f'disallowed axiom on {n}: {extra}'
+            names.append(n)
+            found.add(n)
+        assert names == expect, f'{mod}: axiom report mismatch ({len(names)} vs {len(expect)})'
+        total_reports += len(names)
+        if idx % 25 == 0 or idx == len(job_list):
+            print(f'[blincs-lean] {idx:03d}/{len(job_list)} compiled ({time.monotonic() - t0:.1f}s)', flush=True)
+    assert set(ROOTS) <= found, f'unreported roots: {set(ROOTS) - found}'
+    return out, {
+        'modules': len(job_list),
+        'reports': total_reports,
+        'distinct': len(found),
+        'seconds': round(time.monotonic() - t0, 2),
+    }
+
+
+def inspect_export(ndjson: Path) -> dict:
+    names = {0: ''}
+    defs: dict[str, str] = {}
+    groups: Counter[str] = Counter()
+    rec: dict[str, tuple[int, int]] = {}
+    first = array('i')
+    second = array('i')
+    third = array('i')
+
+    def declare(k: str, x: dict) -> None:
+        n = names[x['name']]
+        assert n and n not in defs, n
+        assert not x.get('isUnsafe', False) and x.get('safety', 'safe') == 'safe', n
+        if k == 'opaque':
+            assert n.startswith(('Aeneas.Std.', 'System.Platform.', 'String.Internal.', 'Lean.')), n
+        defs[n] = k
+        if k in ('thm', 'def', 'opaque', 'types', 'ctors'):
+            rec[n] = (x['type'], x.get('value', -1))
+
+    with ndjson.open('rb') as f:
+        meta = json.loads(next(f))['meta']
+        assert meta['lean'] == {'version': '4.36.0', 'githash': LEAN}
+        assert meta['format']['version'] == '3.1.0'
+        for line in f:
+            row = json.loads(line)
+            if 'ie' in row:
+                assert len(first) == row['ie']
+                a = b = c = -1
+                if 'app' in row:
+                    t = row['app']
+                    a, b = t['fn'], t['arg']
+                elif 'const' in row:
+                    a = -(row['const']['name'] + 2)
+                elif 'proj' in row:
+                    t = row['proj']
+                    a, b = t['struct'], -(t['typeName'] + 2)
+                elif 'lam' in row or 'forallE' in row or 'letE' in row:
+                    t = row.get('lam') or row.get('forallE') or row['letE']
+                    a, b, c = t['type'], t['body'], t.get('value', -1)
+                first.append(a)
+                second.append(b)
+                third.append(c)
+            elif 'in' in row:
+                t = row.get('str') or row['num']
+                names[row['in']] = (names[t['pre']] + '.' + str(t.get('str', t.get('i')))).lstrip('.')
+            elif 'il' not in row:
+                (k, t), = row.items()
+                groups[k] += 1
+                if k == 'inductive':
+                    for ty in ('types', 'ctors', 'recs'):
+                        for v in t[ty]:
+                            declare(ty, v)
+                else:
+                    assert k in ('def', 'thm', 'axiom', 'quot', 'opaque')
+                    declare(k, t)
+
+    assert {n for n, k in defs.items() if k == 'axiom'} == ALLOWED
+    assert not ({'sorryAx', 'Lean.ofReduceBool', 'Lean.ofReduceNat'} & defs.keys())
+    assert all(defs.get(n) == 'thm' for n in ROOTS)
+    assert set(REQUIRED_CHAIN) <= defs.keys(), set(REQUIRED_CHAIN) - defs.keys()
+
+    def refs(*exprs: int) -> set[str]:
+        seen: set[int] = set()
+        out_r: set[str] = set()
+        stack = list(exprs)
+        while stack:
+            i = stack.pop()
+            if i in seen:
+                continue
+            seen.add(i)
+            if i < -1:
+                out_r.add(names[-i - 2])
+            if i < 0:
+                continue
+            stack.extend((first[i], second[i], third[i]))
+        return out_r
+
+    def require_paths(root: str, required) -> None:
+        visited = {root}
+        q = deque([root])
+        while q:
+            x = q.popleft()
+            if x not in rec:
+                continue
+            for nxt in refs(*rec[x]):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    q.append(nxt)
+        missing = set(required) - visited
+        assert not missing, f'missing dependency paths from {root}: {missing}'
+
+    require_paths('Source.Hardware.deployment', REQUIRED_CHAIN)
+    for root, required in SAFETY_CHAINS.items():
+        require_paths(root, required)
+    return {
+        'declarations': len(defs),
+        'expressions': len(first),
+        'axioms': sorted(ALLOWED),
+        'roots': len(ROOTS),
+        'chain_verified': len(REQUIRED_CHAIN),
+        'safety_paths': {root: len(chain) for root, chain in SAFETY_CHAINS.items()},
+    }
+
+
+def export_and_replay(build_dir: Path, work_dir: Path, env: dict, aeb: Path, leanbin: Path) -> dict:
+    kdir = work_dir / 'kernel'
+    kdir.mkdir(parents=True)
+    paths = [build_dir / t for t in ('core', 'lean', 'mine')]
+    paths.append(aeb / '.lake/build/lib/lean')
+    for p in sorted((aeb / '.lake/packages').iterdir()):
+        if (p / '.lake/build/lib/lean').is_dir():
+            paths.append(p / '.lake/build/lib/lean')
+    l_env = dict(env, LEAN_PATH=os.pathsep.join(map(str, paths)))
+    for k in ('LEAN_SYSROOT', 'LEAN_SRC_PATH'):
+        l_env.pop(k, None)
+    ndjson = kdir / 'proof.ndjson'
+    t0 = time.monotonic()
+    with ndjson.open('wb') as out_fh:
+        p = sp.run(
+            ['timeout', '-k', '2s', '480s', str(leanbin / 'leanexport'), 'FinalAudit', '--', *ROOTS],
+            cwd=kdir, env=l_env, stdout=out_fh, stderr=sp.PIPE,
+        )
+    if p.returncode != 0:
+        sys.stderr.write(p.stderr.decode(errors='replace'))
+        raise SystemExit(p.returncode)
+    exp_sha = digest(ndjson)
+    info = inspect_export(ndjson)
+
+    replay_env = dict(env)
+    for k in ('LEAN_PATH', 'LEAN_SYSROOT', 'LEAN_SRC_PATH'):
+        replay_env.pop(k, None)
+    checkers = ['leanchecker', 'leanchecker-paranoid']
+    replayed = {}
+    for chk in checkers:
+        tc = time.monotonic()
+        msg = sp.check_output(
+            ['timeout', '-k', '2s', '480s', str(leanbin / chk), '--from-export', str(ndjson)],
+            env=replay_env, stderr=sp.STDOUT, text=True, timeout=490,
+        ).strip()
+        assert msg == 'Lean default kernel accepts the solution', f'{chk}: {msg}'
+        replayed[chk] = round(time.monotonic() - tc, 2)
+        print(f'[blincs-kernel] PASS {chk} ({replayed[chk]}s)', flush=True)
+    assert digest(ndjson) == exp_sha
+    return info | {
+        'export_sha256': exp_sha,
+        'export_bytes': ndjson.stat().st_size,
+        'checkers': replayed,
+        'seconds': round(time.monotonic() - t0, 2),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('out_dir', type=Path, nargs='?')
+    parser.add_argument('--jobs', type=int, default=min(4, max(1, (os.cpu_count() or 2) // 2)))
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error('--jobs must be positive')
+    out_dir = fresh_dir(args.out_dir, 'blincs-check-')
+    print(f'[blincs-verify] artifacts: {out_dir}', flush=True)
+    aeb = Path(os.environ['AEB']).resolve()
+    leanbin = Path(os.environ['LEANBIN']).resolve()
+    env = dict(os.environ)
+    pinned(env, aeb, leanbin)
+
+    t0 = time.monotonic()
+    inputs = input_sha256()
+    print(f'[blincs-verify] extracting {len(extract_lib.ALL)} dev + {len(extract_lib.DUAL)} release Rust slices '
+          f'+ const tables + ct::eq_32 (jobs={args.jobs})...', flush=True)
+    ext_info, _ = extract_lib.extract_all(ROOT, out_dir, env, jobs=args.jobs)
+    print(f'[blincs-verify] rebuilding all {MODULES} Lean 4 modules from source...', flush=True)
+    build_dir, build_info = rebuild_lean(out_dir, env, aeb, leanbin)
+    print('[blincs-verify] exporting proof certificate & replaying with leanchecker...', flush=True)
+    kern_info = export_and_replay(build_dir, out_dir, env, aeb, leanbin)
+    assert input_sha256() == inputs, 'verification inputs changed during run'
+    summary = {
+        'target': extract_lib.TARGET,
+        'input_sha256': inputs,
+        'elapsed_seconds': round(time.monotonic() - t0, 2),
+        'extract': ext_info,
+        'build': build_info,
+        'kernel': kern_info,
+    }
+    (out_dir / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    print(
+        f'[blincs-verify] PASS: {build_info["modules"]} modules, {kern_info["declarations"]} decls, '
+        f'{kern_info["chain_verified"]} chain checkpoints replayed in {summary["elapsed_seconds"]}s '
+        f'(sha256={kern_info["export_sha256"][:16]}...)',
+        flush=True,
+    )
+
+
+if __name__ == '__main__':
+    main()

@@ -13,6 +13,12 @@
 | Self-check & glitch hardening | `Signet::imprint`, `Signet::imprint_with`, `CompactSignet::imprint_into`, and `CompactSignet::imprint_with_into` run pre-output `verify_core` (reusing `X`, the output of `H_MSG_FIN`) and Cache Rule `C3` before returning and fail stop on mismatch. Streaming signing (`imprint_with` / `imprint_with_into`) also checks pass-2 keyed `H_SALT` equality in constant time via `blake3-servil-core`'s `Hash::eq`. Opt-in Cargo feature `glitch-hardening` runs two independent signing passes and checks constant-time equality behind `core::hint::black_box` barriers before pre-output `verify_core`. | Faults in `H_MSG` before `verify_core` are not re-hashed by an extra message pass. |
 | Formal assembly proofs & multi-host silicon benchmarks | All counter-tweak SIMD kernels in `blake3-servil-core` are formally Z3-proved across x86-64 and AArch64. [`servil-software-factory/bench-sigs`](https://servil-software-factory.github.io/bench-sigs/) measures wall time, cycles, instructions, clock frequency, and load across dedicated real-silicon hosts (`--when-quiet --layout-pad 0/512/1024/1536`). | Machines other than those explicitly reported; thermal or host interference on non-dedicated hardware. |
 
+## Source-level verification
+
+[The Lean suite](tools/verify/README.md) re-extracts 22 Rust slices for `aarch64-apple-darwin` and repeats 3 in release: in-memory key/signature framing, the host signing self-check, and the `glitch-hardening` comparison. These guards are proved even for arbitrary worker replies. The 266-module dev chain connects the actual source paths to the executable specification and the capped multi-user bound, conditional on the lower services and experiment assumptions. It does not certify machine code, entropy, timing, hardware faults, streaming or the compact signer.
+
+The CI job exports 27 proof roots, checks dependency paths and replays with both Lean kernel checkers. Its **13 planted Rust faults** are separate from the 23 test controls above. A failed extraction, failed prerequisite, timeout or lint alone is not a proof rejection.
+
 ## Reproduction commands
 
 Linux CI runs the full gate, including the Python oracle and planted controls.
@@ -22,4 +28,6 @@ workspace tests (default and `glitch-hardening`), `no_std` library tests and doc
 ```sh
 python3 tools/land.py
 cargo causal --base origin/main --locked
+python3 tools/verify/test_verify.py
+python3 tools/verify/run.py --controls
 ```

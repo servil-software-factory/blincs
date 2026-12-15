@@ -685,7 +685,7 @@ fn verify_wots_slice(pub_th: &TreeHasher, layer: u8, tree: u32, leaf: u16, diges
 }
 
 #[cfg(not(target_arch = "arm"))]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::needless_range_loop, reason = "Explicit SIMD loop bounds keep the schedule extractable by Aeneas")]
 #[inline]
 fn verify_wots_slice_with(sc: &mut WotsVerifyScratch, pub_th: &TreeHasher, layer: u8, tree: u32, leaf: u16, digest: &[u8; N], wots_wire: &[u8]) -> [u8; N] {
     let (wots_chunks, rem) = wots_wire.as_chunks::<N>();
@@ -696,63 +696,81 @@ fn verify_wots_slice_with(sc: &mut WotsVerifyScratch, pub_th: &TreeHasher, layer
 
     #[cfg(target_arch = "aarch64")]
     {
-        for (s, &c_u8) in w_dst[0..6].iter().enumerate() {
+        for s in 0..6usize {
+            let c_u8 = w_dst[s];
             sc.w_a[s] = wots_chunks[usize::from(c_u8)];
             sc.w_ctr[s] = t_wots_chain(layer, tree, leaf, c_u8, 0);
         }
-        for (s, &c_u8) in w_dst[6..15].iter().enumerate() {
+        for s in 0..9usize {
+            let c_u8 = w_dst[6 + s];
             sc.w_a[6 + s] = wots_chunks[usize::from(c_u8)];
             sc.w_ctr[6 + s] = t_wots_chain(layer, tree, leaf, c_u8, 1);
         }
-        for (s, &c_u8) in w_dst[15..22].iter().enumerate() {
+        for s in 0..7usize {
+            let c_u8 = w_dst[15 + s];
             sc.w_a[15 + s] = wots_chunks[usize::from(c_u8)];
             sc.w_ctr[15 + s] = t_wots_chain(layer, tree, leaf, c_u8, 2);
         }
         pub_th.compress_many_at_trunc16(&sc.w_a[..22], &sc.w_ctr[..22], &mut sc.w_b[..22]);
-        for ctr in &mut sc.w_ctr[..22] {
-            *ctr += 1;
+        for i in 0..22usize {
+            sc.w_ctr[i] += 1;
         }
         pub_th.compress_many_at_trunc16(&sc.w_b[..22], &sc.w_ctr[..22], &mut sc.w_a[..22]);
-        for (&c_u8, &val) in w_dst[15..22].iter().zip(&sc.w_a[15..22]) {
+        for i in 0..7usize {
+            let c_u8 = w_dst[15 + i];
+            let val = sc.w_a[15 + i];
             sc.endpoints[usize::from(c_u8)] = val;
         }
-        for ctr in &mut sc.w_ctr[..15] {
-            *ctr += 1;
+        for i in 0..15usize {
+            sc.w_ctr[i] += 1;
         }
-        for (s, &c_u8) in w_dst[22..27].iter().enumerate() {
+        for s in 0..5usize {
+            let c_u8 = w_dst[22 + s];
             sc.w_a[15 + s] = wots_chunks[usize::from(c_u8)];
             sc.w_ctr[15 + s] = t_wots_chain(layer, tree, leaf, c_u8, 2);
         }
-        for (s, &c_u8) in w_dst[27..29].iter().enumerate() {
+        for s in 0..2usize {
+            let c_u8 = w_dst[27 + s];
             sc.w_a[20 + s] = wots_chunks[usize::from(c_u8)];
             sc.w_ctr[20 + s] = t_wots_chain(layer, tree, leaf, c_u8, 3);
         }
         pub_th.compress_many_at_trunc16(&sc.w_a[..22], &sc.w_ctr[..22], &mut sc.w_b[..22]);
-        for (&c_u8, &val) in w_dst[6..15].iter().zip(&sc.w_b[6..15]) {
+        for i in 0..9usize {
+            let c_u8 = w_dst[6 + i];
+            let val = sc.w_b[6 + i];
             sc.endpoints[usize::from(c_u8)] = val;
         }
-        for (&c_u8, &val) in w_dst[27..29].iter().zip(&sc.w_b[20..22]) {
+        for i in 0..2usize {
+            let c_u8 = w_dst[27 + i];
+            let val = sc.w_b[20 + i];
             sc.endpoints[usize::from(c_u8)] = val;
         }
-        for ctr in &mut sc.w_ctr[..6] {
-            *ctr += 1;
+        for i in 0..6usize {
+            sc.w_ctr[i] += 1;
         }
         for s in 0..5 {
             sc.w_b[6 + s] = sc.w_b[15 + s];
             sc.w_ctr[6 + s] = sc.w_ctr[15 + s] + 1;
         }
-        for (s, &c_u8) in w_dst[29..41].iter().enumerate() {
+        for s in 0..12usize {
+            let c_u8 = w_dst[29 + s];
             sc.w_b[11 + s] = wots_chunks[usize::from(c_u8)];
             sc.w_ctr[11 + s] = t_wots_chain(layer, tree, leaf, c_u8, 3);
         }
         pub_th.compress_many_at_trunc16(&sc.w_b[..23], &sc.w_ctr[..23], &mut sc.w_a[..23]);
-        for (&c_u8, &val) in w_dst[0..6].iter().zip(&sc.w_a[0..6]) {
+        for i in 0..6usize {
+            let c_u8 = w_dst[i];
+            let val = sc.w_a[i];
             sc.endpoints[usize::from(c_u8)] = val;
         }
-        for (&c_u8, &val) in w_dst[22..27].iter().zip(&sc.w_a[6..11]) {
+        for i in 0..5usize {
+            let c_u8 = w_dst[22 + i];
+            let val = sc.w_a[6 + i];
             sc.endpoints[usize::from(c_u8)] = val;
         }
-        for (&c_u8, &val) in w_dst[29..41].iter().zip(&sc.w_a[11..23]) {
+        for i in 0..12usize {
+            let c_u8 = w_dst[29 + i];
+            let val = sc.w_a[11 + i];
             sc.endpoints[usize::from(c_u8)] = val;
         }
     }
@@ -820,8 +838,8 @@ fn verify_wots_slice_with(sc: &mut WotsVerifyScratch, pub_th: &TreeHasher, layer
     }
 
     let base0 = t_wots_quad(layer, tree, leaf, 0, 0);
-    for (q, slot) in sc.w_ctr.iter_mut().take(16).enumerate() {
-        *slot = base0 + u64::try_from(q).expect("q < 16");
+    for q in 0..16usize {
+        sc.w_ctr[q] = base0 + u64::try_from(q).expect("q < 16");
     }
     let (blk0, rem0) = sc.endpoints.as_flattened().as_chunks::<64>();
     assert!(rem0.is_empty());

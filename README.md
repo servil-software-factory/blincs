@@ -60,9 +60,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Platforms:** Host (`std`): Linux (`x86_64`, `aarch64`, `riscv64`), macOS (`aarch64`), Windows (`x86_64`). `#![no_std]`: bare-metal `x86_64`, `aarch64`, `riscv64`, and Arm Cortex-M33/M55 (`thumbv8m.main-none-eabi{,hf}`).
 - **Signing budget & fault hardening:** Rotate each key within **10^9 (one billion) signatures** across all replicas, and see [`SECURITY.md`](SECURITY.md) for randomness, `glitch-hardening`, and crash-only rules.
 
+## Check the source before building
+
+Run `python3 tools/verify/run.py --controls` on your checkout. The [Lean 4 proofs](tools/verify/README.md) check that both in-memory clients reject wrong wire lengths, and that `Signet::imprint` cannot return bytes unless its self-check accepted those bytes. With `glitch-hardening`, a mismatch anywhere in the two 6,656-byte results prevents release. These checks cover dev and release Rust extractions targeting `aarch64-apple-darwin`.
+
+The full signing, verification and security-reduction proofs use dev extraction and explicit contracts for lower-level services. They do not certify the compiled binary, OS entropy or physical fault resistance. For a streamed signature, **enforce the frame boundary yourself**: successful `verify_streaming` does not mean EOF.
+
 ## Documentation
 
 - [BLINCS Portal & Papers](https://servil-software-factory.github.io/blincs-paper/) — design rationale, normative specification, formal proofs, and comparison
 - [Live Benchmarks (`bench-sigs`)](https://servil-software-factory.github.io/bench-sigs/) — multi-host timings and Cortex-M footprint
 - [`SECURITY.md`](SECURITY.md) — Rust operator obligations and timing contracts
 - [`QUALITY.md`](QUALITY.md) — verification layers and planted-fault controls
+- [`tools/verify/README.md`](tools/verify/README.md) — one-command Lean 4 end-to-end Rust → BLINCS → SLINCS-128 → `MU-EUF-CMA` proof suite (`python3 tools/verify/run.py --controls`)

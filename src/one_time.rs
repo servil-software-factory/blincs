@@ -106,6 +106,7 @@ impl TopCache {
 /// `capture_rel` (`digest` -> `sig_out`) in the same pass.
 #[cfg(feature = "std")]
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::needless_range_loop, reason = "Explicit SIMD loop bounds keep the schedule extractable by Aeneas")]
 fn gen_wots_leaves_tile(
     sc: &mut WotsTileScratch,
     sk: &SecretKey,
@@ -123,61 +124,7 @@ fn gen_wots_leaves_tile(
     sk.wots_prf_range(layer, tree, leaf_start, 0, &mut sc.raw[..n_chains]);
 
     if let Some((rel, digest, sig_out)) = capture {
-        assert!(rel < count && sig_out.len() == WOTS_LAYER_LEN);
-        let v = wots_mt_unrank(digest);
-        if rel > 0 {
-            let prefix = rel * WOTS_LEN;
-            pub_bulk.compress_chains_16_strided(
-                &sc.raw[..prefix],
-                t_wots_chain(layer, tree, leaf_start, 0, 0),
-                4,
-                u32::from(WOTS_STEPS),
-                &mut sc.cur[..prefix],
-            );
-        }
-        // Active leaf `WOTS_SignCapture`: 4 x 64-lane SIMD waves (0 wasted compressions!).
-        let rel_leaf = leaf_start + u16::try_from(rel).expect("rel < 256");
-        let base_off = rel * WOTS_LEN;
-        let mut a = [[0u8; N]; WOTS_LEN];
-        let mut b = [[0u8; N]; WOTS_LEN];
-        a.copy_from_slice(&sc.raw[base_off..base_off + WOTS_LEN]);
-        let mut in_a = true;
-        for step in 0..WOTS_STEPS {
-            let cut_match = WOTS_STEPS - step;
-            let src = if in_a { &a } else { &b };
-            for (c, &vc) in v.iter().enumerate() {
-                if vc == cut_match {
-                    sig_out[c * N..(c + 1) * N].copy_from_slice(&src[c]);
-                }
-            }
-            let ctr = t_wots_chain(layer, tree, rel_leaf, 0, step);
-            if in_a {
-                pub_oc.compress_chains_16_strided(&a, ctr, 4, 1, &mut b);
-            } else {
-                pub_oc.compress_chains_16_strided(&b, ctr, 4, 1, &mut a);
-            }
-            in_a = !in_a;
-        }
-        // After 4 steps (even), final endpoints sit in `a`; capture `v[c] == 0` (`cut == 4`).
-        assert!(in_a);
-        for (c, &vc) in v.iter().enumerate() {
-            if vc == 0 {
-                sig_out[c * N..(c + 1) * N].copy_from_slice(&a[c]);
-            }
-        }
-        sc.cur[base_off..base_off + WOTS_LEN].copy_from_slice(&a);
-
-        if rel + 1 < count {
-            let start_off = (rel + 1) * WOTS_LEN;
-            let next_leaf = leaf_start + u16::try_from(rel + 1).expect("rel + 1 <= 256");
-            pub_bulk.compress_chains_16_strided(
-                &sc.raw[start_off..n_chains],
-                t_wots_chain(layer, tree, next_leaf, 0, 0),
-                4,
-                u32::from(WOTS_STEPS),
-                &mut sc.cur[start_off..n_chains],
-            );
-        }
+        active_tile(sc, pub_bulk, pub_oc, layer, tree, leaf_start, count, n_chains, rel, digest, sig_out);
     } else {
         pub_bulk.compress_chains_16_strided(
             &sc.raw[..n_chains],
@@ -194,8 +141,8 @@ fn gen_wots_leaves_tile(
         let leaf = leaf_start + u16::try_from(i).expect("i < 256");
         let base = t_wots_quad(layer, tree, leaf, 0, 0);
         let dst = &mut sc.ctrs[i * 16..(i + 1) * 16];
-        for (q, slot) in dst.iter_mut().enumerate() {
-            *slot = base + u64::try_from(q).expect("q < 16");
+        for q in 0..16usize {
+            dst[q] = base + u64::try_from(q).expect("q < 16");
         }
     }
     let (blk0, rem0) = sc.cur[..n_chains].as_flattened().as_chunks::<64>();
@@ -216,9 +163,9 @@ fn gen_wots_leaves_tile(
     assert!(rem1.is_empty());
     pub_bulk.compress_many(blk1, &sc.ctrs[..n1], &mut sc.mid1[..n1]);
 
-    for (i, ctr) in sc.ctrs.iter_mut().take(count).enumerate() {
+    for i in 0..count {
         let leaf = leaf_start + u16::try_from(i).expect("i < 256");
-        *ctr = t_wots_quad(layer, tree, leaf, 2, 0);
+        sc.ctrs[i] = t_wots_quad(layer, tree, leaf, 2, 0);
     }
     let (blk2, rem2) = sc.mid1[..n1].as_flattened().as_chunks::<64>();
     assert!(rem2.is_empty());
@@ -564,6 +511,7 @@ pub(crate) fn verify_wots_layer(pub_eng: &HashEngine, layer: u8, tree: u32, leaf
 }
 
 #[cfg(not(target_arch = "arm"))]
+#[expect(clippy::needless_range_loop, reason = "Explicit SIMD loop bounds keep the schedule extractable by Aeneas")]
 #[inline]
 fn verify_wots_layer_with(sc: &mut WotsVerifyScratch, pub_eng: &HashEngine, layer: u8, tree: u32, leaf: u16, digest: &[u8; N], wots_wire: &[u8]) -> [u8; N] {
     let (wots_chunks, rem) = wots_wire.as_chunks::<N>();
@@ -577,67 +525,85 @@ fn verify_wots_layer_with(sc: &mut WotsVerifyScratch, pub_eng: &HashEngine, laye
     #[cfg(target_arch = "aarch64")]
     {
         // 22 -> 22 -> 22 -> 23 schedule aligned to 11-lane NEON p11 (cuts 30 -> 24 p11 calls/verify).
-        for (s, &c_u8) in w_dst[0..6].iter().enumerate() {
+        for s in 0..6usize {
+            let c_u8 = w_dst[s];
             sc.w_a[s] = wots_chunks[usize::from(c_u8)];
             sc.w_ctr[s] = chain_base | (u64::from(c_u8) << 2);
         }
-        for (s, &c_u8) in w_dst[6..15].iter().enumerate() {
+        for s in 0..9usize {
+            let c_u8 = w_dst[6 + s];
             sc.w_a[6 + s] = wots_chunks[usize::from(c_u8)];
             sc.w_ctr[6 + s] = chain_base | (u64::from(c_u8) << 2) | 1;
         }
-        for (s, &c_u8) in w_dst[15..22].iter().enumerate() {
+        for s in 0..7usize {
+            let c_u8 = w_dst[15 + s];
             sc.w_a[15 + s] = wots_chunks[usize::from(c_u8)];
             sc.w_ctr[15 + s] = chain_base | (u64::from(c_u8) << 2) | 2;
         }
         // Wave 0 (22): v4@0, v3@1, v2[0..7]@2
         pub_eng.compress_many(&sc.w_a[..22], &sc.w_ctr[..22], &mut sc.w_b[..22]);
-        for ctr in &mut sc.w_ctr[..22] {
-            *ctr += 1;
+        for i in 0..22usize {
+            sc.w_ctr[i] += 1;
         }
         // Wave 1 (22): v4@1, v3@2, v2[0..7]@3 (done)
         pub_eng.compress_many(&sc.w_b[..22], &sc.w_ctr[..22], &mut sc.w_a[..22]);
-        for (&c_u8, &val) in w_dst[15..22].iter().zip(&sc.w_a[15..22]) {
+        for i in 0..7usize {
+            let c_u8 = w_dst[15 + i];
+            let val = sc.w_a[15 + i];
             sc.endpoints[usize::from(c_u8)] = val;
         }
-        for ctr in &mut sc.w_ctr[..15] {
-            *ctr += 1;
+        for i in 0..15usize {
+            sc.w_ctr[i] += 1;
         }
         // Wave 2 (22): v4@2, v3@3 (done), v2[7..12]@2, v1[0..2]@3 (done)
-        for (s, &c_u8) in w_dst[22..27].iter().enumerate() {
+        for s in 0..5usize {
+            let c_u8 = w_dst[22 + s];
             sc.w_a[15 + s] = wots_chunks[usize::from(c_u8)];
             sc.w_ctr[15 + s] = chain_base | (u64::from(c_u8) << 2) | 2;
         }
-        for (s, &c_u8) in w_dst[27..29].iter().enumerate() {
+        for s in 0..2usize {
+            let c_u8 = w_dst[27 + s];
             sc.w_a[20 + s] = wots_chunks[usize::from(c_u8)];
             sc.w_ctr[20 + s] = chain_base | (u64::from(c_u8) << 2) | 3;
         }
         pub_eng.compress_many(&sc.w_a[..22], &sc.w_ctr[..22], &mut sc.w_b[..22]);
-        for (&c_u8, &val) in w_dst[6..15].iter().zip(&sc.w_b[6..15]) {
+        for i in 0..9usize {
+            let c_u8 = w_dst[6 + i];
+            let val = sc.w_b[6 + i];
             sc.endpoints[usize::from(c_u8)] = val;
         }
-        for (&c_u8, &val) in w_dst[27..29].iter().zip(&sc.w_b[20..22]) {
+        for i in 0..2usize {
+            let c_u8 = w_dst[27 + i];
+            let val = sc.w_b[20 + i];
             sc.endpoints[usize::from(c_u8)] = val;
         }
-        for ctr in &mut sc.w_ctr[..6] {
-            *ctr += 1;
+        for i in 0..6usize {
+            sc.w_ctr[i] += 1;
         }
         for s in 0..5 {
             sc.w_b[6 + s] = sc.w_b[15 + s];
             sc.w_ctr[6 + s] = sc.w_ctr[15 + s] + 1;
         }
-        for (s, &c_u8) in w_dst[29..41].iter().enumerate() {
+        for s in 0..12usize {
+            let c_u8 = w_dst[29 + s];
             sc.w_b[11 + s] = wots_chunks[usize::from(c_u8)];
             sc.w_ctr[11 + s] = chain_base | (u64::from(c_u8) << 2) | 3;
         }
         // Wave 3 (23 = 2 x 11 + 1): v4@3, v2[7..12]@3, v1[2..14]@3 (all done)
         pub_eng.compress_many(&sc.w_b[..23], &sc.w_ctr[..23], &mut sc.w_a[..23]);
-        for (&c_u8, &val) in w_dst[0..6].iter().zip(&sc.w_a[0..6]) {
+        for i in 0..6usize {
+            let c_u8 = w_dst[i];
+            let val = sc.w_a[i];
             sc.endpoints[usize::from(c_u8)] = val;
         }
-        for (&c_u8, &val) in w_dst[22..27].iter().zip(&sc.w_a[6..11]) {
+        for i in 0..5usize {
+            let c_u8 = w_dst[22 + i];
+            let val = sc.w_a[6 + i];
             sc.endpoints[usize::from(c_u8)] = val;
         }
-        for (&c_u8, &val) in w_dst[29..41].iter().zip(&sc.w_a[11..23]) {
+        for i in 0..12usize {
+            let c_u8 = w_dst[29 + i];
+            let val = sc.w_a[11 + i];
             sc.endpoints[usize::from(c_u8)] = val;
         }
     }
@@ -711,8 +677,8 @@ fn verify_wots_layer_with(sc: &mut WotsVerifyScratch, pub_eng: &HashEngine, laye
 
     // QuadFold64: 16 -> 4 -> 1 (16-lane lvl 0 uses Bulk SME2 on Apple M4/M6, saving ~410 ns/verify).
     let base0 = t_wots_quad(layer, tree, leaf, 0, 0);
-    for (q, slot) in sc.w_ctr.iter_mut().take(16).enumerate() {
-        *slot = base0 + u64::try_from(q).expect("q < 16");
+    for q in 0..16usize {
+        sc.w_ctr[q] = base0 + u64::try_from(q).expect("q < 16");
     }
     let (blk0, rem0) = sc.endpoints.as_flattened().as_chunks::<64>();
     assert!(rem0.is_empty());
@@ -1037,5 +1003,72 @@ fn verify_batch_tile(
 
     for (s, dst) in out.iter_mut().enumerate() {
         *dst = if ct_eq_16(&sc.cur[s], expected_root) { Ok(()) } else { Err(InvalidImprint) };
+    }
+}
+
+#[cfg(feature = "std")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn active_tile(
+    sc: &mut WotsTileScratch,
+    pub_bulk: &HashEngine,
+    pub_oc: &HashEngine,
+    layer: u8,
+    tree: u32,
+    leaf_start: u16,
+    count: usize,
+    n_chains: usize,
+    rel: usize,
+    digest: &[u8; N],
+    sig_out: &mut [u8],
+) {
+    assert!(rel < count && sig_out.len() == WOTS_LAYER_LEN);
+    let v = wots_mt_unrank(digest);
+    if rel > 0 {
+        let prefix = rel * WOTS_LEN;
+        pub_bulk.compress_chains_16_strided(&sc.raw[..prefix], t_wots_chain(layer, tree, leaf_start, 0, 0), 4, u32::from(WOTS_STEPS), &mut sc.cur[..prefix]);
+    }
+    // Active leaf `WOTS_SignCapture`: 4 x 64-lane SIMD waves (0 wasted compressions!).
+    let rel_leaf = leaf_start + u16::try_from(rel).expect("rel < 256");
+    let base_off = rel * WOTS_LEN;
+    let mut a = [[0u8; N]; WOTS_LEN];
+    let mut b = [[0u8; N]; WOTS_LEN];
+    a.copy_from_slice(&sc.raw[base_off..base_off + WOTS_LEN]);
+    let mut in_a = true;
+    for step in 0..WOTS_STEPS {
+        let cut_match = WOTS_STEPS - step;
+        let src = if in_a { &a } else { &b };
+        for (c, &vc) in v.iter().enumerate() {
+            if vc == cut_match {
+                sig_out[c * N..(c + 1) * N].copy_from_slice(&src[c]);
+            }
+        }
+        let ctr = t_wots_chain(layer, tree, rel_leaf, 0, step);
+        if in_a {
+            pub_oc.compress_chains_16_strided(&a, ctr, 4, 1, &mut b);
+        } else {
+            pub_oc.compress_chains_16_strided(&b, ctr, 4, 1, &mut a);
+        }
+        in_a = !in_a;
+    }
+    // After 4 steps (even), final endpoints sit in `a`; capture `v[c] == 0` (`cut == 4`).
+    assert!(in_a);
+    for (c, &vc) in v.iter().enumerate() {
+        if vc == 0 {
+            sig_out[c * N..(c + 1) * N].copy_from_slice(&a[c]);
+        }
+    }
+    sc.cur[base_off..base_off + WOTS_LEN].copy_from_slice(&a);
+
+    if rel + 1 < count {
+        let start_off = (rel + 1) * WOTS_LEN;
+        let next_leaf = leaf_start + u16::try_from(rel + 1).expect("rel + 1 <= 256");
+        pub_bulk.compress_chains_16_strided(
+            &sc.raw[start_off..n_chains],
+            t_wots_chain(layer, tree, next_leaf, 0, 0),
+            4,
+            u32::from(WOTS_STEPS),
+            &mut sc.cur[start_off..n_chains],
+        );
     }
 }

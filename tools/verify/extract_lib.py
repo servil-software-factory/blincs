@@ -1,0 +1,615 @@
+"""Portable Charon/Aeneas extraction, binding verification, constant-table
+materialization, and external-link inventory for BLINCS (SLINCS-128[BLAKE3]).
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+import tarfile
+import time
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[2]
+VER = ROOT / 'tools' / 'verify'
+
+TARGET = 'aarch64-apple-darwin'
+CORE = 'blake3-servil-core-0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822'
+CORE_SHA256 = '7c228752fe5d5886ec5c7ac3b915c969931eb6e5cb340631e3348f8f281726dc'
+
+# The checks below are part of the certificate boundary, not debug hints.
+if not __debug__:
+    raise SystemExit('BLINCS verification requires Python assertions; do not use -O')
+
+BASIC = {'Blincs', 'BlincsVerify', 'Masks', 'Selector', 'Active'}
+SMALL = {'Blincs', 'BlincsVerify', 'Selector', 'Host', 'Wave'}
+
+_ADDR = ' '.join(
+    'params::t_' + s
+    for s in 'k_msg h_msg_fin kdf_salt fors_prf fors_leaf fors_node fors_quad wots_prf wots_chain wots_quad ht_node sk_prf'.split()
+)
+
+# These small slices treat the callee results as arbitrary. Keep the
+# pre-output checks themselves transparent, including the hardened loop.
+_GATE_CUTS = 'randomness::_ content::derive_r_x_from_slice one_time::verify_core _::sign_once'
+DUAL = ('Intake', 'Barrier', 'Harden')
+PLAN = {
+    'Barrier': ('root', 'barrier', 'rust_barrier', 'Signet::imprint', _GATE_CUTS),
+    'Harden': ('root', 'harden', 'rust_harden', 'Signet::imprint', _GATE_CUTS),
+    'Blincs': ('root', 'blincs', '', _ADDR + ' coding::parse_selector params::HtCoords::from_j one_time::pack_merkle_pair', ''),
+    'BlincsVerify': ('verify', 'blincs_verify', '', 'SignetId::verify SignetId::from_bytes order_pair t_wots_chain t_wots_quad', 'verify_wots_slice_with parse_selector'),
+    'Selector': ('verify', 'selector', 'selector', 'parse_selector', ''),
+    'Masks': ('verify', 'masks', 'blincs_masks', 'wots_mt_unrank_masks', ''),
+    'Active': ('verify', 'active', 'rust_active', 'wots_mt_unrank_active', 'wots_mt_unrank_masks'),
+    'Wave': ('verify', 'wave', 'rust_wave', 'verify_wots_slice_with', 'wots_mt_unrank_active'),
+    'Host': (
+        'root', 'host', 'rust_host',
+        'Signet::from_seed Signet::id Signet::imprint SignetId::from_bytes SignetId::verify SignetId::verify_bytes Imprint::from_bytes Signet::seed',
+        'one_time::build_top_cache one_time::sign_hypertree_host one_time::verify_wots_layer_with coding::parse_selector few_time::fors_sign_host randomness::_',
+    ),
+    'Cache': ('root', 'cache', 'rust_cache', 'one_time::TopCache::auth_verified', 'params::ct_eq_16 params::t_ht_node'),
+    'Issue': ('root', 'issue', 'rust_issue', 'Signet::generate', 'randomness::_ _::from_seed'),
+    'Storage': ('root', 'storage', 'rust_storage', 'one_time::WotsTileScratch::new few_time::ForsTreeScratch::new_boxed', ''),
+    'Farms': (
+        'root', 'farms', 'rust_farms',
+        'one_time::sign_hypertree_host one_time::build_top_cache few_time::fors_sign_host',
+        'one_time::_::with one_time::_::auth_verified one_time::gen_wots_leaves_tile few_time::_::with coding::wots_mt_unrank',
+    ),
+    'Proofmasks': ('root', 'proofmasks', 'rust_proofmasks', 'coding::wots_mt_unrank_masks', ''),
+    'Digits': ('root', 'digits', 'rust_digits', 'coding::wots_mt_unrank', 'coding::wots_mt_unrank_masks'),
+    'Lanes': (
+        'root', 'lanes', 'rust_lanes', 'one_time::gen_wots_leaves_tile',
+        'coding::wots_mt_unrank engine::_::compress_many engine::_::compress_chains_16_strided params::_::wots_prf_range params::t_wots_chain params::t_wots_quad',
+    ),
+    'Rapid': (
+        'root', 'rapid', 'rust_rapid', 'one_time::verify_wots_layer_with',
+        'coding::wots_mt_unrank_active engine::_::compress_many engine::_::compress_at_n params::t_wots_chain params::t_wots_quad',
+    ),
+    'Bin': ('root', 'bin', 'rust_bin', 'coding::wots_mt_unrank_active', 'coding::BINOM coding::C15_9 coding::BYTE_POS'),
+}
+
+NATIVE = '''new on_this_core hash compress_at compress_many_at_trunc16 compress_many_32_sequential_trunc16
+ compress_counter_range compress_chains_16_trunc16 compress_chains_16_strided_trunc16
+ compress_merkle_path_trunc16 compress_merkle_paths_trunc16'''.split()
+PACKED = '''compress_one_at compress_many_at_on compress_many_32_seq_on compress_counter_range_on compress_chains_16_on
+ compress_chains_16_strided_on compress_merkle_path_on compress_merkle_paths_on'''.split()
+FOCUS = [n + '::' + s for n in ('blincs', 'blincs_verify') for s in ['SignetId', '_::try_from', '_::as_bytes', '_::from_bytes']] + [
+    'blincs::Imprint', 'blincs::params::ensure_init',
+]
+CORE_SLICES = {'Office', 'Startup'}
+LOWER_PLANS = {
+    'Intake': ('host standalone host_bytes standalone_bytes'.split(), [], FOCUS),
+    'Compare': (['same'], [], ['blake3_servil_core::_::eq', 'blake3_servil_core::Hash']),
+    'Startup': (['platform::Platform::detect', 'self_test::ensure'], ['self_test::run_checks', 'self_test::_::drop'], []),
+    'Office': (
+        ['Hash::from_bytes', 'Hash::as_bytes', 'convenience::hash_with', 'initialize'] + ['throughput::TreeHasher::' + s for s in NATIVE],
+        ['platform::_::detect', 'throughput::context_key', 'hash_serial_cold', 'hash_one_block_root', 'hash_serial_on']
+        + ['ffi_packed::' + s for s in PACKED]
+        # Keep TreeHasher::hash_long, parent assembly of the two CVs, and
+        # hasher::le_bytes in the Rust proof; cut only the new NEON workers.
+        + ['self_test::ensure', 'neon_hybrid::hash_chunk_slice_unrolled',
+           'neon_hybrid::hash_two_chunks_unrolled', 'neon_hybrid::compress_in_place_unrolled'],
+        [],
+    ),
+}
+ALL = tuple(PLAN) + tuple(LOWER_PLANS)
+
+BIND_PLAN = {
+    'Barrier': ('rust_barrier', '[gate : ReleaseOps]'),
+    'Harden': ('rust_harden', '[gate : ReleaseOps]'),
+    'Host': ('rust_host', '[lib : blincs_verify.Engine] [ops : Workers]'),
+    'Issue': ('rust_issue', '[lib : blincs_verify.Engine] [ops : rust_host.Workers]'),
+    'Intake': ('rust_intake', '[api : Board]'),
+    'Compare': ('rust_compare', ''),
+    'Startup': ('rust_startup', '[env : Signals]'),
+    'Office': ('rust_office', '[io : Gears]'),
+    'Cache': ('rust_cache', '[lib : blincs_verify.Engine]'),
+    'Proofmasks': ('rust_proofmasks', ''),
+    'Digits': ('rust_digits', ''),
+    'Lanes': ('rust_lanes', '[lib : blincs_verify.Engine] [acc : VectorOps]'),
+    'Rapid': ('rust_rapid', '[lib : blincs_verify.Engine] [lut : TableOps]'),
+    'Bin': ('rust_bin', '[tables : Data]'),
+    'Storage': ('rust_storage', ''),
+    'Farms': ('rust_farms', '[lib : blincs_verify.Engine] [acc : VectorOps] [alg : TileOps] [pool : Pool]'),
+    'Wave': ('rust_wave', '[library : blincs_verify.Engine]'),
+}
+
+CONSUMER_LIB_RS = '''//! Private, ordinary downstream clients. Do not modify either dependency.
+//! The two functions differ deliberately: the standalone verifier does not
+//! have a separate `Imprint` type, just an exact-size signature parameter.
+#![forbid(unsafe_code)]
+
+pub fn host(k: &[u8], m: &[u8], s: &[u8]) -> bool {
+    let Ok(id) = blincs::SignetId::try_from(k) else {
+        return false;
+    };
+    let Ok(sig) = blincs::Imprint::try_from(s) else {
+        return false;
+    };
+    matches!(id.verify(m, &sig), Ok(()))
+}
+
+pub fn standalone(k: &[u8], m: &[u8], s: &[u8]) -> bool {
+    let Ok(id) = blincs_verify::SignetId::try_from(k) else {
+        return false;
+    };
+    let Ok(sig) = <&[u8; 6656]>::try_from(s) else {
+        return false;
+    };
+    matches!(id.verify(m, sig), Ok(()))
+}
+
+pub fn host_bytes(id: &blincs::SignetId, y: &blincs::Imprint) -> ([u8; 48], [u8; 6656]) {
+    (*id.as_bytes(), *y.as_bytes())
+}
+
+pub fn standalone_bytes(id: &blincs_verify::SignetId) -> [u8; 48] {
+    *id.as_bytes()
+}
+
+pub fn same(hash: blake3_servil_core::Hash, b: &[u8; 32]) -> bool {
+    hash == *b
+}
+'''
+
+
+def sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def digest(p: Path) -> str:
+    return sha(p.read_bytes())
+
+
+def proof_dir(sl: str) -> Path:
+    return (VER / 'base' / 'proof' / sl) if sl in BASIC else (VER / 'proof' / sl)
+
+
+def find_registry_index(cargo_home: Path) -> tuple[str, Path, Path]:
+    reg = cargo_home / 'registry'
+    candidates = sorted((reg / 'src').glob('index.crates.io-*'))
+    for src_idx in candidates:
+        if (src_idx / CORE).is_dir():
+            idx_name = src_idx.name
+            return idx_name, reg / 'cache' / idx_name, src_idx
+    raise RuntimeError(f'{CORE} not found in {reg / "src"} (run cargo fetch --locked first)')
+
+
+def check_dependencies(src_root: Path, cargo_home: Path) -> tuple[str, Path, dict]:
+    idx_name, cache_idx, src_idx = find_registry_index(cargo_home)
+    pkgs = tomllib.loads((src_root / 'Cargo.lock').read_text())['package']
+    by_name = {p['name']: p for p in pkgs}
+    assert 'blake3-servil-core-' + by_name['blake3-servil-core']['version'] == CORE
+    assert by_name['blake3-servil-core']['checksum'] == CORE_SHA256
+    receipts = {}
+    for name in ('blake3-servil-core', 'blake3-servil-version'):
+        pkg = by_name[name]
+        stem = pkg['name'] + '-' + pkg['version']
+        archive = cache_idx / (stem + '.crate')
+        unpacked = src_idx / stem
+        assert digest(archive) == pkg['checksum'], archive
+        files = {}
+        with tarfile.open(archive, 'r:gz') as tf:
+            for m in tf:
+                assert m.isfile() and m.name.startswith(stem + '/')
+                rel = Path(m.name).relative_to(stem)
+                assert (unpacked / rel).read_bytes() == tf.extractfile(m).read(), rel
+                files[str(rel)] = digest(unpacked / rel)
+        receipts[stem] = {'archive': digest(archive), 'files': files}
+    return idx_name, src_idx / CORE, receipts
+
+
+def stage_consumer(src_root: Path, work_dir: Path, env: dict) -> Path:
+    cdir = work_dir / 'consumer'
+    (cdir / 'src').mkdir(parents=True)
+    (cdir / 'Cargo.toml').write_text(
+        '[package]\nname = "consumer"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n'
+        '[dependencies]\n'
+        f'blincs = {{ path = "{src_root}" }}\n'
+        f'blincs-verify = {{ path = "{src_root / "crates" / "blincs-verify"}" }}\n'
+        'blake3-servil-core = { version = "=0.20.0", default-features = false }\n'
+    )
+    (cdir / 'src' / 'lib.rs').write_text(CONSUMER_LIB_RS)
+    sp.run(['cargo', 'generate-lockfile', '--offline'], check=True, cwd=cdir, env=env, timeout=20, stdout=sp.DEVNULL, stderr=sp.PIPE)
+    return cdir
+
+
+def bind_slice_bytes(sl: str, filename: str, source: bytes) -> bytes:
+    """Apply the audited binder/disambiguation transform from raw Aeneas output to proof/<sl>/<file>."""
+    assert not re.search(rb'\b(?:admit|sorry|sorryAx|axiom|unsafe|native_decide|extern)\b', source)
+    if sl in BASIC:
+        if sl == 'BlincsVerify' and filename == 'Funs.lean':
+            tag = b'\nnamespace blincs_verify\n'
+            assert source.count(tag) == 1
+            # One generator line break includes a trailing space; keep the
+            # exact, reversible edit here rather than ignoring whitespace.
+            before = b'WIRE_L2_AUTH_OFF, \n        H_L2)'
+            after = b'WIRE_L2_AUTH_OFF,\n        H_L2)'
+            assert source.count(before) == 1 and after not in source
+            source = source.replace(before, after)
+            return source.replace(tag, tag + b'variable [library : Engine]\n', 1)
+        return source
+    ns, bind = BIND_PLAN[sl]
+    tag = f'\nnamespace {ns}\n'.encode()
+    assert source.count(tag) == 1, (sl, filename)
+    if filename == 'Funs.lean' and bind:
+        source = source.replace(tag, tag + f'variable {bind}\n'.encode(), 1)
+    if sl in ('Host', 'Issue', 'Barrier', 'Harden') and filename == 'Funs.lean':
+        draw = b'randomness.Randomness.' + (b'draw_for_keygen_64' if sl == 'Issue' else b'draw')
+        before = [b'(randomness : randomness.Randomness)', draw + b' randomness\n']
+        after = [b'(response : randomness.Randomness)', draw + b' response\n']
+        assert b'response' not in source and source.count(b'randomness') == 4
+        orig = source
+        for a, b in zip(before, after):
+            assert source.count(a) == 1
+            source = source.replace(a, b)
+        assert source.replace(b'response', b'randomness') == orig
+    if sl == 'Digits' and filename == 'Funs.lean':
+        orig = source
+        qual = b'Aeneas.Std.'
+        assert qual not in source
+        for method, recv in [(b'enumerate', b'IteratorSliceIter'), (b'take', b'IteratorEnumerate')]:
+            k = b'core.iter.traits.iterator.Iterator.' + method + b'.trait_default\n      (core.iter.traits.iterator.' + recv
+            assert source.count(k) == 1
+            source = source.replace(k, qual + k)
+        assert source.replace(qual, b'') == orig
+    if sl == 'Startup' and filename == 'Funs.lean':
+        k = b'platform.Platform.record platform'
+        assert source.count(k) == 1 and b'rust_startup.' not in source
+        source = source.replace(k, b'rust_startup.' + k)
+    if sl == 'Office' and filename == 'Funs.lean':
+        orig = source
+        qual = b'rust_office.'
+        assert qual not in source
+        for head, key, num in [
+            (b'  let domain ', b'domain.Domain.impl.', 2),
+            (b'  (platform : platform.Platform) (sme2_sized', b'platform.', 7),
+        ]:
+            assert source.count(head) == 1
+            a = source.index(head)
+            b = source.index(b'\n\n', a)
+            block = source[a:b]
+            assert block.count(key) == num, (key, block.count(key))
+            source = source[:a] + block.replace(key, qual + key) + source[b:]
+        assert source.replace(qual, b'') == orig
+    return source
+
+
+def check_profile(d: dict, release: bool) -> None:
+    (t,) = d['target_information']
+    assert t['key'] == TARGET and t['value']['arch'] == 'AArch64' and t['value']['target_pointer_size'] == 8 and t['value']['is_little_endian']
+    assert d['runtime_checks'] == {'ub_checks': not release, 'overflow_checks': not release, 'contract_checks': False}
+
+
+def extract_direct_slice(sl: str, src_root: Path, out_dir: Path, env: dict, *, release: bool = False) -> dict:
+    package, stem, ns, starts, cuts = PLAN[sl]
+    out_dir.mkdir(parents=True)
+    c_env = dict(env, CARGO_TARGET_DIR=str(out_dir / 'cargo'), CARGO_BUILD_JOBS='2')
+    cwd = src_root if package == 'root' else src_root / 'crates' / 'blincs-verify'
+    llbc_path = out_dir / (stem + '.llbc')
+    c_cmd = ['charon', 'cargo', '--sysroot', 'default', '--preset=aeneas', '--dest-file', str(llbc_path)]
+    for n in starts.split():
+        c_cmd += ['--start-from', 'crate::' + n]
+    for n in cuts.split():
+        c_cmd += ['--opaque', 'crate::' + n]
+    if sl == 'Harden':
+        c_cmd += ['--opaque', 'core::panicking::assert_failed']
+    c_cmd += ['--', '--locked', '--lib', '--target', TARGET]
+    if sl == 'Harden':
+        c_cmd += ['--features', 'glitch-hardening']
+    if release:
+        c_cmd.append('--release')
+    a_cmd = [
+        'aeneas', *(['-namespace', ns] if ns else []), '-backend', 'lean', '-dest', str(out_dir),
+        '-split-files', '-no-progress-bar', '-emit-json',
+        '-max-heartbeats', '8000000' if sl in SMALL else ('12000000' if sl in BASIC else '16000000'),
+        '-max-recdepth', '16000' if sl in SMALL else '20000', '-filter-trait-methods', str(llbc_path),
+    ]
+    log = out_dir / 'build.log'
+    t0 = time.monotonic()
+    with log.open('w') as fp:
+        for cmd in (c_cmd, a_cmd):
+            fp.write(' '.join(cmd) + '\n')
+            fp.flush()
+            sp.run(['timeout', '-k', '3s', '1200s', *cmd], check=True, timeout=1210, cwd=cwd, env=c_env, stdout=fp, stderr=sp.STDOUT)
+    data = json.loads(llbc_path.read_bytes())
+    d = data['translated']
+    crate = 'blincs' if package == 'root' else 'blincs_verify'
+    assert data['charon_version'] == '0.1.341' and data['has_errors'] is False and d['crate_name'] == crate and d['preset'] == 'Aeneas'
+    check_profile(d, release)
+    inputs = {}
+    for f in d['files']:
+        if not f:
+            continue
+        name = f['name'].get('Local', '')
+        if f['crate_name'] == crate:
+            src = src_root / name
+            assert src.resolve().is_relative_to(src_root.resolve()) and src.read_bytes() == f['contents'].encode(), (name, llbc_path)
+            inputs[name] = digest(src)
+    assert str((cwd / 'src/lib.rs').relative_to(src_root)) in inputs
+    text = re.sub(r'\033\[[0-9;]*m', '', log.read_text())
+    warnings = [l for l in text.splitlines() if '[Warn' in l or l.lower().startswith('warning:')]
+    for l in warnings:
+        assert 'range::Step' in l and ('forward_overflowing' in l or 'backward_overflowing' in l), l
+    assert '[Error' not in text and 'partial file' not in text
+    files = {p.name: digest(p) for p in sorted(out_dir.glob('*.lean'))}
+    for n in ('Types.lean', 'Funs.lean'):
+        assert n in files and not re.search(
+            rb'\b(?:sorry|axiom|admit|unsafe|opaque|extern|forward_overflowing|backward_overflowing)\b',
+            (out_dir / n).read_bytes(),
+        ), sl
+    return {'files': files, 'inputs': inputs, 'llbc': digest(llbc_path), 'seconds': round(time.monotonic() - t0, 2)}
+
+
+def extract_lower_slice(sl: str, src_root: Path, consumer_dir: Path | None, core_src: Path,
+                        out_dir: Path, env: dict, *, release: bool = False) -> dict:
+    out_dir.mkdir(parents=True)
+    library_only = sl in CORE_SLICES
+    stem = sl.lower()
+    llbc_path = out_dir / (stem + '.llbc')
+    c_env = dict(env, CARGO_TARGET_DIR=str(out_dir / 'cargo'), CARGO_BUILD_JOBS='2')
+    if library_only:
+        pkg = out_dir / 'crate'
+        shutil.copytree(core_src, pkg)
+        s = (core_src / 'Cargo.toml').read_text()
+        s = s[: s.index('[dev-dependencies.blake3]')] + s[s.index('[lints.clippy]'):]
+        (pkg / 'Cargo.toml').write_text(s)
+        sp.run(['cargo', 'generate-lockfile', '--offline'], check=True, cwd=pkg, env=c_env, timeout=20, stdout=sp.DEVNULL, stderr=sp.PIPE)
+    else:
+        assert consumer_dir is not None
+        pkg = consumer_dir
+        cargo_home = Path(env['CARGO_HOME']).resolve()
+        c_env['CARGO_ENCODED_RUSTFLAGS'] = (
+            f'--remap-path-prefix={src_root.resolve()}=/desktop'
+            f'\x1f--remap-path-prefix={cargo_home}=/cargo'
+        )
+    start, cuts, include = LOWER_PLANS[sl]
+    c_cmd = ['charon', 'cargo', '--sysroot', 'default', '--preset=aeneas', '--dest-file', str(llbc_path)]
+    for n in start:
+        c_cmd += ['--start-from', 'crate::' + n]
+    for n in cuts:
+        c_cmd += ['--opaque', 'crate::' + n]
+    for n in include:
+        c_cmd += ['--include', n]
+    c_cmd += ['--', '--locked', '--lib', '--target', TARGET]
+    if release:
+        c_cmd.append('--release')
+    a_cmd = [
+        'aeneas', '-namespace', 'rust_' + stem, '-backend', 'lean', '-dest', str(out_dir),
+        '-split-files', '-no-progress-bar', '-emit-json',
+        '-max-heartbeats', '16000000', '-max-recdepth', '20000', '-filter-trait-methods', str(llbc_path),
+    ]
+    log = out_dir / 'build.log'
+    t0 = time.monotonic()
+    with log.open('w') as fp:
+        for cmd in (c_cmd, a_cmd):
+            fp.write(' '.join(cmd) + '\n')
+            fp.flush()
+            sp.run(['timeout', '-k', '3s', '1200s', *cmd], check=True, timeout=1210, cwd=pkg, env=c_env, stdout=fp, stderr=sp.STDOUT)
+    obj = json.loads(llbc_path.read_bytes())
+    d = obj['translated']
+    crate = 'blake3_servil_core' if library_only else 'consumer'
+    assert obj['charon_version'] == '0.1.341' and obj['has_errors'] is False and d['preset'] == 'Aeneas' and d['crate_name'] == crate
+    check_profile(d, release)
+    inputs = {}
+    for f in d['files']:
+        if f and f['crate_name'] == crate:
+            name = f['name']['Local']
+            src = pkg / name
+            assert src.resolve().is_relative_to(pkg.resolve()) and src.read_bytes() == f['contents'].encode(), name
+            inputs[name] = digest(src)
+    assert 'src/lib.rs' in inputs
+    text = re.sub(r'\033\[[0-9;]*m', '', log.read_text())
+    assert '[Error' not in text
+    files = {p.name: digest(p) for p in sorted(out_dir.glob('*.lean'))}
+    for n in ('Types.lean', 'Funs.lean'):
+        assert n in files and not re.search(rb'\b(?:sorry|axiom|admit|unsafe|opaque|extern)\b', (out_dir / n).read_bytes()), sl
+    return {'files': files, 'inputs': inputs, 'llbc': digest(llbc_path), 'seconds': round(time.monotonic() - t0, 2)}
+
+
+def verify_const_tables(src_root: Path, work_dir: Path, env: dict) -> dict:
+    plan = {'BINOM': ([64, 24], 64), 'BYTE_POS': ([256, 8], 8), 'C15_9': ([4096], 16)}
+
+    def scalar(bits):
+        return {'Untagged': {'Scalar': {'Integer': {'Unsigned': bits}}}}
+
+    def integer(bits, n):
+        return {'Untagged': {'kind': {'Integer': {'Unsigned': [bits, str(n)]}}, 'ty': scalar(bits)}}
+
+    def arr(dims, bits):
+        x = scalar('U' + str(bits))
+        for n in reversed(dims):
+            x = {'Untagged': {'Array': [x, integer('Usize', n), None]}}
+        return x
+
+    def typed(obj, dims, bits):
+        node = obj['Untagged']
+        assert node['ty'] == arr(dims, bits)
+        k = node['kind']
+        if not dims:
+            n = int(k['Integer']['Unsigned'][1])
+            assert obj == integer('U' + str(bits), n)
+            return n.to_bytes(bits // 8, 'little')
+        if 'Repeat' in k:
+            r = k['Repeat']
+            assert r['count'] == integer('Usize', dims[0]) and r['value_is_sized'] is None
+            return typed(r['value'], dims[1:], bits) * dims[0]
+        vals = k['Array']
+        assert len(vals) == dims[0]
+        return b''.join(typed(x, dims[1:], bits) for x in vals)
+
+    def run_mode(mode: str, raw: bool) -> dict[str, bytes]:
+        folder = work_dir / ('consts_' + mode)
+        folder.mkdir(parents=True, exist_ok=True)
+        c_env = dict(env, CARGO_TARGET_DIR=str(folder / 'cargo'), CARGO_BUILD_JOBS='2')
+        flags = [
+            'charon', 'cargo', '--sysroot', 'default', '--preset=aeneas',
+            '--no-dedup-serialized-ast', '--consts=' + mode, '--dest-file', str(folder / 'constants.llbc'),
+        ]
+        for name in plan:
+            flags += ['--start-from', 'crate::coding::' + name]
+        sp.run(flags + ['--', '--locked', '--lib', '--target', TARGET], cwd=src_root, check=True, env=c_env, timeout=180, stdout=sp.DEVNULL, stderr=sp.PIPE)
+        root = json.loads((folder / 'constants.llbc').read_text())
+        assert root['charon_version'] == '0.1.341' and root['has_errors'] is False
+        d = root['translated']
+        check_profile(d, release=False)
+        vals = {}
+        for g in d['global_decls']:
+            if not g or g['global_kind'] != 'NamedConst':
+                continue
+            name_node = g['item_meta']['name']
+            parts = []
+            while name_node:
+                node = name_node['Untagged']
+                s, u = node['elem']['Ident']
+                assert u == 0
+                parts.insert(0, s)
+                name_node = node['parent']
+            n = parts[-1]
+            assert parts == ['blincs', 'coding', n] and n in plan and n not in vals
+            info = g['item_meta']['span']['Untagged']['data']
+            f = d['files'][info['file_id']]
+            assert f['name'] == {'Local': 'src/coding.rs'}
+            assert f['contents'].encode() == (src_root / 'src' / 'coding.rs').read_bytes()
+            dims, bits = plan[n]
+            if raw:
+                cells = g['value']['Untagged']['kind']['RawMemory']
+                assert all(list(o) == ['Value'] for o in cells)
+                vals[n] = bytes(o['Value'] for o in cells)
+            else:
+                vals[n] = typed(g['value'], dims, bits)
+        assert set(vals) == set(plan)
+        return vals
+
+    v_vals = run_mode('values', False)
+    v_bytes = run_mode('bytes', True)
+    assert v_vals == v_bytes
+    for i in range(4):
+        s = '-- Charon --consts=values AND --consts=bytes. Little-endian integer pages.\nnamespace Source.Const\n'
+        s += f'def rows{i} : Nat := 0x{v_vals["BINOM"][3072*i:3072*(i+1)][::-1].hex()}\n'
+        s += f'def tail{i} : Nat := 0x{v_vals["C15_9"][2048*i:2048*(i+1)][::-1].hex()}\n'
+        s += 'end Source.Const\n'
+        assert (VER / 'proof' / f'Page{i}.lean').read_text() == s, f'Page{i}.lean mismatch'
+    br = (
+        '-- Charon --consts=values AND --consts=bytes. Little-endian integer pages.\nnamespace Source.Const\n'
+        f'def positions : Nat := 0x{v_vals["BYTE_POS"][::-1].hex()}\n'
+        'end Source.Const\n'
+    )
+    assert (VER / 'proof' / 'ByteRows.lean').read_text() == br, 'ByteRows.lean mismatch'
+    return {k: sha(v) for k, v in v_vals.items()}
+
+
+def verify_digest_eq(core_src: Path) -> dict:
+    text = (core_src / 'src' / 'ct.rs').read_text()
+    eq = text[text.index('pub(crate) fn eq_32('):]
+    eq = eq[: eq.index('\n}') + 2]
+    aarch = '    #[cfg(all(target_arch = "aarch64", not(miri)))]\n    {\n        let out: u64;\n'
+    body = eq.split(aarch)
+    assert len(body) == 2
+    code = '\n'.join(l.strip() for l in body[1].splitlines() if not l.strip().startswith('//'))
+    suffix = (
+        'a = in(reg) a.as_ptr(),\nb = in(reg) b.as_ptr(),\na0 = out(reg) _,\na1 = out(reg) _,\n'
+        'b0 = out(reg) _,\nb1 = out(reg) _,\nt = out(reg) _,\nout = lateout(reg) out,\n'
+        'options(pure, readonly, nostack),\n);\n}\nout != 0\n}\n}'
+    )
+    assert code.startswith('unsafe {\ncore::arch::asm!(\n') and code.endswith(suffix)
+    ins = code[: -len(suffix)].splitlines()[2:]
+    assert len(ins) == 13
+    regs = {'a0', 'a1', 'b0', 'b1', 't'}
+    live = set()
+    rows = []
+    for i, row in enumerate(ins):
+        assert row.startswith('"') and row.endswith('",')
+        s = row[1:-2]
+        rows.append('  -- ' + s)
+        if i == 11:
+            assert s == 'cmp {a0}, #0' and 'a0' in live
+            rows.append('  let eq := decide (a0 = 0#64)')
+            continue
+        if i == 12:
+            assert s == 'cset {out}, eq'
+            rows.append('  let out : BitVec 64 := if eq then 1#64 else 0#64')
+            continue
+        m = re.fullmatch(r'ldp \{(\w+)\}, \{(\w+)\}, \[\{([ab])\}(, #16)?\]', s)
+        if m:
+            x, y, p, add = m.groups()
+            assert x != y and {x, y} <= regs
+            base = 16 if add else 0
+            live |= {x, y}
+            rows += [f'  let {r} := load {p} {n} (by decide)' for r, n in ((x, base), (y, base + 8))]
+            continue
+        op, d, x, y = re.fullmatch(r'(eor|orr) \{(\w+)\}, \{(\w+)\}, \{(\w+)\}', s).groups()
+        assert d in regs and {x, y} <= live
+        live.add(d)
+        rows.append(f'  let {d} := {x}{" ^^^ " if op == "eor" else " ||| "}{y}')
+    lean = (
+        '-- Extracted by private/digest_eq.py from the AArch64 asm! template in src/ct.rs.\n'
+        'module\npublic import Aeneas\n@[expose] public section\nopen Aeneas Aeneas.Std\nnamespace Source.Digest\n\n'
+        'abbrev Operand := Std.Array U8 32#usize\n\n'
+        'def load (p : Operand) (i : Nat) (h : i+8 ≤ 32) : BitVec 64 :=\n'
+        '  (core.num.U64.from_le_bytes (.from ((p.val.drop i).take 8) (by\n'
+        '    simp only [List.length_take,List.length_drop,p.property,UScalar.ofNatCore_val_eq];omega))).bv\n\n'
+        'def eq32 (a b : Operand) : Bool :=\n'
+        + '\n'.join(rows) + '\n  decide (out ≠ 0#64)\nend Source.Digest\n'
+    )
+    assert (VER / 'proof' / 'DigestBlock.lean').read_bytes() == lean.encode(), 'DigestBlock.lean mismatch'
+    return {'arm64_template': sha(code.encode()), 'lean': sha(lean.encode()), 'instructions': len(ins)}
+
+
+def check_dual(sl: str, dev: dict, release: dict) -> None:
+    assert set(dev['files']) >= {'Types.lean', 'Funs.lean'} and dev['inputs'], sl
+    for key in ('inputs', 'files'):
+        assert dev[key] == release[key], f'{sl}: dev/release {key} differ; separately verify changed code'
+
+
+def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tuple[dict, dict[str, Path]]:
+    cargo_home = Path(env['CARGO_HOME']).resolve()
+    _, core_src, deps = check_dependencies(src_root, cargo_home)
+    consumer_dir = stage_consumer(src_root, work_dir, env)
+    slice_dirs: dict[str, Path] = {}
+    slice_meta: dict[str, dict] = {}
+
+    def one(sl: str):
+        d = work_dir / 'slices' / sl
+        if sl in PLAN:
+            meta = extract_direct_slice(sl, src_root, d, env)
+        else:
+            meta = extract_lower_slice(sl, src_root, consumer_dir, core_src, d, env)
+        for fn in ('Types.lean', 'Funs.lean'):
+            bound = bind_slice_bytes(sl, fn, (d / fn).read_bytes())
+            expected = (proof_dir(sl) / fn).read_bytes()
+            assert bound == expected, f'extracted {sl}/{fn} diverged from checked-in proof/{sl}/{fn}'
+        if sl in DUAL:
+            # Independent release lowering. Only share the Lean proof for these
+            # slices if the complete RAW modules agree, before binder insertion.
+            rel = work_dir / 'release' / sl
+            if sl in PLAN:
+                other = extract_direct_slice(sl, src_root, rel, env, release=True)
+            else:
+                other = extract_lower_slice(sl, src_root, consumer_dir, core_src, rel, env, release=True)
+            check_dual(sl, meta, other)
+            meta['release'] = other
+        return sl, d, meta
+
+    heavy = tuple(sl for sl in ('Masks', 'Rapid', 'Lanes', 'Wave', 'Proofmasks', 'Office') if sl in ALL)
+    schedule = list(heavy) + [sl for sl in ALL if sl not in heavy]
+    assert len(schedule) == len(ALL) and set(schedule) == set(ALL)
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        futs = {pool.submit(one, sl): sl for sl in schedule}
+        for fut in as_completed(futs):
+            sl, d, meta = fut.result()
+            slice_dirs[sl] = d
+            slice_meta[sl] = meta
+            extra = f', identical release {meta["release"]["seconds"]}s' if 'release' in meta else ''
+            print(f'[blincs-extract] PASS {sl} (dev {meta["seconds"]}s{extra})', flush=True)
+    assert set(slice_meta) == set(ALL)
+    assert {sl for sl, meta in slice_meta.items() if 'release' in meta} == set(DUAL)
+
+    tables = verify_const_tables(src_root, work_dir, env)
+    eq_info = verify_digest_eq(core_src)
+    return {'slices': slice_meta, 'tables': tables, 'digest_eq': eq_info, 'deps': list(deps)}, slice_dirs
