@@ -231,7 +231,37 @@ PIN_CONTROLS: tuple[Control, ...] = (
      'matches!(id.verify(m, sig), Ok(()))\n    } else {\n        true', 'Intake', 'ProfilePinGate'),
 )
 
-RELEASE_CONTROLS: tuple[Control, ...] = STREAM_CONTROLS + PIN_CONTROLS + (
+# Keep the no-default-features ABI and all external worker signatures
+# intact. C2, C3 and the path loop are compared to the dev execution
+# before the release-only path and collision proofs are built.
+COMPACT = 'src/compact.rs'
+RESTORE_CONTROLS: tuple[Control, ...] = (
+    ('restore_secret', 'src/params.rs', 'sk_seed.copy_from_slice(&keypair_seed[..KEY_LEN]);',
+     'sk_seed.copy_from_slice(&keypair_seed[KEY_LEN..]);', 'Restore', 'RestoreKey'),
+    ('restore_prefix', COMPACT, 'ct_eq_32(&p, &id_p)', 'ct_eq_32(&id_p, &id_p)', 'Restore', 'RestoreKey'),
+    ('restore_repeat_root', COMPACT, 'PublicKey::new(p, id_root)',
+     'PublicKey::new(p, [id_root[0]; N])', 'Restore', 'RestoreKey'),
+    ('flash_c1', COMPACT, 'let cached_root = read_cache_node(1);',
+     'let cached_root = read_cache_node(0);', 'Restore', 'RestoreGate'),
+    ('flash_block', COMPACT, 'sub_base,\n            sub_local,',
+     'sub_local,\n            sub_base,', 'Restore', 'RestoreWrap'),
+    ('flash_c2_slot', COMPACT, 'top_heap_slot(COMPACT_CACHE_MIN_H, leaf2 >> COMPACT_CACHE_MIN_H)',
+     'top_heap_slot(H_L2, leaf2 >> COMPACT_CACHE_MIN_H)', 'Restore', 'RestoreWrap'),
+    ('flash_c2', COMPACT, 'ct_eq_16(&sub_root, &cached_h7)',
+     'ct_eq_16(&val2, &cached_h7)', 'Restore', 'RestoreWrap'),
+    ('flash_sibling', COMPACT, 'top_heap_slot(h, idx ^ 1)', 'top_heap_slot(h, idx ^ 2)', 'Restore', 'RestoreWrap'),
+    ('flash_emit', COMPACT, 'copy_from_slice(&sib);', 'copy_from_slice(&cur);', 'Restore', 'RestoreWrap'),
+    ('flash_order', COMPACT, 'pack_merkle_pair(&mut pair, &cur, &sib, idx & 1)',
+     'pack_merkle_pair(&mut pair, &sib, &cur, idx & 1)', 'Restore', 'RestoreWrap'),
+    ('flash_parent', COMPACT, 't_ht_node(2, 0, u8::try_from(h + 1)',
+     't_ht_node(1, 0, u8::try_from(h + 1)', 'Restore', 'RestoreWrap'),
+    ('flash_c3', COMPACT, 'ct_eq_16(&cur, self.pk.root())',
+     '!ct_eq_16(&cur, self.pk.root())', 'Restore', 'RestoreWrap'),
+    ('compact_self_check', COMPACT, 'verify_core(&pub_eng, self.pk.root(), x, out)',
+     'verify_core(&pub_eng, self.pk.root(), r, out)', 'Restore', 'RestoreGate'),
+)
+
+RELEASE_CONTROLS: tuple[Control, ...] = STREAM_CONTROLS + PIN_CONTROLS + RESTORE_CONTROLS + (
     ('mask_wrong_direction', STANDALONE,
      'c.wrapping_mul(u64::from(fac)) >> tz', 'c.wrapping_mul(u64::from(fac)) << tz',
      'Masks', 'ProfileMasks'),
@@ -343,7 +373,34 @@ PIN_GOALS = {
                        '= ok (decide (a.bytes = b.bytes))'),
     'ignores_pin': ('blincs_verify.Engine.init ok true)', '= do blincs_verify.Engine.init ok false'),
 }
+# Mutated side first, expected side second. The prefix fault compares
+# the identifier's public part to itself instead of the seed's public part.
+RESTORE_RESULTS = {
+    'restore_secret': ('Engine.compress (publicPart x) (Array.to_slice (publicPart x))',
+                       'Engine.compress (privatePart x) (Array.to_slice (publicPart x))'),
+    'restore_prefix': ('if True then do', 'if publicPart x = vk0 id.bytes then do'),
+    'restore_repeat_root': ('root := Array.repeat 16#usize i', 'root := vk1 id.bytes'),
+    'flash_c1': ('let cached_root ← d.call read 0#usize', 'fail Error.assertionFailure'),
+    'compact_self_check': ('Workers.verify { hasher := s.pk.p } s.pk.root r out1',
+                           'Workers.verify { hasher := s.pk.p } s.pk.root x candidate'),
+}
+# Require the entire disputed dev/release pair. Number the introduced
+# variables by first use: equality or exchange of operands still matters.
+FLASH_PAIRS = {
+    'flash_block': 'Keeps (compact.stream_subtree_compact 7#usize s.sk v#0 2#u8 0#u32 v#1 v#2 v#3.1.1 v#4.1) '
+                   '(compact.stream_subtree_compact 7#usize s.sk v#0 2#u8 0#u32 v#2 v#1 v#3.1.1 v#4.1)',
+    'flash_c2_slot': 'Keeps (params.top_heap_slot 7#usize (word (↑v#0 / 128))) '
+                     '(release.params.top_heap_slot 14#usize (word (↑v#0 / 128)))',
+    'flash_c2': 'Keeps (release.params.ct_eq_16 v#0.1.1 v#1) (release.params.ct_eq_16 v#2.1.1 v#1)',
+    'flash_sibling': 'Keeps (lift (v#0.2.2.2 ^^^ 1#usize)) (lift (v#0.2.2.2 ^^^ 2#usize))',
+    'flash_emit': 'Keeps (lift v#0.to_slice) (lift v#1.2.2.1.to_slice)',
+    'flash_order': 'Keeps (one_time.pack_merkle_pair (Array.repeat 32#usize 0#u8) v#0.2.2.1 v#1 v#2) '
+                   '(release.one_time.pack_merkle_pair (Array.repeat 32#usize 0#u8) v#1 v#0.2.2.1 v#2)',
+    'flash_parent': 'Keeps (params.t_ht_node 2#u8 0#u32 v#0 v#1) (release.params.t_ht_node 1#u8 0#u32 v#0 v#1)',
+    'flash_c3': 'Keeps (massert (v#0 = true)) (massert ¬v#0 = true)',
+}
 GOALS = {
+    **RESTORE_RESULTS, **{name: (pair,) for name, pair in FLASH_PAIRS.items()},
     **{f'{client}_{fault}': parts for client in ('host', 'standalone') for fault, parts in PIN_GOALS.items()},
     'overflow_not_sticky': ('ok (false, s,', 'overflowed := false', 'overflowed := true'),
     'empty_recheck_update': ('(front x 16384) { «end» := 0#usize }', 'seen := xs ++ ↑x'),
@@ -401,6 +458,22 @@ def require_goal(name: str, line: str, output: str) -> None:
     mismatch = line.endswith(('Type mismatch', 'Application type mismatch: The argument'))
     marker = 'but is expected to have type' if mismatch else '⊢'
     context, _, goal = first.partition(marker)
+    if name in FLASH_PAIRS:
+        assert line.endswith('Type mismatch') and first.count(marker) == 1 and 'v#' not in goal, name
+        variables = {}
+        text = re.sub(r'v✝[⁰¹²³⁴⁵⁶⁷⁸⁹]*', lambda m: variables.setdefault(m[0], f'v#{len(variables)}'),
+                      ' '.join(goal.split()))
+        assert text == FLASH_PAIRS[name], (name, text)
+        return
+    if name in RESTORE_RESULTS:
+        assert line.endswith('unsolved goals') and first.count(marker) == 1, name
+        if name == 'flash_c1':
+            assert {'hit : d.call read 1#usize = ok other', 'bad : other ≠ s.pk.root'} <= set(context.splitlines())
+        text = ' '.join(goal.split())
+        assert text.startswith('(do ') and text.count(') = ') == 1, name
+        for term, side in zip(RESTORE_RESULTS[name], text.split(') = '), strict=True):
+            assert re.search(r"(?<![\w'])" + re.escape(term) + r"(?![\w'])", side), (name, term)
+        return
     if name.endswith('_ignores_pin'):
         # A different answer on a matching key is not this fault.
         assert 'hit : ¬↑k = ↑a' in context.splitlines(), f'{name}: not the key mismatch branch'
@@ -419,7 +492,7 @@ def copy_workspace(dst: Path) -> None:
 
 
 def release_body(target: str) -> bool:
-    return target.startswith(('Profile', 'Stream'))
+    return target.startswith(('Profile', 'Stream', 'Restore'))
 
 
 def control_profile(sl: str, target: str) -> str:
@@ -664,7 +737,12 @@ def baseline(lean_build: Path) -> str:
     consumer = lean_build.parent / 'consumer'
     extract_lib.check_consumer_lock(ROOT, consumer)
     assert (consumer / 'src/lib.rs').read_bytes() == (VER / 'clients.rs').read_bytes()
-    assert (consumer / 'src/bin/pin_checks.rs').read_bytes() == (VER / 'pin_checks.rs').read_bytes()
+    for name in ('pin_checks.rs', 'compact_checks.rs'):
+        assert (consumer / 'src/bin' / name).read_bytes() == (VER / name).read_bytes()
+    compact = info['extract']['compact_checks']
+    assert compact == {'host': info['extract']['pin_checks']['host'], 'vectors': 3,
+                       'prefix_bits': 256, 'root_bits': 128, 'slots': 9, 'views': 2,
+                       'features': [], 'kat': list(extract_lib.KAT)}
     for sl in extract_lib.DUAL:
         verify_generated(lean_build.parent, sl, info['extract']['slices'][sl])
     return info['input_sha256']

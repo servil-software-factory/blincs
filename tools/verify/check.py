@@ -27,7 +27,7 @@ import extract_lib
 import release_profile
 from run import fresh_dir
 
-MODULES = 363
+MODULES = 381
 RUST = '739adecd444342128b4ef32cbbd8352856cb1651'
 CHARON = '0.1.341'
 AENEAS = 'nightly-2026.12.12-b89ab1e'
@@ -89,6 +89,12 @@ ROOTS.extend('Source.Stream.' + name for name in '''
     stable sameVerdict possibleDigest exchange decision everyReply secondBytes changedBytes
 '''.split())
 
+ROOTS.extend('Source.Compact.' + name for name in '''
+    compare install loaded mismatch profiles roundtrip any_root from_host transfer
+    wrong_root submitted checked imprint preserve step path of_path split_leaf checks
+    slot_set locality Path.compare stable receipt restored linked
+'''.split())
+
 REQUIRED_CHAIN = (
     'rust_host.Signet.from_seed rust_host.Signet.imprint rust_host.Signet.id rust_host.SignetId.verify '
     'rust_host.SignetId.verify_bytes blincs_verify.SignetId.verify rust_farms.one_time.build_top_cache '
@@ -142,6 +148,30 @@ RELEASE_CHAIN = tuple('''
 # The proofs are *supposed* to depend on dev. The release execution itself
 # must not accidentally resolve a cut to a dev function of the same name.
 EXECUTIONS = {
+    'rust_restore.release.compact.CompactSignet.from_seed_and_id': tuple('''
+        rust_restore.release.compact.CompactSignet.try_from_seed_and_id
+        rust_restore.release.params.ensure_init rust_restore.release.params.SecretKey.from_keypair_seed
+        rust_restore.release.params.t_sk_prf rust_restore.release.engine.HashEngine.compress_at
+        rust_restore.release.SignetId.as_bytes rust_restore.release.params.PublicKey.new
+        rust_restore.release.params.ct_eq_32
+        rust_compare.blake3_servil_core.Hash.Insts.CoreCmpPartialEqArrayU832.eq Source.Digest.eq32
+    '''.split()),
+    'rust_restore.release.compact.CompactSignet.id': (
+        'rust_restore.release.params.PublicKey.pk_bytes', 'rust_restore.release.SignetId.from_bytes',
+    ),
+    'rust_restore.release.compact.CompactSignet.imprint_into': tuple('''
+        rust_restore.content.derive_r_x_from_slice rust_restore.release.compact.CompactSignet.sign_from_r_x
+        rust_restore.release.compact.CompactSignet.sign_once rust_restore.release.params.ct_eq_16
+        rust_restore.release.params.PublicKey.impl.root rust_restore.release.coding.parse_selector
+        blincs.release.coding.parse_selector rust_restore.release.params.HtCoords.from_j
+        rust_host.release.params.HtCoords.from_j rust_restore.few_time.fors_sign_compact
+        rust_restore.compact.stream_subtree_compact rust_restore.release.params.COMPACT_CACHE_SUB_LEAVES
+        rust_restore.release.params.WIRE_L2_AUTH_OFF rust_restore.release.params.top_heap_slot
+        rust_restore.release.compact.CompactSignet.sign_once_loop
+        rust_restore.release.compact.CompactSignet.sign_once_loop.body
+        rust_restore.release.one_time.pack_merkle_pair rust_host.release.params.t_ht_node
+        rust_restore.release.engine.HashEngine.compress_at_n rust_restore.one_time.verify_core
+    '''.split()),
     'Source.Profile.Pin.desktop': tuple('''
         rust_intake.release.blincs.SignetId.from_bytes rust_intake.release.pinned_host
         rust_intake.release.blincs.SignetId.Insts.CoreConvertTryFromShared0SliceU8TryFromSliceError.try_from
@@ -239,6 +269,46 @@ def dev_bodies() -> set[str]:
 # Safety claims are separate from the capped experiment. Require paths
 # from their own exported roots, not just membership in the same export.
 SAFETY_CHAINS = {
+    'Source.Compact.loaded': tuple('''
+        Source.Compact.install Source.Compact.expand Source.Compact.compare Source.Digest.compared
+        Source.Compact.privatePart Source.Compact.publicPart Source.Compact.handle
+        rust_restore.release.compact.CompactSignet.try_from_seed_and_id
+    '''.split()),
+    'Source.Compact.mismatch': ('Source.Compact.install', 'rust_restore.release.compact.CompactSignet.from_seed_and_id'),
+    'Source.Compact.any_root': ('Source.Compact.loaded', 'Source.Compact.roundtrip', 'Source.Compact.encode',
+        'rust_restore.release.compact.CompactSignet.id'),
+    'Source.Compact.transfer': tuple('''
+        Source.Compact.from_host Source.Compact.withoutCache Source.Compact.roundtrip
+        Source.Profile.End.boot Source.Profile.End.identifier Source.Profile.Office.linked
+        rust_host.release.Signet.from_seed rust_host.release.Signet.id
+        rust_restore.release.compact.CompactSignet.try_from_seed_and_id
+    '''.split()),
+    'Source.Compact.checks': tuple('''
+        Source.Compact.Auth Source.Compact.path Source.Compact.Path.length Source.Compact.step
+        Source.Compact.heap_slot Source.Compact.window Source.Compact.compress Source.Compact.low_window
+        Source.Compact.split_leaf Source.Compact.selector Source.Compact.coordinates Source.Compact.target
+        Source.Compact.compare16 Source.Compact.bucket Source.Compact.children SlincsV2S1.tHtNode
+        rust_restore.release.compact.CompactSignet.sign_once
+        rust_restore.release.compact.CompactSignet.sign_once_loop.body
+    '''.split()),
+    'Source.Compact.of_path': ('Source.Compact.step', 'rust_restore.release.compact.CompactSignet.sign_once_loop'),
+    'Source.Compact.restored': tuple('''
+        Source.Compact.roundtrip Source.Compact.profiles Source.Compact.preserve Source.Compact.receipt
+        Source.Compact.imprint Source.Compact.checked Source.Compact.submitted Source.Compact.checks
+        rust_restore.compact.CompactSignet.imprint_into rust_restore.release.compact.CompactSignet.imprint_into
+    '''.split()),
+    'Source.Compact.slot_set': ('Source.Compact.slots', 'Source.Compact.siblings', 'Source.Compact.leaf_lt'),
+    'Source.Compact.locality': ('Source.Compact.slots', 'Source.Compact.step', 'Source.Compact.split_leaf',
+        'rust_restore.release.compact.CompactSignet.sign_once'),
+    'Source.Compact.stable': tuple('''
+        Source.Compact.agreement Source.Compact.Path.compare Source.Compact.Collision
+        Source.Compact.imprint Source.Compact.checks Source.Compact.locality
+    '''.split()),
+    'Source.Compact.linked': tuple('''
+        Source.Compact.stable Source.Compact.SameParent Source.trunc Source.Profile.Office.law
+        Source.Profile.Office.linked rust_office.release.throughput.TreeHasher.compress_at
+        Blincs.Spec.xof Blake3.keyed_hash SlincsV2Prob.Sample.halves
+    '''.split()),
     'Source.Profile.Pin.bound': tuple('''
         Source.Profile.Pin.accepted Source.Profile.Pin.host_gate Source.Profile.Pin.standalone_gate
         Source.Profile.Checks.lengths Source.Profile.Pin.host_eq Source.Profile.Pin.standalone_eq
@@ -498,7 +568,7 @@ def input_sha256() -> str:
     paths = [ROOT / 'Cargo.toml', ROOT / 'Cargo.lock', ROOT / 'crates/blincs-verify/Cargo.toml',
              VER / 'extract_lib.py', VER / 'check.py', VER / 'release_profile.py', VER / 'run.py',
              ROOT / 'reference/blake3.py', ROOT / 'test_vectors/blincs_v2_kat.json',
-             VER / 'clients.rs', VER / 'pin_checks.rs']
+             VER / 'clients.rs', VER / 'pin_checks.rs', VER / 'compact_checks.rs']
     # Generated modules are a deterministic function of the translations
     # and audited generator, not proof files supplied by the checkout.
     paths += [VER / d / (m + '.lean') for _, d, m in tasks() if d != GENERATED]
@@ -636,19 +706,21 @@ def inspect_export(ndjson: Path) -> dict:
         for line in f:
             row = json.loads(line)
             if 'ie' in row:
-                assert len(first) == row['ie']
+                assert len(first) == row.pop('ie')
+                assert len(row) == 1, 'ambiguous export expression'
+                (tag, t), = row.items()
                 a = b = c = -1
-                if 'app' in row:
-                    t = row['app']
+                if tag == 'app':
                     a, b = t['fn'], t['arg']
-                elif 'const' in row:
-                    a = -(row['const']['name'] + 2)
-                elif 'proj' in row:
-                    t = row['proj']
+                elif tag == 'const':
+                    a = -(t['name'] + 2)
+                elif tag == 'proj':
                     a, b = t['struct'], -(t['typeName'] + 2)
-                elif 'lam' in row or 'forallE' in row or 'letE' in row:
-                    t = row.get('lam') or row.get('forallE') or row['letE']
+                elif tag in ('lam', 'forallE', 'letE'):
                     a, b, c = t['type'], t['body'], t.get('value', -1)
+                else:
+                    # An unknown form may hide references to development code.
+                    assert tag in ('strVal', 'natVal', 'sort', 'bvar'), f'unknown export expression: {tag}'
                 first.append(a)
                 second.append(b)
                 third.append(c)

@@ -6,12 +6,13 @@ and `blincs-verify` in **both Cargo dev and release**. Given a successful
 seed draw and hedge and the stated lower-service contracts, key generation
 and signing return the specified bytes, not just some signature that passes.
 The two verifier clients agree with the specification on **every** byte
-candidate. The target for extraction is **`aarch64-apple-darwin`**, independent
+candidate. The [compact signer checks](#restoring-a-compact-signer) have a
+narrower scope. The target for extraction is **`aarch64-apple-darwin`**, independent
 of the machine running the checker. A successful run is not a certificate
 for a compiled binary or every build configuration.
 
 ```sh
-python3 tools/verify/run.py --controls    # fresh proofs, kernel replays, then 64 planted Rust faults
+python3 tools/verify/run.py --controls    # fresh proofs, kernel replays, then 77 planted Rust faults
 python3 tools/verify/test_verify.py       # fast completeness, pin and failure-path tests
 ```
 
@@ -67,8 +68,81 @@ and changed messages and signatures. The input is the pinned public vector
 file (`test_vectors/blincs_v2_kat.json`, SHA-256
 `f2a8d7e4235166fdfaa677e485e45e3ab5ed11b23de1ea829a4465437a5d6cb3`,
 BLAKE3 `8a2b93ad1a2194066dc03da1949619ab2fea13c69cee84fdd7f932e3596b2aae`).
-This test runs on the **host**, not necessarily the proof target. Only public
-key, message and signature bytes are staged. No entropy is needed.
+These tests run on the **host**, not necessarily the proof target, with
+published test material only. No entropy is needed for the tests.
+
+## Restoring a compact signer
+
+**Authenticate the stored seed and identifier together.** `try_from_seed_and_id`
+checks the 32-byte public seed, **not** the 16-byte root. It does not rebuild
+the top tree. A successful load alone cannot tell you whether a given root
+belongs to a seed.
+
+- [RestoreKey](proof/RestoreKey.lean) proves the exact success condition.
+  Startup and key expansion must return, and `seed[32..64]` must equal
+  `id[0..32]`. With the services working, a prefix mismatch gives
+  `SeedIdMismatch` or a panic from the infallible constructor. The derived
+  key uses `seed[0..32]` as key, the public half as input and `t_sk_prf`.
+- [RestoreId](proof/RestoreId.lean) checks the two profiles, `seed()` and
+  `id()` byte for byte. `any_root` fixes **all 64 seed bytes** and varies
+  the root arbitrarily. [RestoreHost](proof/RestoreHost.lean) instead starts
+  with a pair produced by the host signer: `transfer` restores its four
+  key fields under the host proof's lower contracts, without copying its
+  512 KiB cache.
+
+### What does a compact signature return tell me?
+
+`Restore` extracts `CompactSignet::imprint_into` **without default features**.
+[FlashEnd](proof/FlashEnd.lean) checks the following even for arbitrary
+signing and verification replies. A normal return requires the supplied
+hedge and message to have yielded a salt and challenge. The signer must
+have passed all three cache guards and submitted **the very 6,656 bytes
+returned** under the stored public seed, root and that challenge to the
+self-check, which must have replied true. The digest isn't recomputed.
+
+1. **C1.** Slot 1 matched the stored root. A mismatch at that read stops
+   `sign_once` without needing any correct worker. See [RestoreGate](proof/RestoreGate.lean).
+2. **C2.** For the challenge's top-layer leaf `u`, the height-7 worker
+   got base `128 * (u / 128)` and local index `u % 128`. Its root matched
+   slot `128 + u / 128` (integer division). Its seven lower siblings occupy
+   bytes `6432..6544`. See [FlashIndex](proof/FlashIndex.lean) and
+   [FlashChecks](proof/FlashChecks.lean).
+3. **C3.** The seven upper siblings from Flash are both the bytes at
+   `6544..6656` and the ones used to reach the stored root starting at
+   the C2 value. [FlashStep](proof/FlashStep.lean) checks the child order,
+   slot, parent address and destination at each step. [FlashPath](proof/FlashPath.lean)
+   proves both the necessary replies and sufficiency for that loop.
+
+[FlashSlots](proof/FlashSlots.lean) identifies **nine distinct positions**
+from 1 through 255. For a fixed challenge, changing any other cache replies
+leaves `sign_once` unchanged, even on a failed attempt. This does **not**
+validate the unused entries. [FlashStable](proof/FlashStable.lean) compares
+two successful `imprint_into` calls, fixing signer, hedge, message, initial
+output and all services except the cache reader. Different output bytes
+would give two distinct ordered 32-byte pairs with the same first **16**
+output bytes at the same parent address and public seed. `linked` specializes
+this implication to `Blincs.Spec.xof` under `Hardware.Lower` at the release
+hash interface. No collision probability is claimed. This comparison is
+counterfactual; do not reuse production hedges.
+
+**Limits.** The [reader](proof/RestoreGate.lean) is a pure function in the
+model. The [workers](proof/Restore/FunsExternal.lean) for message derivation,
+compact FORS, the subtrees and `verify_core` remain parameters. A positive
+reply is not proof of worker correctness, of a valid signature on the
+message, or of correct contents of the other wire fields. The selectors,
+address and digest comparison are linked to separate extractions by Rust
+name, file and declaration line. This is not a proof of compact key
+generation, streaming, glitch hardening, a Cortex-M build, physical memory,
+interior mutation or the output buffer after a panic. The operational
+contract still requires a fresh hedge per signature and abort on panic.
+
+The [private cross-check](compact_checks.rs) runs with `blincs` default
+features disabled. On the same public vectors it tests all 256 public-seed
+bit changes and 128 root bit changes, then uses only the **unaltered** key
+for the three signatures. It checks the nine reads against each vector's
+`ht_idx`, all signature bytes with two cache views (change every unused
+entry), and acceptance by both verifiers. This is a test, not a proof of
+the workers.
 
 ## Guarantees that do not assume a correct signature or digest
 
@@ -259,8 +333,9 @@ workers for the corresponding profile, not a second independent implementation.
 
 The model assumes the extraction and external adapters, successful allocation
 and scoped borrows, and the specified randomness replies and platform
-observations. No proof here of OS entropy, constant time, `CompactSignet`,
-external I/O, the Rust/LLVM toolchain or the native instructions.
+observations. The deployment experiment does not include the compact
+signer. No proof here of OS entropy, constant time, external I/O, the
+Rust/LLVM toolchain or the native instructions.
 See [SECURITY.md](../../SECURITY.md) for operational requirements.
 
 ## How the release proof works
@@ -270,24 +345,27 @@ A proof for Rust with overflow checks enabled is not by itself a proof of
 `Keeps d r`: **if** the checked execution returns `ok v`, the wrapping one
 returns the same `ok v`. This covers returned Rust errors and negative verdicts.
 It says nothing about a checked overflow, panic or divergence. For the covered
-operations the dev total-correctness proofs supply the normal return, rather
-than asking users to assume one. The loop rule uses the Aeneas least fixed
+host operations the dev total-correctness proofs supply the normal return.
+For compact signing the release guard theorems concern successful calls
+directly. [RestoreWrap](proof/RestoreWrap.lean) gives the transfer from dev,
+including both release shifts that compute the block index, without assuming
+all compact signing calls succeed. The loop rule uses the Aeneas least fixed
 point, not a test bound or a fuel parameter.
 
 - Seven pairs have byte-identical raw function files. Five share the same
   bindings too. `Issue` and `Intake` need release callees, so we compile
   them separately. `QuickVerify` has its own two bodies for a checked vs
   wrapping addition.
-- [release_profile.py](release_profile.py) pins **18** other changed raw
-  release files by SHA-256 and BLAKE3. They contain 498 `Std` wrapping sites
+- [release_profile.py](release_profile.py) pins **19** other changed raw
+  release files by SHA-256 and BLAKE3. They contain 527 `Std` wrapping sites
   (one also present after a checked multiply on dev). These counts exclude
   explicit `core.num` intrinsics common to the profiles. There is no textual
   substitution of checked operators for wrapping ones. The Lean prelude
   requires `U32` shift counts, even for mixed-width Rust shifts. We insert
-  only the explicit count conversion at 199 shifts, check a byte-for-byte
+  only the explicit count conversion at 204 shifts, check a byte-for-byte
   inverse, and prove in `Keeps.{unsigned_count,signed_count}` that it preserves
   the effective count modulo every Rust unsigned word width.
-- All 20 fresh `Rel` modules come from real release translations. The only
+- All 21 fresh `Rel` modules come from real release translations. The only
   other changes after the ordinary binder are scoping, qualification and
   importing the [release adapters](proof/Rebind). Inspect the files under
   `check/release/` and `check/generated/Rel/`. The host and standalone
@@ -299,7 +377,7 @@ point, not a test bound or a fuel parameter.
 ## What CI checks
 
 - [extract_lib.py](extract_lib.py) runs pinned Charon 0.1.341 and Aeneas
-  `nightly-2026.12.12-b89ab1e` on 26 dev slices plus 26 release repeats.
+  `nightly-2026.12.12-b89ab1e` on 27 dev slices plus 27 release repeats.
   It checks the target, runtime checks, Cargo archives and source files.
   Both profiles must have identical local inputs, types and external
   templates. The development modules must match the checked-in ones after
@@ -309,21 +387,23 @@ point, not a test bound or a fuel parameter.
   against [DigestBlock.lean](proof/DigestBlock.lean). The known generator
   notices concern unused `Step` methods and the `Iterator::zip` specialization
   modeled in [Office/FunsExternal.lean](proof/Office/FunsExternal.lean).
-- [check.py](check.py) rebuilds 363 modules with Lean 4.36.0, treating Lean
-  warnings as errors. It audits 120 theorem roots in one export for standard
+- [check.py](check.py) rebuilds 381 modules with Lean 4.36.0, treating Lean
+  warnings as errors. It audits 146 theorem roots in one export for standard
   axioms only (`propext`, `Classical.choice`, `Quot.sound`), checks 36 required paths
   from the dev deployment, 69 release paths from `Source.Profile.Game.deployment`
-  and 250 additional safety paths. The simulation proofs must refer to dev code;
+  and 325 additional safety paths. The simulation proofs must refer to dev code;
   the release executions must not call those functions. A separate traversal
-  from twelve definitions checks 127 execution paths without following theorems
-  and rejects references to the 693 dev definitions of the separately bound
-  slices. Both `leanchecker` and `leanchecker-paranoid` replay the same export.
+  from fifteen definitions checks 159 execution paths without following theorems
+  and rejects references to the 744 dev definitions of the separately bound
+  slices. Unknown expression forms stop the traversal. Both `leanchecker` and `leanchecker-paranoid` replay the same export.
   Retained evidence is in `check/summary.json` and `check/kernel/proof.ndjson`.
 - [controls.py](controls.py) changes only disposable copies. The first 17
   controls exercise the original specifications and gates (10 dev, 6 release,
   one in both). In the last of those, the two standalone message counters
-  still agree, but both are wrong. The 47 release-only controls hold dev
-  fixed and cover every `Rel` module. Ten exercise key pinning (eight change
+  still agree, but both are wrong. The 60 release-only controls hold dev
+  fixed and cover every `Rel` module. Thirteen exercise compact key fields,
+  prefix and root handling, cache positions, parent address, child order,
+  sibling bytes, C1–C3 and the self-check challenge. Ten exercise key pinning (eight change
   the library comparisons and two change the private callers' refusal of
   mismatched keys). Fourteen change the stream calls,
   including sticky overflow, which bytes reach each hasher, the two lengths,

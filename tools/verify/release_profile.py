@@ -21,6 +21,8 @@ assert Path(blake3.__file__).resolve() == REFERENCE / 'blake3.py'
 # release, of which shifts. The explicit core.num.*.wrapping_* intrinsics
 # are common to both profiles, not part of these counts.
 WRAPPING = {
+    'Restore': ('70578fb1c60486b9b0951b898dea8ecb33ae7a85d128dedb9f86ed8d514f70e1',
+                'acdc2cb27af1bc636b2bea3af6a9d1834d8b1ad29cf36f9e63b93b9459e90615', 29, 5),
     'Streams': ('3900f4c6bc2a40a46939d5c3999a3a92cdece8a50c6b010a046c4ad8d16fb90b',
                 'b36962f79838640b48f861cf6339ddbb9a20075102eaa5ec4a5a570bcb358db2', 1, 0),
     'Selector': ('8561e1dfbeed92d77f355b831796ed4336d28a3587a3ab37642d9d1fe31624ea',
@@ -62,7 +64,7 @@ WRAPPING = {
 # release callee bindings. QuickVerify already has its own dual modules.
 MODULES = (*WRAPPING, 'Intake', 'Issue')
 CALLBACKS = {'BlincsVerify', 'Active', 'Wave', 'Host', 'Cache', 'Rapid', 'Digits',
-             'Farms', 'Lanes', 'Intake', 'Issue'}
+             'Farms', 'Lanes', 'Intake', 'Issue', 'Restore'}
 
 
 def imports(sl: str) -> tuple[str, ...]:

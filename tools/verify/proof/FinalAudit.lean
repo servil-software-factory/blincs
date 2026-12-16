@@ -6,9 +6,36 @@ import ProfileGame
 import ProfilePinned
 import ProfileOffline
 import StreamEnd
+import FlashEnd
 
 /- One import must close over the complete signer and both verifiers. These
    names and the allowed axiom set are checked again outside Lean. -/
+#print axioms Source.Compact.compare
+#print axioms Source.Compact.install
+#print axioms Source.Compact.loaded
+#print axioms Source.Compact.mismatch
+#print axioms Source.Compact.profiles
+#print axioms Source.Compact.roundtrip
+#print axioms Source.Compact.any_root
+#print axioms Source.Compact.from_host
+#print axioms Source.Compact.transfer
+#print axioms Source.Compact.wrong_root
+#print axioms Source.Compact.submitted
+#print axioms Source.Compact.checked
+#print axioms Source.Compact.imprint
+#print axioms Source.Compact.preserve
+#print axioms Source.Compact.step
+#print axioms Source.Compact.path
+#print axioms Source.Compact.of_path
+#print axioms Source.Compact.split_leaf
+#print axioms Source.Compact.checks
+#print axioms Source.Compact.slot_set
+#print axioms Source.Compact.locality
+#print axioms Source.Compact.Path.compare
+#print axioms Source.Compact.stable
+#print axioms Source.Compact.receipt
+#print axioms Source.Compact.restored
+#print axioms Source.Compact.linked
 #print axioms Source.Profile.Pin.host_parts
 #print axioms Source.Profile.Pin.standalone_parts
 #print axioms Source.Profile.Pin.identity

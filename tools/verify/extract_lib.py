@@ -40,8 +40,15 @@ _ADDR = ' '.join(
 # These small slices treat the callee results as arbitrary. Keep the
 # pre-output checks themselves transparent, including the hardened loop.
 _GATE_CUTS = 'randomness::_ content::derive_r_x_from_slice one_time::verify_core _::sign_once'
-GATES = ('Intake', 'Barrier', 'Harden', 'ShortHost', 'Blockgate', 'QuickVerify', 'Streams')
+GATES = ('Intake', 'Barrier', 'Harden', 'ShortHost', 'Blockgate', 'QuickVerify', 'Streams', 'Restore')
 PLAN = {
+    'Restore': (
+        'root', 'restore', 'rust_restore',
+        'compact::CompactSignet::try_from_seed_and_id compact::CompactSignet::from_seed_and_id '
+        'compact::CompactSignet::id compact::CompactSignet::seed compact::CompactSignet::imprint_into',
+        'one_time::verify_core content::derive_r_x_from_slice coding::parse_selector '
+        'compact::stream_subtree_compact few_time::fors_sign_compact params::_::from_j params::t_ht_node',
+    ),
     'Streams': (
         'root', 'streams', 'rust_streams', 'Signet::imprint_with content::Sink::update SignetId::verify_with',
         'randomness::_ _::sign_from_r_x params::_::derive_k_salt params::_::derive_k_msg params::_::finalize_h_msg '
@@ -122,6 +129,7 @@ ALL = tuple(PLAN) + tuple(LOWER_PLANS)
 DUAL = ALL
 
 BIND_PLAN = {
+    'Restore': ('rust_restore', '[lib : blincs_verify.Engine] [ops : Workers]'),
     'Streams': ('rust_streams', '[svc : Calls]'),
     'Blockgate': ('rust_blockgate', '[gate : Routes]'),
     'ShortHost': ('rust_short_host', '[ops : Calls]'),
@@ -214,8 +222,9 @@ def stage_consumer(src_root: Path, work_dir: Path, env: dict) -> Path:
     (cdir / 'src').mkdir(parents=True)
     (cdir / 'Cargo.toml').write_text(
         '[package]\nname = "consumer"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n'
+        '[features]\ndefault = ["blincs/default"]\n\n'
         '[dependencies]\n'
-        f'blincs = {{ path = "{src_root}" }}\n'
+        f'blincs = {{ path = "{src_root}", default-features = false }}\n'
         f'blincs-verify = {{ path = "{src_root / "crates" / "blincs-verify"}" }}\n'
         'blake3-servil-core = { version = "=0.20.0", default-features = false }\n'
     )
@@ -225,11 +234,16 @@ def stage_consumer(src_root: Path, work_dir: Path, env: dict) -> Path:
     return cdir
 
 
+def check_features(meta: dict, *, compact: bool) -> None:
+    package, = (p for p in meta['packages'] if p['name'] == 'blincs')
+    lib, = (n for n in meta['resolve']['nodes'] if n['id'] == package['id'])
+    assert sorted(lib['features']) == ([] if compact else ['default', 'std']), lib['features']
+
+
 def client_examples(src_root: Path, consumer: Path, env: dict) -> dict:
-    """Exercise the very clients just extracted. Keep the presentation
-    valid but vary the anchor independently, one bit at a time. Only
-    public vector bytes enter the example program. This runs on the
-    host, not necessarily the target of the source proof.
+    """Exercise both pins with ordinary host features. Check restoration
+    and the nine cache positions with default features *disabled*. Only
+    public test vectors; neither binary is a cross-target test.
     """
     raw = (src_root / 'test_vectors/blincs_v2_kat.json').read_bytes()
     assert (sha(raw), release_profile.blake3.hash(raw).hex()) == KAT, 'review public vectors'
@@ -238,25 +252,41 @@ def client_examples(src_root: Path, consumer: Path, env: dict) -> dict:
     folder = consumer / 'src/bin'
     folder.mkdir()
     (folder / 'key').write_bytes(bytes.fromhex(doc['pk']))
+    (folder / 'seed').write_bytes(bytes.fromhex(doc['keypair_seed']))
     for i, row in enumerate(doc['vectors']):
         msg = bytes.fromhex(row['msg_hex'])
         sig = bytes.fromhex(row['sig_hex'])
         assert len(msg) == row['msg_len'] and len(sig) == 6656
         (folder / f'msg{i}').write_bytes(msg)
         (folder / f'sig{i}').write_bytes(sig)
-    shutil.copyfile(VER / 'pin_checks.rs', folder / 'pin_checks.rs')
-    expected = '3 vectors, 384 single-bit pin changes each, both clients'
+        (folder / f'o{i}').write_bytes(bytes.fromhex(row['opt_rand']))
+        (folder / f'j{i}').write_bytes(row['ht_idx'].to_bytes(4, 'little'))
+    checks = {
+        'pin_checks': '3 vectors, 384 single-bit pin changes each, both clients',
+        'compact_checks': '3 vectors, 384 single-bit identifier changes, 9 cache reads, 2 cache views each',
+    }
     with tempfile.TemporaryDirectory(dir=consumer) as target:
         native = dict(env, CARGO_TARGET_DIR=target, CARGO_INCREMENTAL='0')
         vv = sp.check_output(['rustc', '-vV'], cwd=consumer, env=native, text=True, timeout=20)
         host, = re.findall(r'^host: (\S+)$', vv, re.M)
-        cmd = ['cargo', 'run', '--locked', '--offline', '--release', '--target', host, '--bin', 'pin_checks']
-        proc = sp.run(['timeout', '-k', '3s', '300s', *cmd], env=native, cwd=consumer,
-                      capture_output=True, text=True, timeout=310)
-        (consumer / 'pin_checks.log').write_text(proc.stderr + proc.stdout)
-        assert proc.returncode == 0 and proc.stdout.strip() == expected, (proc.returncode, proc.stderr[-1024:])
-    print(f'[blincs-extract] PASS pinned clients on {host}: {expected}', flush=True)
-    return {'host': host, 'vectors': 3, 'anchor_bits': 384, 'clients': 2, 'kat': list(KAT)}
+        for name, expected in checks.items():
+            shutil.copyfile(VER / (name + '.rs'), folder / (name + '.rs'))
+            bare = name == 'compact_checks'
+            opts = ['--locked', '--offline', *(['--no-default-features'] if bare else [])]
+            meta = sp.check_output(['cargo', 'metadata', '--format-version=1', '--filter-platform', host, *opts],
+                                   env=native, cwd=consumer, timeout=30)
+            check_features(json.loads(meta), compact=bare)
+            cmd = ['cargo', 'run', *opts, '--release', '--target', host, '--bin', name]
+            proc = sp.run(['timeout', '-k', '3s', '300s', *cmd], env=dict(native, CARGO_PROFILE_RELEASE_PANIC='abort'),
+                          cwd=consumer, capture_output=True, text=True, timeout=310)
+            (consumer / (name + '.log')).write_text(proc.stderr + proc.stdout)
+            assert proc.returncode == 0 and proc.stdout.strip() == expected, (name, proc.returncode, proc.stderr[-1024:])
+            print(f'[blincs-extract] PASS {name} on {host}: {expected}', flush=True)
+    return {
+        'pin_checks': {'host': host, 'vectors': 3, 'anchor_bits': 384, 'clients': 2, 'kat': list(KAT)},
+        'compact_checks': {'host': host, 'vectors': 3, 'prefix_bits': 256, 'root_bits': 128,
+                           'slots': 9, 'views': 2, 'features': [], 'kat': list(KAT)},
+    }
 
 
 # Pin the complete external interface of the mutable producer slice, not
@@ -270,7 +300,14 @@ STREAM_TEMPLATES = {
 }
 
 
-TEMPLATES = {'Streams': STREAM_TEMPLATES, 'Intake': {'FunsExternal_Template.lean': INTAKE_TEMPLATE}}
+RESTORE_TEMPLATES = {
+    'TypesExternal_Template.lean': ('7b3097ed58b2ba45504aab0c4382ce05e202908ea37b70ef2f791769c3858327',
+                                    '8dcd0db0cff91fb6f72e54e43716d7bf29972550abf0d4c66c20bc04b9e25f19'),
+    'FunsExternal_Template.lean': ('b8cb1952ebb3cc90e6e1eb9b265492f02bc96cde28d4cc4bcb7ed419a4797125',
+                                   '3f3eda1e327e904b9423da4c9718c387bfa91431ee428b4957b0f97ad71ff28a'),
+}
+TEMPLATES = {'Streams': STREAM_TEMPLATES, 'Intake': {'FunsExternal_Template.lean': INTAKE_TEMPLATE},
+             'Restore': RESTORE_TEMPLATES}
 
 
 def signatures(sl: str, folder: Path) -> None:
@@ -293,7 +330,7 @@ def match_client_call(call: dict, body: dict, source: str) -> None:
 
 
 def check_client_links(slices: Path, index: str) -> None:
-    """Check the digest comparison and both verifier cuts used at intake."""
+    """Check intake and restoration cuts against the linked Rust bodies."""
     def find(sl, name):
         items = json.loads((slices / sl / 'translation.json').read_bytes())['functions']
         entry, = (f for f in items if f['lean_name'] == name)
@@ -307,6 +344,13 @@ def check_client_links(slices: Path, index: str) -> None:
          '/desktop/crates/blincs-verify/src/lib.rs'),
     ):
         match_client_call(find('Intake', name), find(sl, linked), path)
+    for name, sl, linked, path in (
+        (eq, 'Compare', 'rust_compare.' + eq, f'/cargo/registry/src/{index}/{CORE}/src/lib.rs'),
+        ('coding.parse_selector', 'Blincs', 'blincs.coding.parse_selector', 'src/coding.rs'),
+        ('params.HtCoords.from_j', 'Host', 'rust_host.params.HtCoords.from_j', 'src/params.rs'),
+        ('params.t_ht_node', 'Host', 'rust_host.params.t_ht_node', 'src/params.rs'),
+    ):
+        match_client_call(find('Restore', name), find(sl, linked), path)
 
 
 def bind_feeders(source: bytes) -> bytes:
@@ -452,6 +496,8 @@ def extract_direct_slice(sl: str, src_root: Path, out_dir: Path, env: dict, *, r
     if sl == 'Harden':
         c_cmd += ['--opaque', 'core::panicking::assert_failed']
     c_cmd += ['--', '--locked', '--lib', '--target', TARGET]
+    if sl == 'Restore':
+        c_cmd.append('--no-default-features')
     if sl == 'Harden':
         c_cmd += ['--features', 'glitch-hardening']
     if release:
@@ -486,6 +532,10 @@ def extract_direct_slice(sl: str, src_root: Path, out_dir: Path, env: dict, *, r
             inputs[name] = digest(src)
     assert str((cwd / 'src/lib.rs').relative_to(src_root)) in inputs
     check_log(sl, log)
+    if sl == 'Restore':
+        types = (out_dir / 'Types.lean').read_bytes()
+        assert types.count(b'| OnCore : engine.Dispatch') == 1 and b'| Bulk' not in types
+        assert {'src/compact.rs', 'src/lib.rs', 'src/params.rs', 'src/engine.rs'} <= inputs.keys()
     files = {p.name: digest(p) for p in sorted(out_dir.glob('*.lean'))}
     for n in ('Types.lean', 'Funs.lean'):
         assert n in files and not re.search(
@@ -806,5 +856,4 @@ def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tup
     for sl in ('Intake', 'Compare'):
         assert slice_meta[sl]['inputs'] == {'src/lib.rs': digest(clients)}
     examples = client_examples(src_root, consumer_dir, env)
-    return {'slices': slice_meta, 'tables': tables, 'digest_eq': eq_info, 'deps': list(deps),
-            'pin_checks': examples}, slice_dirs
+    return {'slices': slice_meta, 'tables': tables, 'digest_eq': eq_info, 'deps': list(deps), **examples}, slice_dirs
