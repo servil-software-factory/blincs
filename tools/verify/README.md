@@ -6,13 +6,14 @@ and `blincs-verify` in **both Cargo dev and release**. Given a successful
 seed draw and hedge and the stated lower-service contracts, key generation
 and signing return the specified bytes, not just some signature that passes.
 The two verifier clients agree with the specification on **every** byte
-candidate. The [compact signer checks](#restoring-a-compact-signer) have a
-narrower scope. The target for extraction is **`aarch64-apple-darwin`**, independent
+candidate. For a [restored compact signer](#restoring-a-compact-signer),
+we prove that **if it returns a signature, it verifies**, not that signing
+will succeed. The target for extraction is **`aarch64-apple-darwin`**, independent
 of the machine running the checker. A successful run is not a certificate
 for a compiled binary or every build configuration.
 
 ```sh
-python3 tools/verify/run.py --controls    # fresh proofs, kernel replays, then 77 planted Rust faults
+python3 tools/verify/run.py --controls    # fresh proofs, kernel replays, then 84 planted Rust faults
 python3 tools/verify/test_verify.py       # fast completeness, pin and failure-path tests
 ```
 
@@ -125,11 +126,11 @@ this implication to `Blincs.Spec.xof` under `Hardware.Lower` at the release
 hash interface. No collision probability is claimed. This comparison is
 counterfactual; do not reuse production hedges.
 
-**Limits.** The [reader](proof/RestoreGate.lean) is a pure function in the
-model. The [workers](proof/Restore/FunsExternal.lean) for message derivation,
-compact FORS, the subtrees and `verify_core` remain parameters. A positive
-reply is not proof of worker correctness, of a valid signature on the
-message, or of correct contents of the other wire fields. The selectors,
+**Limits of the cache result.** The [reader](proof/RestoreGate.lean) is a
+pure function in the model. In the results above, the [workers](proof/Restore/FunsExternal.lean)
+for derivation, compact FORS, the subtrees and `verify_core` are parameters.
+A positive reply alone does not imply a valid signature on the message.
+The next result connects those checks to actual receiver behavior. The selectors,
 address and digest comparison are linked to separate extractions by Rust
 name, file and declaration line. This is not a proof of compact key
 generation, streaming, glitch hardening, a Cortex-M build, physical memory,
@@ -141,8 +142,83 @@ features disabled. On the same public vectors it tests all 256 public-seed
 bit changes and 128 root bit changes, then uses only the **unaltered** key
 for the three signatures. It checks the nine reads against each vector's
 `ht_idx`, all signature bytes with two cache views (change every unused
-entry), and acceptance by both verifiers. This is a test, not a proof of
-the workers.
+entry), and acceptance by both verifiers. For each public vector, both
+receivers reject all 256 single-bit changes of the salt and a message with
+an extra zero byte. These are finite tests, not a claim that a particular
+size of edit can never preserve a verification result.
+
+## Can an independent receiver verify a compact signature?
+
+Yes, for the in-memory no-default-features path under the stated lower
+contracts. [RelayPair](proof/RelayPair.lean) composes the extracted
+`SignetId::from_bytes`, `CompactSignet::try_from_seed_and_id` and
+`CompactSignet::imprint_into`. `rejected` separates the typed prefix
+mismatch from a panic. `sent` starts with a **normal success** of this
+composition, with a supplied 64-byte seed, 48-byte identifier, hedge,
+message, Flash reader and initial output. It concludes:
+
+- The salt at `0..32` equals the first 32 bytes of the specification's
+  signature for this seed, hedge and message.
+- The **entire 6,656 bytes** verify under this identifier for this message.
+  Each receiver can use a different implementation of the lower services
+  satisfying `Hardware.Lower` (keyed hashes, compression and native worker
+  contracts). It needs only the public identifier, message and signature.
+  [RelayEnd](proof/RelayEnd.lean) covers the no-default `verify_bytes` path
+  from public bytes, the ordinary host and standalone verification clients,
+  and both pinned clients. These last two accept **exactly** when the whole
+  independent anchor equals the identifier.
+- [RelayClients](proof/RelayClients.lean) proves `Portable` is equivalent
+  to the specified verdict, using a concrete [receiver model](proof/LowerModel.lean)
+  for the converse. In the other direction, `hostPacket` starts with **any**
+  seed, hedge and message under the lower contracts. It obtains a host
+  signature, proves it portable and shows that a second conforming device
+  can restore the same key fields without the host cache.
+
+Why isn't the self-check alone enough? It uses an already computed challenge.
+A receiver must **recover the salt from the transmitted bytes** and obtain
+that challenge again. [SaltTrace](proof/SaltTrace.lean) follows the initial
+write and subsequent slice writebacks. [MeshPass](proof/MeshPass.lean)
+proves that the five loops in `fors_sign_compact` preserve the prefix on
+success, including the [mutable 11-slot stack](proof/MeshStack.lean).
+[RelayRun](proof/RelayRun.lean) installs those actual bodies, the digest
+calculation and the actual verifier. With the same deterministic replies,
+re-verification already follows. [RelayHeader](proof/RelayHeader.lean)
+and `exchange` use the lower laws to establish the specified salt and
+verification independently of the signer. `devValid` covers normal
+checked-arithmetic signing and a release receiver under `Matches`.
+
+**Still outside:** the three streamed subtree computations, six lower
+compact FORS operations and the Flash reader can return arbitrary replies
+of their modeled types. This is not a proof of signing availability, exact
+canonical generation of the remaining 6,624 bytes, key authenticity,
+resistance to physical faults, timing, or an extension of the security
+experiment. A device without `std` in the proof still targets Arm64 Darwin,
+not the Cortex-M low-stack implementation.
+
+### How the compact slices are linked
+
+- `Relay` captures `content::derive_r_x_from_slice` and public
+  `SignetId::verify_bytes` without default features. This build has **only**
+  `OnCore` and uses `convenience::hash_with(Mode::Keyed(...))` on the
+  message. It does not take the host `TreeHasher::hash` route. See
+  [RelayCheck](proof/RelayCheck.lean) and [RelayShared](proof/RelayShared.lean).
+  Seven identical structures share the host value types only after checking
+  exact declarations and reversing the edits. Dispatch stays separate.
+  Check callee identity at each linked cut and repeat `Blincs`, `Rapid` and
+  `Bin` with features off in each profile. Share them only if the source
+  fingerprints and all generated Lean files match the ordinary captures.
+- `Mesh` captures `few_time::fors_sign_compact`. To join the two breaks
+  in the last loop, [mesh_lower.py](mesh_lower.py) moves one `StorageDead`
+  for the iterator borrow from immediately after the loop to immediately
+  before **each** break. It checks the `next` argument, local uses and
+  exits, then reconstructs the original structured file from the saved
+  adaptation, including labels. [Exits](proof/Exits/Model.lean) checks
+  the order of the original instructions and the two continuations in
+  [both plans](proof/Exits/Plans.lean), generated from those two files in
+  each profile. A work atom retains its operands and unwind data. This
+  checks control flow, not a semantics of Charon or its borrow checker.
+  Only the four mutable-iterator references reuse the existing `Cache`
+  adapter. Templates and wrapping operations are pinned separately.
 
 ## Guarantees that do not assume a correct signature or digest
 
@@ -356,16 +432,16 @@ point, not a test bound or a fuel parameter.
   bindings too. `Issue` and `Intake` need release callees, so we compile
   them separately. `QuickVerify` has its own two bodies for a checked vs
   wrapping addition.
-- [release_profile.py](release_profile.py) pins **19** other changed raw
-  release files by SHA-256 and BLAKE3. They contain 527 `Std` wrapping sites
+- [release_profile.py](release_profile.py) pins **21** other changed raw
+  release files by SHA-256 and BLAKE3. They contain 570 `Std` wrapping sites
   (one also present after a checked multiply on dev). These counts exclude
   explicit `core.num` intrinsics common to the profiles. There is no textual
   substitution of checked operators for wrapping ones. The Lean prelude
   requires `U32` shift counts, even for mixed-width Rust shifts. We insert
-  only the explicit count conversion at 204 shifts, check a byte-for-byte
+  only the explicit count conversion at 227 shifts, check a byte-for-byte
   inverse, and prove in `Keeps.{unsigned_count,signed_count}` that it preserves
   the effective count modulo every Rust unsigned word width.
-- All 21 fresh `Rel` modules come from real release translations. The only
+- All 23 fresh `Rel` modules come from real release translations. The only
   other changes after the ordinary binder are scoping, qualification and
   importing the [release adapters](proof/Rebind). Inspect the files under
   `check/release/` and `check/generated/Rel/`. The host and standalone
@@ -377,7 +453,8 @@ point, not a test bound or a fuel parameter.
 ## What CI checks
 
 - [extract_lib.py](extract_lib.py) runs pinned Charon 0.1.341 and Aeneas
-  `nightly-2026.12.12-b89ab1e` on 27 dev slices plus 27 release repeats.
+  `nightly-2026.12.12-b89ab1e` on 29 dev slices plus 29 release repeats,
+  and six additional feature comparisons.
   It checks the target, runtime checks, Cargo archives and source files.
   Both profiles must have identical local inputs, types and external
   templates. The development modules must match the checked-in ones after
@@ -387,21 +464,26 @@ point, not a test bound or a fuel parameter.
   against [DigestBlock.lean](proof/DigestBlock.lean). The known generator
   notices concern unused `Step` methods and the `Iterator::zip` specialization
   modeled in [Office/FunsExternal.lean](proof/Office/FunsExternal.lean).
-- [check.py](check.py) rebuilds 381 modules with Lean 4.36.0, treating Lean
-  warnings as errors. It audits 146 theorem roots in one export for standard
+- [check.py](check.py) rebuilds 407 modules with Lean 4.36.0, treating Lean
+  warnings as errors. It audits 192 theorem roots in one export for standard
   axioms only (`propext`, `Classical.choice`, `Quot.sound`), checks 36 required paths
   from the dev deployment, 69 release paths from `Source.Profile.Game.deployment`
-  and 325 additional safety paths. The simulation proofs must refer to dev code;
+  and 420 additional safety paths. The simulation proofs must refer to dev code;
   the release executions must not call those functions. A separate traversal
-  from fifteen definitions checks 159 execution paths without following theorems
-  and rejects references to the 744 dev definitions of the separately bound
-  slices. Unknown expression forms stop the traversal. Both `leanchecker` and `leanchecker-paranoid` replay the same export.
+  from twenty definitions checks 217 execution paths without following theorems
+  and rejects references to the 828 dev definitions of the separately bound
+  slices. The five compact sender, service and receiver checks also exclude
+  dependencies on the specification and witness model. Unknown expression
+  forms stop the traversal. Both `leanchecker` and `leanchecker-paranoid`
+  replay the same export.
   Retained evidence is in `check/summary.json` and `check/kernel/proof.ndjson`.
 - [controls.py](controls.py) changes only disposable copies. The first 17
   controls exercise the original specifications and gates (10 dev, 6 release,
   one in both). In the last of those, the two standalone message counters
-  still agree, but both are wrong. The 60 release-only controls hold dev
-  fixed and cover every `Rel` module. Thirteen exercise compact key fields,
+  still agree, but both are wrong. The 67 release-only controls hold dev
+  fixed and cover every `Rel` module. Seven change the compact salt, FORS
+  write offsets, message, derivation, verifier domain or decision.
+  Thirteen exercise compact key fields,
   prefix and root handling, cache positions, parent address, child order,
   sibling bytes, C1–C3 and the self-check challenge. Ten exercise key pinning (eight change
   the library comparisons and two change the private callers' refusal of

@@ -7,6 +7,27 @@ use std::cell::Cell;
 
 type Cache = [[u8; 16]; TOP_CACHE_SLOTS];
 
+// Build both receivers from the public bytes. Use the published packet,
+// not a second signer, for these independent rejection tests.
+fn receive(key: &[u8; 48], msg: &[u8], wire: &[u8; 6656]) {
+    let bare = SignetId::from_bytes(key);
+    let standalone = blincs_verify::SignetId::from_bytes(key);
+    let test = |m: &[u8], y: &[u8; 6656], accept| {
+        assert_eq!(bare.verify_bytes(m, y).is_ok(), accept);
+        assert_eq!(standalone.verify(m, y).is_ok(), accept);
+    };
+    test(msg, wire, true);
+    let mut changed = *wire;
+    for bit in 0..256 {
+        changed[bit / 8] ^= 1 << (bit % 8);
+        test(msg, &changed, false);
+        changed[bit / 8] ^= 1 << (bit % 8);
+    }
+    let mut other = msg.to_vec();
+    other.push(0);
+    test(&other, wire, false);
+}
+
 fn check(signer: &CompactSignet, cache: &Cache, msg: &[u8], hedge: &[u8; 32], slot: &[u8; 4], expected: &[u8; 6656]) {
     // The KAT's J, not an index observed from the implementation. The
     // lower layers use eight bits each, and the local subtree uses seven.
@@ -28,6 +49,7 @@ fn check(signer: &CompactSignet, cache: &Cache, msg: &[u8], hedge: &[u8; 32], sl
         }
     }
     let id = signer.id();
+    receive(id.as_bytes(), msg, expected);
     let standalone = blincs_verify::SignetId::from_bytes(id.as_bytes());
     for memory in [cache, &other] {
         let mut out = [0xa5; 6656];
@@ -88,5 +110,5 @@ fn main() {
     check(&signer, &cache, include_bytes!("msg0"), include_bytes!("o0"), include_bytes!("j0"), include_bytes!("sig0"));
     check(&signer, &cache, include_bytes!("msg1"), include_bytes!("o1"), include_bytes!("j1"), include_bytes!("sig1"));
     check(&signer, &cache, include_bytes!("msg2"), include_bytes!("o2"), include_bytes!("j2"), include_bytes!("sig2"));
-    println!("3 vectors, 384 single-bit identifier changes, 9 cache reads, 2 cache views each");
+    println!("3 vectors, 384 single-bit identifier changes, 9 cache reads, 2 cache views, 256 salt bits and an extended message per vector, both receivers");
 }

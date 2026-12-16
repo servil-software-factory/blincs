@@ -16,6 +16,7 @@ sys.path.insert(0, str(VER))
 import check
 import controls
 import extract_lib
+import mesh_lower
 import release_profile
 import run
 
@@ -36,6 +37,40 @@ class TestBlincsVerify(unittest.TestCase):
             for link, sha in archives.values():
                 self.assertTrue(link.startswith('https://'))
                 self.assertRegex(sha, r'^[0-9a-f]{64}$')
+
+    def test_recipient_uses_the_actual_no_default_bodies(self):
+        self.assertTrue({'Mesh', 'Relay'} <= set(extract_lib.ALL))
+        self.assertEqual(set(extract_lib.BARE), {'Restore', 'Mesh', 'Relay'})
+        self.assertEqual(set(extract_lib.SHARED), {'Blincs', 'Rapid', 'Bin'})
+        self.assertEqual(extract_lib.PLAN['Mesh'][3], 'few_time::fors_sign_compact')
+        self.assertEqual(set(extract_lib.PLAN['Relay'][3].split()), {
+            'content::derive_r_x_from_slice', 'SignetId::verify_bytes'})
+        self.assertEqual(set(extract_lib.PLAN['Relay'][4].split()), {
+            'one_time::verify_wots_layer_with', 'coding::parse_selector'})
+        self.assertTrue({'Mesh', 'Relay'} <= set(extract_lib.TEMPLATES))
+        self.assertEqual(release_profile.WRAPPING['Mesh'][2:], (14, 2))
+        self.assertEqual(release_profile.WRAPPING['Relay'][2:], (29, 21))
+        self.assertIn('Rebind.Relay', release_profile.imports('Relay'))
+
+    def test_recipient_exchange_reaches_all_the_receivers_and_the_five_loops(self):
+        bare = 'Source.Compact.Bare.'
+        self.assertIn(bare + 'exchange', check.ROOTS)
+        self.assertIn(bare + 'devValid', check.ROOTS)
+        for n in ('checked', 'wrapping'):
+            stem = 'Source.Compact.Exits.'
+            self.assertIn(stem + n, check.ROOTS)
+            self.assertTrue({stem + n + 'In', stem + n + 'Out', stem + 'Program.unroll',
+                             stem + 'Code.expand'} <= set(check.SAFETY_CHAINS[stem + n]))
+        self.assertTrue({'Source.Compact.carried', 'Source.Compact.Mesh.kept', 'Blincs.verify',
+                         bare + 'checked', bare + 'deliver'} <= set(check.SAFETY_CHAINS[bare + 'exchange']))
+        targets = set(check.EXECUTIONS[bare + 'Portable'])
+        self.assertTrue({'rust_relay.release.SignetId.verify_bytes', 'rust_host.release.SignetId.verify',
+                         'blincs_verify.release.SignetId.verify', 'rust_intake.release.pinned_host',
+                         'rust_intake.release.pinned_standalone'} <= targets)
+        for name in ('0', '0_loop0', '0_loop0_loop0', '0_loop0_loop1', '0_loop0_loop1_loop0'):
+            start = 'rust_mesh.release.few_time.fors_sign_compact_loop' + name
+            self.assertTrue({start, start + '.body'} <= set(check.EXECUTIONS[bare + 'workers']))
+        self.assertIn('rust_office.release.convenience.hash_with', check.EXECUTIONS[bare + 'service'])
 
     def test_compact_restore_uses_no_default_features_and_checks_cache_internally(self):
         self.assertIn('Restore', extract_lib.PLAN)
@@ -76,14 +111,39 @@ class TestBlincsVerify(unittest.TestCase):
         self.assertTrue({'Blincs.Spec.xof', 'SlincsV2Prob.Sample.halves', 'Blake3.keyed_hash'}
                         <= set(check.SAFETY_CHAINS[auth + 'linked']))
 
+    def test_compact_sender_includes_load_and_receiver_reopens_the_key(self):
+        b = 'Source.Compact.Bare.'
+        for root in ('receive', 'send'):
+            self.assertIn('rust_restore.release.SignetId.from_bytes', check.EXECUTIONS[b + root])
+        self.assertIn('rust_relay.release.SignetId.verify_bytes', check.EXECUTIONS[b + 'receive'])
+        self.assertTrue({b + 'workers', b + 'service', 'rust_restore.release.compact.CompactSignet.imprint_into',
+                         'rust_restore.release.compact.CompactSignet.try_from_seed_and_id'} <= set(check.EXECUTIONS[b + 'send']))
+        self.assertIn(b + 'send', check.SAFETY_CHAINS[b + 'rejected'])
+        self.assertIn(b + 'exchange', check.SAFETY_CHAINS[b + 'sent'])
+        self.assertIn('Source.Hardware.Values.lower', check.SAFETY_CHAINS[b + 'portable_iff'])
+        self.assertIn('Source.Profile.End.exchange', check.SAFETY_CHAINS[b + 'hostPacket'])
+        self.assertIn(b + 'sameLoad', check.SAFETY_CHAINS[b + 'hostPacket'])
+
+    def test_reject_cfg_drift_in_shared_bodies_and_dependencies(self):
+        files = {'Types.lean': 't', 'Funs.lean': 'f', 'FunsExternal_Template.lean': 's'}
+        base = {'inputs': {'src/lib.rs': 'a', 'src/one_time.rs': 'b'}, 'files': files}
+        extract_lib.same_layer(base, base | {'llbc': 'other capture'})
+        for key in ('files', 'inputs'):
+            for path in base[key]:
+                with self.assertRaises(AssertionError):
+                    extract_lib.same_layer(base, base | {key: base[key] | {path: 'changed'}})
+            empty = base | {key: {}}
+            with self.assertRaises(AssertionError):
+                extract_lib.same_layer(empty, empty)
+
     def test_module_dag_and_static_hygiene(self):
         job_list = check.tasks()
-        self.assertEqual(len(job_list), 381)
+        self.assertEqual(len(job_list), 407)
         check.static_hygiene(job_list)
         generated = {m for _, d, m in job_list if d == check.GENERATED}
         self.assertEqual(generated, {'Rel/' + sl for sl in release_profile.MODULES})
-        self.assertEqual(len(generated), 21)
-        self.assertEqual(len(release_profile.CALLBACKS), 12)
+        self.assertEqual(len(generated), 23)
+        self.assertEqual(len(release_profile.CALLBACKS), 13)
         self.assertEqual({p.stem for p in (VER / 'proof/Rebind').glob('*.lean')}, release_profile.CALLBACKS)
         self.assertEqual(set(release_profile.MODULES), set(release_profile.WRAPPING) | {'Intake', 'Issue'})
         self.assertEqual({m for _, _, m in job_list if m.startswith('Rel/')}, generated)
@@ -97,7 +157,7 @@ class TestBlincsVerify(unittest.TestCase):
             self.assertFalse(set((VER / d).rglob('*.lean')) - built)
         slices = {p.parent.name for p in built if p.name == 'Funs.lean'}
         self.assertEqual(slices, set(extract_lib.ALL))
-        self.assertEqual(len(slices), 27)
+        self.assertEqual(len(slices), 29)
         self.assertEqual(extract_lib.DUAL, extract_lib.ALL)
         self.assertEqual(set(extract_lib.GATES), {'Intake', 'Barrier', 'Harden', 'ShortHost', 'QuickVerify',
                                                    'Blockgate', 'Streams', 'Restore'})
@@ -106,11 +166,13 @@ class TestBlincsVerify(unittest.TestCase):
         self.assertEqual(set(extract_lib.BIND_PLAN) | extract_lib.BASIC, slices)
         self.assertEqual(len(check.REQUIRED_CHAIN), 36)
         self.assertEqual(len(check.RELEASE_CHAIN), 69)
-        self.assertEqual(len(check.ROOTS), 146)
-        self.assertEqual(sum(map(len, check.SAFETY_CHAINS.values())), 325)
-        self.assertEqual(sum(map(len, check.EXECUTIONS.values())), 159)
+        self.assertEqual(len(check.ROOTS), 192)
+        self.assertEqual(sum(map(len, check.SAFETY_CHAINS.values())), 420)
+        self.assertEqual(sum(map(len, check.EXECUTIONS.values())), 217)
         dev = check.dev_bodies()
-        self.assertEqual(len(dev), 744)
+        self.assertEqual(len(dev), 828)
+        self.assertIn('rust_mesh.few_time.fors_sign_compact', dev)
+        self.assertIn('rust_relay.SignetId.verify_bytes', dev)
         self.assertIn('rust_intake.pinned_host', dev)
         self.assertIn('rust_intake.pinned_standalone', dev)
         for call in ('desktop', 'standalone'):
@@ -207,7 +269,9 @@ class TestBlincsVerify(unittest.TestCase):
         # Synthetic name/expression graph for the path auditor only. A proof
         # of simulation must use dev; an executable root must not call it.
         roots = ['Source.Hardware.deployment', 'Source.Profile.Game.deployment']
-        names = [*sorted(check.ALLOWED), *roots, 'release', 'dev', 'simulation', 'entry']
+        entry = 'Source.Compact.Bare.send'
+        oracles = ['Blincs.verify', 'Blake3.keyed_hash', 'Source.Hardware.Values.model']
+        names = [*sorted(check.ALLOWED), *roots, 'release', 'dev', 'simulation', entry, *oracles]
         ids = {n: i for i, n in enumerate(names, 1)}
         rows = [{'meta': {'lean': {'version': '4.36.0', 'githash': check.LEAN}, 'format': {'version': '3.1.0'}}}]
         rows.extend({'in': i, 'str': {'pre': 0, 'str': n}} for n, i in ids.items())
@@ -219,22 +283,29 @@ class TestBlincsVerify(unittest.TestCase):
             rows.append({'axiom': {'name': ids[n], 'type': 0}})
         for n in (*roots, 'simulation'):
             rows.append({'thm': {'name': ids[n], 'type': 0, 'value': 4}})
-        for n in ('release', 'dev'):
+        for n in ('release', 'dev', *oracles):
             rows.append({'def': {'name': ids[n], 'type': 0, 'value': 0}})
         with tempfile.TemporaryDirectory() as temp, patch.multiple(
             check, ROOTS=roots, REQUIRED_CHAIN=('dev',), RELEASE_CHAIN=('release', 'dev'), SAFETY_CHAINS={},
-            EXECUTIONS={'entry': ('release',)}, dev_bodies=lambda: {'dev'},
+            EXECUTIONS={entry: ('release',)}, dev_bodies=lambda: {'dev'},
         ):
             path = Path(temp) / 'graph.ndjson'
             def visit(value):
-                entry = {'def': {'name': ids['entry'], 'type': 0, 'value': value}}
-                path.write_text(''.join(json.dumps(row) + '\n' for row in (*rows, entry)))
+                decl = {'def': {'name': ids[entry], 'type': 0, 'value': value}}
+                path.write_text(''.join(json.dumps(row) + '\n' for row in (*rows, decl)))
                 return check.inspect_export(path)
-            self.assertEqual(visit(5)['release_code_paths'], {'entry': 1})
+            self.assertEqual(visit(5)['release_code_paths'], {entry: 1})
             with self.assertRaisesRegex(AssertionError, 'unexpected dev functions'):
                 visit(4)
             with self.assertRaisesRegex(AssertionError, 'missing dependency'):
                 visit(3)  # release reachable only through a theorem
+            # Keep the required release path, but smuggle in a result
+            # from a proof-side model in a different subexpression.
+            for oracle in oracles:
+                rows.extend([{'ie': 6, 'const': {'name': ids[oracle]}}, {'ie': 7, 'app': {'fn': 1, 'arg': 6}}])
+                with self.assertRaisesRegex(AssertionError, 'reference model'):
+                    visit(7)
+                del rows[-2:]
             # The negative reachability claim needs every expression form.
             # A future export format must not turn an unknown edge into a leaf.
             for malformed in ({'new': {'arg': 2}}, {'sort': {}, 'const': {'name': ids['dev']}}):
@@ -275,9 +346,9 @@ class TestBlincsVerify(unittest.TestCase):
 
     def test_wrapping_inventory_and_pin(self):
         pins = release_profile.WRAPPING
-        self.assertEqual(len(pins), 19)
-        self.assertEqual(sum(ops for _, _, ops, _ in pins.values()), 527)
-        self.assertEqual(sum(shifts for _, _, _, shifts in pins.values()), 204)
+        self.assertEqual(len(pins), 21)
+        self.assertEqual(sum(ops for _, _, ops, _ in pins.values()), 570)
+        self.assertEqual(sum(shifts for _, _, _, shifts in pins.values()), 227)
         for sha, b3, ops, shifts in pins.values():
             self.assertRegex(sha, '^[0-9a-f]{64}$')
             self.assertRegex(b3, '^[0-9a-f]{64}$')
@@ -341,8 +412,63 @@ class TestBlincsVerify(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 release_profile.audit('Streams', raw.replace(old, b'bad'), rel)
 
+    def test_recipient_binders_preserve_storage_and_distinct_dispatch(self):
+        host = (extract_lib.proof_dir('Host') / 'Types.lean').read_bytes()
+        relay = (extract_lib.proof_dir('Relay') / 'Types.lean').read_bytes()
+        self.assertNotIn(b'| Bulk', relay)
+        raw = relay
+        for field in ('coding.Selector', 'params.SecretKey', 'engine.HashEngine', 'params.PublicKey',
+                      'SignetId', 'params.HtCoords', 'one_time.WotsVerifyScratch'):
+            name = field.encode()
+            block, = [s for s in host.split(b'\n\n') if b'\nstructure ' + name + b' where\n' in s]
+            alias = block.split(b'\nstructure ')[0] + b'\nabbrev ' + name + b' := rust_host.' + name
+            self.assertEqual(raw.count(alias), 1)
+            raw = raw.replace(alias, block)
+        self.assertEqual(extract_lib.bind_relay_types(raw, host), relay)
+        for bad in (relay, raw.replace(b'bytes :', b'other :', 1), raw.replace(b'| OnCore', b'| Bulk'),
+                    raw + b'\n\nstructure Added where\n  extra : Unit'):
+            self.assertNotEqual(raw, bad)
+            with self.assertRaises(AssertionError):
+                extract_lib.bind_relay_types(bad, host)
+        body = (extract_lib.proof_dir('Mesh') / 'Funs.lean').read_bytes()
+        table = body.replace(b'rust_cache.', b'')
+        self.assertEqual(extract_lib.bind_mesh_iterator(table), body)
+        self.assertEqual(body.count(b'rust_cache.'), 4)
+        for bad in (body, table.replace(b'IteratorEnumerate.next', b'IteratorEnumerate.other'),
+                    table.replace(b'core.slice.iter.IterMut.', b'core.slice.iter.Iter.')):
+            with self.assertRaises(AssertionError):
+                extract_lib.bind_mesh_iterator(bad)
+
+    def test_fors_loan_end_restoration_needs_both_exits(self):
+        # Isolate the move and inverse once the extractor has established
+        # a unique loop, slot and two breaks. Try two agreeing wrong ends,
+        # not just one missing instruction or the wrong label.
+        def trial(damage):
+            dead = {'id': 44, 'kind': {'StorageDead': 127}, 'span': 17}
+            parent = ['loop', dead.copy(), *['cleanup'] * 10]
+            left, right = [['step', 'break'], ['store', 'break']]
+            inner = [dead | {'id': 12}, 'next', 'again']
+            loc = (parent, 0, inner, (left, right), {})
+            with patch.object(mesh_lower, 'focus', return_value=loc), \
+                 patch.object(mesh_lower, 'loan', return_value=(127, 90, 44)):
+                mesh_lower.move(None)
+                self.assertEqual([a[-2] for a in (left, right)], [dead | {'id': 91}, dead | {'id': 92}])
+                damage(left, right)
+                mesh_lower.restore(None, 127, 90, 44)
+            self.assertEqual((parent[1], left, right), (dead, ['step', 'break'], ['store', 'break']))
+        trial(lambda *_: None)
+        for pos, key, value in [(0, 'id', 92), (1, 'span', 18), (0, 'kind', {'StorageDead': 126}),
+                                (1, 'kind', {'StorageLive': 127})]:
+            with self.assertRaises(AssertionError):
+                trial(lambda *arms: arms[pos][-2].update({key: value}))
+        for change in ({'span': 0}, {'kind': {'StorageDead': 126}}):
+            with self.assertRaises(AssertionError):
+                trial(lambda *arms: [arm[-2].update(change) for arm in arms])
+        with self.assertRaises(AssertionError):
+            json.loads('{"id": 4, "id": 5}', object_pairs_hook=mesh_lower.unique)
+
     def test_external_template_changes_are_not_silent(self):
-        self.assertEqual(set(extract_lib.TEMPLATES), {'Streams', 'Intake', 'Restore'})
+        self.assertEqual(set(extract_lib.TEMPLATES), {'Streams', 'Intake', 'Restore', 'Mesh', 'Relay'})
         for sl, entries in extract_lib.TEMPLATES.items():
             with self.subTest(sl=sl), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
@@ -351,7 +477,7 @@ class TestBlincsVerify(unittest.TestCase):
                     (root / name).write_bytes(name.encode())
                     pins[name] = (extract_lib.sha(name.encode()), release_profile.blake3.hash(name.encode()).hex())
                 expected = {'FunsExternal_Template.lean'}
-                if sl in ('Streams', 'Restore'):
+                if sl != 'Intake':
                     expected.add('TypesExternal_Template.lean')
                 self.assertEqual(set(pins), expected)
                 with patch.dict(extract_lib.TEMPLATES, {sl: pins}):
@@ -391,6 +517,9 @@ class TestBlincsVerify(unittest.TestCase):
         extract_lib.match_client_call(call, body, '/desktop/src/lib.rs')
         other = call | {'source': call['source'] | {'file': '/cargo/lib.rs'}}
         extract_lib.match_client_call(other, body | {'source': other['source']}, '/cargo/lib.rs')
+        extract_lib.match_client_call(other, body, '/cargo/lib.rs', local='src/lib.rs')
+        with self.assertRaises(AssertionError):
+            extract_lib.match_client_call(other, body, '/cargo/lib.rs', local='src/other.rs')
         for wrong in (body | {'is_opaque': True}, body | {'lean_file': 'Other.lean'},
                       body | {'rust_name': 'other::verify'}, body | {'source': body['source'] | {'begin_line': 38}},
                       body | {'source': body['source'] | {'file': 'src/old.rs'}}):
@@ -570,10 +699,12 @@ dependencies = ["blake3-servil-core", "blincs", "blincs-verify"]
             if sl == 'QuickVerify':
                 self.assertTrue({'QuickVerify/Release', 'QuickVerify/Funs'} <= {m for _, _, m in cone})
             slices.add(sl)
-        self.assertEqual(len(names), 77)
+        self.assertEqual(len(names), 84)
         self.assertEqual(slices, set(extract_lib.ALL) - {'Compare'})
         self.assertEqual({c[4] for c in controls.RELEASE_CONTROLS}, set(release_profile.MODULES))
-        self.assertEqual(len(controls.RELEASE_CONTROLS), 60)
+        self.assertEqual(len(controls.RELEASE_CONTROLS), 67)
+        self.assertEqual(Counter(c[4] for c in controls.RECIPIENT_CONTROLS),
+                         {'Mesh': 2, 'Relay': 4, 'Restore': 1})
         self.assertEqual(Counter(c[5] for c in controls.RESTORE_CONTROLS),
                          {'RestoreKey': 3, 'RestoreGate': 2, 'RestoreWrap': 8})
         self.assertEqual({c[4] for c in controls.RESTORE_CONTROLS}, {'Restore'})
@@ -590,7 +721,7 @@ dependencies = ["blake3-servil-core", "blincs", "blincs-verify"]
             self.assertEqual(controls.control_profile(sl, mod), 'release')
             path = controls.cone_to_target(sl, mod)
             self.assertEqual(path[0], ('mine', check.GENERATED, 'Rel/' + sl))
-            prefix = {'Streams': 'Stream', 'Restore': 'Restore'}.get(sl, 'Profile')
+            prefix = {'Streams': 'Stream', 'Restore': 'Restore', 'Mesh': 'Mesh', 'Relay': 'Relay'}.get(sl, 'Profile')
             self.assertTrue(mod.startswith(prefix))
             self.assertTrue(all(m.startswith((prefix, 'Rel/', 'Rebind/')) for _, _, m in path))
         with self.assertRaises(AssertionError):
@@ -691,6 +822,59 @@ dependencies = ["blake3-servil-core", "blincs", "blincs-verify"]
                 for bad in wrong + [ok + '\n' + ok, hdr + '`simp` made no progress']:
                     with self.assertRaises(AssertionError, msg=bad):
                         controls.require_goal(name, line, bad)
+
+    def test_recipient_type_controls_distinguish_both_operands(self):
+        line = 'MeshInvariant.lean:1:2: error: Application type mismatch: The argument'
+        offset = 'b.wrapping_add ((Usize.wrapping_add 1#usize h).wrapping_mul params.N)'
+        for name, first, second in (
+            ('mesh_first', '32 ≤ ↑b', '32 ≤ ↑(b &&& 31#usize)'),
+            ('mesh_stack', f'32 ≤ ↑({offset})', f'32 ≤ ↑({offset} &&& 255#usize)'),
+            ('bare_hedge', 'release.params.PublicKey.derive_k_msg pk o = ok k',
+             'release.params.PublicKey.derive_k_msg pk w✝¹ = ok k'),
+        ):
+            prefix = line + '\n  proof\nhas type\n  '
+            tail = '\nin the application\n  f proof'
+            good = prefix + first + '\nbut is expected to have type\n  ' + second + tail
+            controls.require_goal(name, line, good)
+            for wrong in (good.replace(first, 'True'), good.replace(second, first),
+                          good.replace(second, second + ' ∧ False'), good.replace(tail, ''),
+                          good.replace('proof', '⊢ True'), good.replace('has type', 'proof')):
+                with self.assertRaises(AssertionError):
+                    controls.require_goal(name, line, wrong)
+        line = 'RestoreWrap.lean:1:2: error: Type mismatch'
+        text = line + '\n  p\nhas type\n  Keeps a a\nbut is expected to have type\n  Keeps (lift r.to_slice) (lift x.to_slice)'
+        controls.require_goal('bare_salt', line, text)
+        for wrong in (text.replace('x.to_slice', 'r.to_slice'), text.replace('  p\n', '  p\n⊢ True\n')):
+            with self.assertRaises(AssertionError):
+                controls.require_goal('bare_salt', line, wrong)
+
+    def test_recipient_result_requires_the_wrong_counter_at_the_actual_call(self):
+        line = 'RelayCheck.lean:1:2: error: unsolved goals'
+        compare = 'release.one_time.verify_core { hasher := pk.p } pk.root x y'
+        passed = 'pass : ' + compare + ' = ok true\n'
+        call = 'release.engine.HashEngine.compress_at { hasher := pk.p } d.to_slice '
+        ctx = passed + 'km : release.params.t_k_msg = ok w✝²\nfin : release.params.t_h_msg_fin = ok w✝\n'
+        ctx += 'finalized : ' + call + 'w✝ = ok x\n'
+        ok = 'ok (core.result.Result.Ok ())'
+        err = 'ok (core.result.Result.Err ())'
+        body = '(do let x ← ' + call + 'w✝² let b ← ' + compare + ' if b = true then ' + ok + ' else ' + err + ') = ' + ok
+        output = line + '\n' + ctx + '⊢ ' + body
+        controls.require_goal('bare_domain', line, output)
+        for wrong in (output.replace('w✝²', 'w✝'), output.replace(body, body.replace('w✝²', 'w✝')),
+                      output.replace('finalized :', 'other :'), output.replace('t_k_msg', 't_h_msg_fin'),
+                      output.replace(passed, ''), output.replace('⊢', '⊢ False\nHint:')):
+            with self.assertRaises(AssertionError):
+                controls.require_goal('bare_domain', line, wrong)
+        for name, context, before, after in [
+            ('bare_decision', passed, err, ok),
+            ('bare_message', '', '(do blincs_verify.Engine.init let s ← lift (Array.to_slice p) blincs_verify.Engine.hash p s)',
+             'do blincs_verify.Engine.init blincs_verify.Engine.hash p m'),
+        ]:
+            goal = line + '\n' + context + '⊢ ' + before + ' = ' + after
+            controls.require_goal(name, line, goal)
+            for wrong in (goal.replace(before, after), goal + '\n⊢ True', goal.replace('⊢', '⊢ True\nHint:')):
+                with self.assertRaises(AssertionError):
+                    controls.require_goal(name, line, wrong)
 
     def test_stream_and_pin_controls_require_the_intended_disagreement(self):
         for name, _, _, _, sl, target in controls.STREAM_CONTROLS + controls.PIN_CONTROLS:

@@ -6,7 +6,7 @@ import ProfileGame
 import ProfilePinned
 import ProfileOffline
 import StreamEnd
-import FlashEnd
+import RelayPair
 
 /- One import must close over the complete signer and both verifiers. These
    names and the allowed axiom set are checked again outside Lean. -/
@@ -36,6 +36,52 @@ import FlashEnd
 #print axioms Source.Compact.receipt
 #print axioms Source.Compact.restored
 #print axioms Source.Compact.linked
+#print axioms Source.Compact.Exits.checked
+#print axioms Source.Compact.Exits.wrapping
+#print axioms Source.Compact.keepsSalt
+#print axioms Source.Compact.writeSalt
+#print axioms Source.Compact.sites
+#print axioms Source.Compact.carried
+#print axioms Source.Compact.Mesh.invariant
+#print axioms Source.Compact.Mesh.record
+#print axioms Source.Compact.Mesh.sibling
+#print axioms Source.Compact.Mesh.raw
+#print axioms Source.Compact.Mesh.live
+#print axioms Source.Compact.Mesh.stack
+#print axioms Source.Compact.Mesh.leaves
+#print axioms Source.Compact.Mesh.quads
+#print axioms Source.Compact.Mesh.records
+#print axioms Source.Compact.Mesh.kept
+#print axioms Source.Compact.Mesh.same
+#print axioms Source.Compact.Bare.select
+#print axioms Source.Compact.Bare.fields
+#print axioms Source.Compact.Bare.cold
+#print axioms Source.Compact.Bare.challenge
+#print axioms Source.Compact.Bare.checked
+#print axioms Source.Compact.Bare.trees
+#print axioms Source.Compact.Bare.derive
+#print axioms Source.Compact.Bare.judge
+#print axioms Source.Compact.Bare.preserveInputs
+#print axioms Source.Compact.Bare.preserveCheck
+#print axioms Source.Compact.Bare.issued
+#print axioms Source.Compact.Bare.recheck
+#print axioms Source.Compact.Bare.replay
+#print axioms Source.Compact.Bare.loadedKey
+#print axioms Source.Compact.Bare.values
+#print axioms Source.Compact.Bare.bound
+#print axioms Source.Compact.Bare.message
+#print axioms Source.Compact.Bare.decision
+#print axioms Source.Compact.Bare.decision_dev
+#print axioms Source.Compact.Bare.opened
+#print axioms Source.Compact.Bare.receives
+#print axioms Source.Compact.Bare.deliver
+#print axioms Source.Compact.Bare.exchange
+#print axioms Source.Compact.Bare.devValid
+#print axioms Source.Compact.Bare.portable_iff
+#print axioms Source.Compact.Bare.sameLoad
+#print axioms Source.Compact.Bare.hostPacket
+#print axioms Source.Compact.Bare.rejected
+#print axioms Source.Compact.Bare.sent
 #print axioms Source.Profile.Pin.host_parts
 #print axioms Source.Profile.Pin.standalone_parts
 #print axioms Source.Profile.Pin.identity

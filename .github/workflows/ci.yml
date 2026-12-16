@@ -89,16 +89,17 @@ jobs:
           cargo test --workspace --doc --locked
 
   verify_lean:
-    name: Lean 4 verification (dev + release Rust -> BLINCS -> SLINCS-128 -> MU-EUF-CMA + 77 controls)
+    name: Lean 4 verification (dev + release Rust -> BLINCS -> SLINCS-128 -> MU-EUF-CMA + 84 controls)
     runs-on: ubuntu-latest
-    # The 54-control run took 80 minutes on a hosted runner. Keep the
-    # individual extraction, compiler and replay deadlines unchanged.
-    timeout-minutes: 110
+    # The 54-control run took 80 minutes. Allow four additional expensive
+    # compact FORS translations (two profiles and two negative cases).
+    # Individual extraction, compiler and replay deadlines are unchanged.
+    timeout-minutes: 150
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
 
-      - name: Run pin and compact checks, 27 dev and 27 release slices, 381 Lean modules, kernel replays and 77 controls
+      - name: Check compact senders and receivers, 29 dev and 29 release slices, feature comparisons, 407 Lean modules, kernel replays and 84 controls
         run: |
           python3 tools/verify/test_verify.py
           python3 tools/verify/run.py --jobs 3 --controls

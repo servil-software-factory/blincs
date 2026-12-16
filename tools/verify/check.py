@@ -27,7 +27,7 @@ import extract_lib
 import release_profile
 from run import fresh_dir
 
-MODULES = 381
+MODULES = 407
 RUST = '739adecd444342128b4ef32cbbd8352856cb1651'
 CHARON = '0.1.341'
 AENEAS = 'nightly-2026.12.12-b89ab1e'
@@ -93,6 +93,13 @@ ROOTS.extend('Source.Compact.' + name for name in '''
     compare install loaded mismatch profiles roundtrip any_root from_host transfer
     wrong_root submitted checked imprint preserve step path of_path split_leaf checks
     slot_set locality Path.compare stable receipt restored linked
+    Exits.checked Exits.wrapping keepsSalt writeSalt sites carried
+    Mesh.invariant Mesh.record Mesh.sibling Mesh.raw Mesh.live Mesh.stack Mesh.leaves Mesh.quads
+    Mesh.records Mesh.kept Mesh.same Bare.select Bare.fields Bare.cold Bare.challenge Bare.checked
+    Bare.trees Bare.derive Bare.judge Bare.preserveInputs Bare.preserveCheck Bare.issued Bare.recheck
+    Bare.replay Bare.loadedKey Bare.values Bare.bound Bare.message Bare.decision Bare.decision_dev
+    Bare.opened Bare.receives Bare.deliver Bare.exchange Bare.devValid Bare.portable_iff
+    Bare.sameLoad Bare.hostPacket Bare.rejected Bare.sent
 '''.split())
 
 REQUIRED_CHAIN = (
@@ -147,7 +154,41 @@ RELEASE_CHAIN = tuple('''
 # These are definition paths, not paths through the simulation theorems.
 # The proofs are *supposed* to depend on dev. The release execution itself
 # must not accidentally resolve a cut to a dev function of the same name.
+MESH = 'rust_mesh.release.few_time.fors_sign_compact'
+NESTED_LOOPS = tuple(MESH + loop + suffix for loop in (
+    '_loop0', '_loop0_loop0', '_loop0_loop0_loop0', '_loop0_loop0_loop1', '_loop0_loop0_loop1_loop0',
+) for suffix in ('', '.body'))
 EXECUTIONS = {
+    'Source.Compact.Bare.send': tuple('''
+        Source.Compact.Bare.workers Source.Compact.Bare.service rust_restore.release.SignetId.from_bytes
+        rust_restore.release.compact.CompactSignet.try_from_seed_and_id
+        rust_restore.release.compact.CompactSignet.imprint_into rust_restore.release.compact.CompactSignet.sign_once
+        rust_mesh.release.few_time.fors_sign_compact rust_relay.release.content.derive_r_x_from_slice
+        rust_relay.release.one_time.verify_core rust_office.release.convenience.hash_with
+    '''.split()),
+    'Source.Compact.Bare.workers': (MESH, *NESTED_LOOPS, 'rust_relay.release.content.derive_r_x_from_slice',
+        'rust_relay.release.content.hash_message_slice', 'rust_relay.release.one_time.verify_core',
+        'rust_relay.release.one_time.verify_core_loop0.body', 'rust_relay.release.one_time.verify_core_loop1.body',
+        'blincs.release.coding.parse_selector', 'rust_mesh.few_time.fold_fors_quad',
+        'rust_mesh.params.SecretKey.fors_prf_range', 'rust_mesh.engine.HashEngine.compress_chains_16_strided'),
+    'Source.Compact.Bare.service': ('Source.Profile.Office.linked', 'Source.Profile.Rapid.install',
+        'rust_office.release.convenience.hash_with', 'rust_rapid.release.one_time.verify_wots_layer_with',
+        'rust_bin.release.coding.wots_mt_unrank_active'),
+    'Source.Compact.Bare.receive': tuple('''
+        rust_restore.release.SignetId.from_bytes rust_relay.release.SignetId.verify_bytes
+        rust_relay.release.SignetId.split rust_relay.release.content.hash_message_slice
+        rust_relay.blake3_servil_core.convenience.hash_with rust_office.release.convenience.hash_with
+        rust_relay.release.one_time.verify_core rust_relay.release.one_time.verify_core_loop0.body
+        rust_relay.release.one_time.verify_core_loop1.body rust_relay.release.params.ct_eq_16
+        rust_rapid.release.one_time.verify_wots_layer_with rust_bin.release.coding.wots_mt_unrank_active
+    '''.split()),
+    'Source.Compact.Bare.Portable': tuple('''
+        Source.Compact.Bare.receive rust_relay.release.SignetId.verify_bytes
+        rust_intake.release.host rust_intake.release.standalone
+        rust_intake.release.pinned_host rust_intake.release.pinned_standalone
+        rust_host.release.SignetId.verify rust_host.release.SignetId.verify_bytes blincs_verify.release.SignetId.verify
+        Source.Profile.Pin.desktop Source.Profile.Pin.standalone
+    '''.split()),
     'rust_restore.release.compact.CompactSignet.from_seed_and_id': tuple('''
         rust_restore.release.compact.CompactSignet.try_from_seed_and_id
         rust_restore.release.params.ensure_init rust_restore.release.params.SecretKey.from_keypair_seed
@@ -269,6 +310,40 @@ def dev_bodies() -> set[str]:
 # Safety claims are separate from the capped experiment. Require paths
 # from their own exported roots, not just membership in the same export.
 SAFETY_CHAINS = {
+    **{'Source.Compact.Exits.' + key: tuple('Source.Compact.Exits.' + name for name in (
+        key + 'In', key + 'Out', 'Preserved', 'Program.unroll', 'Code.expand', 'Tree.paths'))
+        for key in ('checked', 'wrapping')},
+    'Source.Compact.Mesh.kept': (MESH, *NESTED_LOOPS, 'Source.Compact.Mesh.invariant',
+        'Source.Compact.Mesh.records', 'Source.Compact.Mesh.quads', 'Source.Compact.Mesh.leaves',
+        'Source.Compact.Mesh.raw', 'Source.Compact.Mesh.stack', 'Source.Compact.Mesh.live',
+        'Source.Compact.Mesh.record', 'Source.Compact.Mesh.sibling', 'Source.Compact.keepsSalt'),
+    'Source.Compact.Bare.exchange': tuple('''
+        Source.Compact.Bare.service Source.Compact.Bare.localOnly Source.Compact.Bare.workers
+        Source.Compact.Bare.bound Source.Compact.Bare.loadedKey Source.Compact.Bare.values
+        Source.Compact.Bare.recheck Source.Compact.Bare.issued Source.Compact.Bare.checked
+        Source.Compact.Bare.challenge Source.Compact.Bare.decision Source.Compact.Bare.deliver
+        Source.Compact.Bare.Portable Source.Compact.loaded Source.Compact.carried Source.Compact.writeSalt
+        Source.Compact.keepsSalt Source.Compact.imprint Source.Compact.checks Source.Compact.Mesh.kept
+        Source.Profile.Office.law Source.Profile.Rapid.wots Source.Profile.Host.decision
+        Source.Profile.Pin.decision Source.Profile.Intake.agreement Blincs.verify Review.Transfer.sig
+    '''.split()),
+    'Source.Compact.Bare.devValid': tuple('''
+        Source.Compact.Bare.dev Source.Compact.Bare.replay Source.Compact.Bare.preserveInputs
+        Source.Compact.Bare.preserveCheck Source.Compact.Bare.decision_dev Source.Compact.Mesh.same
+        Source.Compact.preserve rust_mesh.few_time.fors_sign_compact rust_relay.content.derive_r_x_from_slice
+        rust_relay.one_time.verify_core rust_restore.compact.CompactSignet.imprint_into
+    '''.split()),
+    'Source.Compact.Bare.message': ('rust_relay.release.content.hash_message_slice',
+        'rust_office.release.convenience.hash_with', 'Source.Compact.Bare.cold'),
+    'Source.Compact.Bare.portable_iff': ('Source.Compact.Bare.receives', 'Source.Compact.Bare.opened',
+        'Source.Hardware.Values.lower', 'Source.Compact.Bare.deliver', 'Blincs.verify'),
+    'Source.Compact.Bare.hostPacket': ('Source.Profile.End.exchange', 'Source.Compact.from_host',
+        'Source.Compact.Bare.sameLoad', 'Source.Compact.Bare.deliver', 'Source.Compact.roundtrip',
+        'rust_host.release.Signet.imprint', 'rust_restore.release.compact.CompactSignet.try_from_seed_and_id'),
+    'Source.Compact.Bare.rejected': ('Source.Compact.loaded', 'Source.Compact.mismatch',
+        'Source.Compact.Bare.send', 'Source.Compact.Bare.opened'),
+    'Source.Compact.Bare.sent': ('Source.Compact.Bare.exchange', 'Source.Compact.Bare.send',
+        'Source.Compact.Mesh.kept', 'Source.Compact.Bare.Portable', 'Blincs.verify'),
     'Source.Compact.loaded': tuple('''
         Source.Compact.install Source.Compact.expand Source.Compact.compare Source.Digest.compared
         Source.Compact.privatePart Source.Compact.publicPart Source.Compact.handle
@@ -566,7 +641,7 @@ def run_lean_jobs(job_list, jobs, build):
 def input_sha256() -> str:
     """Bind retained baselines to the Rust, extractor and Lean inputs they checked."""
     paths = [ROOT / 'Cargo.toml', ROOT / 'Cargo.lock', ROOT / 'crates/blincs-verify/Cargo.toml',
-             VER / 'extract_lib.py', VER / 'check.py', VER / 'release_profile.py', VER / 'run.py',
+             VER / 'extract_lib.py', VER / 'check.py', VER / 'release_profile.py', VER / 'mesh_lower.py', VER / 'run.py',
              ROOT / 'reference/blake3.py', ROOT / 'test_vectors/blincs_v2_kat.json',
              VER / 'clients.rs', VER / 'pin_checks.rs', VER / 'compact_checks.rs']
     # Generated modules are a deterministic function of the translations
@@ -775,6 +850,13 @@ def inspect_export(ndjson: Path) -> dict:
         assert not missing, f'missing dependency paths from {root}: {missing}'
         if exclude is not None:
             assert not visited & exclude, f'{root}: unexpected dev functions: {visited & exclude}'
+            if root.startswith('Source.Compact.Bare.'):
+                # The witness and reference verifier belong in proofs,
+                # not in the sender or any receiving implementation.
+                forbidden = ('Blincs.', 'Blake3.', 'Review.', 'Slincs', 'Source.Wire.',
+                             'Source.Hardware.Values.', 'Source.Compact.Exits.')
+                models = {n for n in visited if n.startswith(forbidden) and defs.get(n) != 'thm'}
+                assert not models, f'{root}: unexpected reference model: {models}'
 
     require_paths('Source.Hardware.deployment', REQUIRED_CHAIN)
     require_paths('Source.Profile.Game.deployment', RELEASE_CHAIN)

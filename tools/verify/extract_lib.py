@@ -16,6 +16,7 @@ import tempfile
 import time
 import tomllib
 
+import mesh_lower
 import release_profile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,7 +42,20 @@ _ADDR = ' '.join(
 # pre-output checks themselves transparent, including the hardened loop.
 _GATE_CUTS = 'randomness::_ content::derive_r_x_from_slice one_time::verify_core _::sign_once'
 GATES = ('Intake', 'Barrier', 'Harden', 'ShortHost', 'Blockgate', 'QuickVerify', 'Streams', 'Restore')
+# Bare sender and receiver. Re-extract the shared selector, WOTS and
+# unranking code both ways before sharing their compiled definitions.
+BARE = ('Restore', 'Mesh', 'Relay')
+SHARED = ('Blincs', 'Rapid', 'Bin')
 PLAN = {
+    'Mesh': (
+        'root', 'mesh', 'rust_mesh', 'few_time::fors_sign_compact',
+        'params::_::fors_prf_range engine::_::compress_chains_16_strided engine::_::compress_at_n '
+        'params::t_fors_leaf params::t_fors_node few_time::fold_fors_quad',
+    ),
+    'Relay': (
+        'root', 'relay', 'rust_relay', 'content::derive_r_x_from_slice SignetId::verify_bytes',
+        'coding::parse_selector one_time::verify_wots_layer_with',
+    ),
     'Restore': (
         'root', 'restore', 'rust_restore',
         'compact::CompactSignet::try_from_seed_and_id compact::CompactSignet::from_seed_and_id '
@@ -129,6 +143,8 @@ ALL = tuple(PLAN) + tuple(LOWER_PLANS)
 DUAL = ALL
 
 BIND_PLAN = {
+    'Mesh': ('rust_mesh', '[io : Operations]'),
+    'Relay': ('rust_relay', '[lib : blincs_verify.Engine]'),
     'Restore': ('rust_restore', '[lib : blincs_verify.Engine] [ops : Workers]'),
     'Streams': ('rust_streams', '[svc : Calls]'),
     'Blockgate': ('rust_blockgate', '[gate : Routes]'),
@@ -263,7 +279,8 @@ def client_examples(src_root: Path, consumer: Path, env: dict) -> dict:
         (folder / f'j{i}').write_bytes(row['ht_idx'].to_bytes(4, 'little'))
     checks = {
         'pin_checks': '3 vectors, 384 single-bit pin changes each, both clients',
-        'compact_checks': '3 vectors, 384 single-bit identifier changes, 9 cache reads, 2 cache views each',
+        'compact_checks': ('3 vectors, 384 single-bit identifier changes, 9 cache reads, 2 cache views, '
+                           '256 salt bits and an extended message per vector, both receivers'),
     }
     with tempfile.TemporaryDirectory(dir=consumer) as target:
         native = dict(env, CARGO_TARGET_DIR=target, CARGO_INCREMENTAL='0')
@@ -285,7 +302,8 @@ def client_examples(src_root: Path, consumer: Path, env: dict) -> dict:
     return {
         'pin_checks': {'host': host, 'vectors': 3, 'anchor_bits': 384, 'clients': 2, 'kat': list(KAT)},
         'compact_checks': {'host': host, 'vectors': 3, 'prefix_bits': 256, 'root_bits': 128,
-                           'slots': 9, 'views': 2, 'features': [], 'kat': list(KAT)},
+                           'slots': 9, 'views': 2, 'features': [], 'kat': list(KAT),
+                           'salt_bits': 256, 'extended': 3, 'receivers': 2},
     }
 
 
@@ -306,8 +324,20 @@ RESTORE_TEMPLATES = {
     'FunsExternal_Template.lean': ('b8cb1952ebb3cc90e6e1eb9b265492f02bc96cde28d4cc4bcb7ed419a4797125',
                                    '3f3eda1e327e904b9423da4c9718c387bfa91431ee428b4957b0f97ad71ff28a'),
 }
+MESH_TEMPLATES = {
+    'TypesExternal_Template.lean': ('d674ed1ecbb0b82ee72255121177e08a4ec8035b5cd2cb410a8f561cdf33e24c',
+                                    '58a1ceee3bc4371ff98fee372c31782f3ac2d36cd462f72fb383dfd7e4f8f3b4'),
+    'FunsExternal_Template.lean': ('e28b944052d70f81eed610e4c4ace900f6f0f9ea425a9dbe5a8f3b9cfc3a6b72',
+                                   '1a904b7a9f1a3a1ef026e11e8031e2c6742a3940337f1f5415dc5541dde90699'),
+}
+RELAY_TEMPLATES = {
+    'TypesExternal_Template.lean': ('b0701be2979e92959c83c3bbfe27f58cfc8c6cbd6305de5f965efd97b8709aab',
+                                    '407f6d4c774cc87efd06243f4d16cccd3dd6028e1b6502fff3ef6ea254c24883'),
+    'FunsExternal_Template.lean': ('b57fdde0e3a279bad6e9e9e81a448a622970cd51abe3f2b6644e603bf71da8c6',
+                                   '70f78f1b88f617eab3712936c027d77479f3b72201a8f17a1bc24ad5670b0dc3'),
+}
 TEMPLATES = {'Streams': STREAM_TEMPLATES, 'Intake': {'FunsExternal_Template.lean': INTAKE_TEMPLATE},
-             'Restore': RESTORE_TEMPLATES}
+             'Restore': RESTORE_TEMPLATES, 'Mesh': MESH_TEMPLATES, 'Relay': RELAY_TEMPLATES}
 
 
 def signatures(sl: str, folder: Path) -> None:
@@ -318,14 +348,14 @@ def signatures(sl: str, folder: Path) -> None:
         assert (sha(raw), release_profile.blake3.hash(raw).hex()) == expected, f'review {sl}/{name}'
 
 
-def match_client_call(call: dict, body: dict, source: str) -> None:
+def match_client_call(call: dict, body: dict, source: str, *, local: str | None = None) -> None:
     # A dependency reports only the signature span. Compare the declaration
     # start, not the end of the local implementation.
     assert call['is_opaque'] and call['lean_file'] == 'FunsExternal_Template.lean'
     assert not body['is_opaque'] and body['lean_file'] == 'Funs.lean'
     assert call['rust_name'] == body['rust_name']
     assert call['source']['file'] == source
-    assert body['source']['file'] == source.removeprefix('/desktop/')
+    assert body['source']['file'] == (local if local is not None else source.removeprefix('/desktop/'))
     assert call['source']['begin_line'] == body['source']['begin_line']
 
 
@@ -351,6 +381,18 @@ def check_client_links(slices: Path, index: str) -> None:
         ('params.t_ht_node', 'Host', 'rust_host.params.t_ht_node', 'src/params.rs'),
     ):
         match_client_call(find('Restore', name), find(sl, linked), path)
+    for caller, name, sl, linked, path in (
+        ('Restore', 'few_time.fors_sign_compact', 'Mesh', 'rust_mesh.few_time.fors_sign_compact', 'src/few_time.rs'),
+        ('Restore', 'content.derive_r_x_from_slice', 'Relay', 'rust_relay.content.derive_r_x_from_slice', 'src/content.rs'),
+        ('Restore', 'one_time.verify_core', 'Relay', 'rust_relay.one_time.verify_core', 'src/one_time.rs'),
+        ('Relay', 'coding.parse_selector', 'Blincs', 'blincs.coding.parse_selector', 'src/coding.rs'),
+        ('Relay', 'one_time.verify_wots_layer_with', 'Rapid', 'rust_rapid.one_time.verify_wots_layer_with', 'src/one_time.rs'),
+        ('Rapid', 'coding.wots_mt_unrank_active', 'Bin', 'rust_bin.coding.wots_mt_unrank_active', 'src/coding.rs'),
+    ):
+        match_client_call(find(caller, name), find(sl, linked), path)
+    match_client_call(find('Relay', 'blake3_servil_core.convenience.hash_with'),
+                      find('Office', 'rust_office.convenience.hash_with'),
+                      f'/cargo/registry/src/{index}/{CORE}/src/convenience.rs', local='src/convenience.rs')
 
 
 def bind_feeders(source: bytes) -> bytes:
@@ -380,6 +422,52 @@ def bind_feeders(source: bytes) -> bytes:
     recovered = source.replace(b'FeedMut', b'core.ops.function.FnMut').replace(b'FeedFn', b'core.ops.function.Fn')
     assert recovered.replace(typed, pair) == original
     return source
+
+
+def bind_relay_types(source: bytes, host: bytes) -> bytes:
+    """Share only identical value structures, including field order,
+    types and locations. Keep Dispatch (OnCore only) and Mode separate.
+    """
+    assert source.count(b'| OnCore : engine.Dispatch') == 1 and b'| Bulk' not in source
+    assert host.count(b'| Bulk : engine.Dispatch') == host.count(b'| OnCore : engine.Dispatch') == 1
+    expected = 'coding.Selector params.SecretKey engine.HashEngine params.PublicKey SignetId params.HtCoords one_time.WotsVerifyScratch'
+    pairs = []
+    result = source
+    for block in source.split(b'\n\n'):
+        match = re.search(rb'^structure ([\w.]+) where$', block, re.M)
+        if match is None:
+            continue
+        key = match.group(1)
+        assert host.split(b'\n\n').count(block) == source.split(b'\n\n').count(block) == 1, key
+        comment, _ = block.split(b'\nstructure ')
+        assert comment.startswith(b'/-- [blincs::')
+        alias = comment + b'\nabbrev ' + key + b' := rust_host.' + key
+        assert alias not in result
+        result = result.replace(block, alias)
+        pairs.append((block, alias, key))
+    assert [k.decode() for _, _, k in pairs] == expected.split() and result.count(b'rust_host.') == len(pairs)
+    restored = result
+    for block, alias, _ in reversed(pairs):
+        restored = restored.replace(alias, block)
+    assert restored == source
+    return result
+
+
+def bind_mesh_iterator(source: bytes) -> bytes:
+    """Reuse Cache's IterMut adapter with an explicit loan writeback.
+    Leave the shared iterators and all five loop bodies in the extraction.
+    """
+    assert b'rust_cache.' not in source
+    trait = rb'(core\.iter\.traits\.iterator\.Iterator )(?=\(core\.slice\.iter\.IterMut T\) T)'
+    result, n = re.subn(trait, rb'rust_cache.\1', source)
+    assert n == 1
+    for method, count in [(b'core.iter.traits.iterator.Iterator.enumerate.trait_default', 2),
+                          (b'core.iter.adapters.enumerate.IteratorEnumerate.next', 1)]:
+        pattern = re.escape(method) + rb'(?=\s+\(core\.slice\.iter\.IterMut\.)'
+        result, n = re.subn(pattern, b'rust_cache.' + method, result)
+        assert n == count, method
+    assert result.replace(b'rust_cache.', b'') == source
+    return result
 
 
 def bind_slice_bytes(sl: str, filename: str, source: bytes) -> bytes:
@@ -416,6 +504,10 @@ def bind_slice_bytes(sl: str, filename: str, source: bytes) -> bytes:
         source = source.replace(tag, tag + f'variable {bind}\n'.encode(), 1)
     if sl == 'Streams' and filename == 'Funs.lean':
         source = bind_feeders(source)
+    if sl == 'Relay' and filename == 'Types.lean':
+        source = bind_relay_types(source, (proof_dir('Host') / 'Types.lean').read_bytes())
+    if sl == 'Mesh' and filename == 'Funs.lean':
+        source = bind_mesh_iterator(source)
     if sl in ('Host', 'Issue', 'Barrier', 'Harden', 'Streams') and filename == 'Funs.lean':
         draw = b'randomness.Randomness.' + (b'draw_for_keygen_64' if sl == 'Issue' else b'draw')
         before = [b'(randomness : randomness.Randomness)', draw + b' randomness\n']
@@ -482,13 +574,20 @@ def check_log(sl: str, log: Path) -> None:
             ), line
 
 
-def extract_direct_slice(sl: str, src_root: Path, out_dir: Path, env: dict, *, release: bool = False) -> dict:
+def extract_direct_slice(sl: str, src_root: Path, out_dir: Path, env: dict, *, release: bool = False,
+                         shared: bool = False) -> dict:
     package, stem, ns, starts, cuts = PLAN[sl]
+    assert not shared or sl in SHARED
     out_dir.mkdir(parents=True)
     c_env = dict(env, CARGO_BUILD_JOBS='2')
     cwd = src_root if package == 'root' else src_root / 'crates' / 'blincs-verify'
     llbc_path = out_dir / (stem + '.llbc')
     c_cmd = ['charon', 'cargo', '--sysroot', 'default', '--preset=aeneas', '--dest-file', str(llbc_path)]
+    translated = llbc_path
+    if sl == 'Mesh':
+        c_cmd.append('--no-dedup-serialized-ast')
+        translated = out_dir / 'adapted' / llbc_path.name
+        translated.parent.mkdir()
     for n in starts.split():
         c_cmd += ['--start-from', 'crate::' + n]
     for n in cuts.split():
@@ -496,7 +595,7 @@ def extract_direct_slice(sl: str, src_root: Path, out_dir: Path, env: dict, *, r
     if sl == 'Harden':
         c_cmd += ['--opaque', 'core::panicking::assert_failed']
     c_cmd += ['--', '--locked', '--lib', '--target', TARGET]
-    if sl == 'Restore':
+    if sl in BARE or shared:
         c_cmd.append('--no-default-features')
     if sl == 'Harden':
         c_cmd += ['--features', 'glitch-hardening']
@@ -506,13 +605,18 @@ def extract_direct_slice(sl: str, src_root: Path, out_dir: Path, env: dict, *, r
         'aeneas', *(['-namespace', ns] if ns else []), '-backend', 'lean', '-dest', str(out_dir),
         '-split-files', '-no-progress-bar', '-emit-json',
         '-max-heartbeats', '8000000' if sl in SMALL else ('12000000' if sl in BASIC else '16000000'),
-        '-max-recdepth', '16000' if sl in SMALL else '20000', '-filter-trait-methods', str(llbc_path),
+        '-max-recdepth', '16000' if sl in SMALL else '20000', '-filter-trait-methods', str(translated),
     ]
+    if sl == 'Mesh':
+        a_cmd[1:1] = ['-sequential', '-strict-joins', '-abort-on-error']
     log = out_dir / 'build.log'
+    flow = {}
     t0 = time.monotonic()
     with log.open('w') as fp, tempfile.TemporaryDirectory(dir=out_dir, prefix='cargo-') as target:
         c_env['CARGO_TARGET_DIR'] = target
         for cmd in (c_cmd, a_cmd):
+            if cmd is a_cmd and sl == 'Mesh':
+                flow = mesh_lower.adapt(llbc_path, translated)
             fp.write(' '.join(cmd) + '\n')
             fp.flush()
             sp.run(['timeout', '-k', '3s', '1200s', *cmd], check=True, timeout=1210, cwd=cwd, env=c_env, stdout=fp, stderr=sp.STDOUT)
@@ -532,17 +636,23 @@ def extract_direct_slice(sl: str, src_root: Path, out_dir: Path, env: dict, *, r
             inputs[name] = digest(src)
     assert str((cwd / 'src/lib.rs').relative_to(src_root)) in inputs
     check_log(sl, log)
-    if sl == 'Restore':
+    if sl in BARE:
         types = (out_dir / 'Types.lean').read_bytes()
         assert types.count(b'| OnCore : engine.Dispatch') == 1 and b'| Bulk' not in types
-        assert {'src/compact.rs', 'src/lib.rs', 'src/params.rs', 'src/engine.rs'} <= inputs.keys()
+        assert {'src/lib.rs', 'src/params.rs', 'src/engine.rs'} <= inputs.keys()
+        required = {'Restore': {'src/compact.rs'}, 'Mesh': {'src/few_time.rs'},
+                    'Relay': {'src/content.rs', 'src/one_time.rs'}}
+        assert required[sl] <= inputs.keys()
+    if sl == 'Mesh':
+        assert flow == mesh_lower.validate(llbc_path, translated)
     files = {p.name: digest(p) for p in sorted(out_dir.glob('*.lean'))}
     for n in ('Types.lean', 'Funs.lean'):
         assert n in files and not re.search(
             rb'\b(?:sorry|axiom|admit|unsafe|opaque|extern|forward_overflowing|backward_overflowing)\b',
             (out_dir / n).read_bytes(),
         ), sl
-    return {'files': files, 'inputs': inputs, 'llbc': digest(llbc_path), 'seconds': round(time.monotonic() - t0, 2)}
+    return {'files': files, 'inputs': inputs, 'llbc': digest(llbc_path), 'seconds': round(time.monotonic() - t0, 2),
+            **({'flow': flow} if sl == 'Mesh' else {})}
 
 
 def extract_lower_slice(sl: str, src_root: Path, consumer_dir: Path | None, core_src: Path,
@@ -791,6 +901,50 @@ def check_dual(sl: str, dev: dict, release: dict, *, bodies: tuple[bytes, bytes]
     assert expected == release['files'], f'{sl}: unaudited dev/release difference'
 
 
+def same_layer(normal: dict, bare: dict) -> None:
+    """Only profile-for-profile byte-identical translations may share
+    a binding. Matching source alone is insufficient in the presence of cfg.
+    """
+    assert normal['inputs'] and normal['inputs'] == bare['inputs']
+    assert {'Funs.lean', 'Types.lean'} <= normal['files'].keys()
+    assert normal['files'] == bare['files'], 'review the no-default translation separately'
+
+
+def check_recipient(work: Path, slices: dict) -> None:
+    """Read back the independent no-default builds and reconstruct the
+    two ownership plans from the actual inputs supplied to Aeneas.
+    """
+    plans = []
+    for tier in ('slices', 'release'):
+        release = tier == 'release'
+        for sl in BARE + SHARED:
+            folder = work / tier / sl
+            row = slices[sl]['release'] if release else slices[sl]
+            if sl in SHARED:
+                same_layer(row, row['bare'])
+                row = row['bare']
+                folder = folder / 'bare'
+                assert all((folder / n).read_bytes() == (folder.parent / n).read_bytes() for n in row['files'])
+            log = folder / 'build.log'
+            flags = log.read_text().splitlines()[0].split()
+            assert flags.count('--no-default-features') == 1 and flags.count('--release') == int(release)
+            assert '--all-features' not in flags and '--features' not in flags
+            check_log(sl, log)
+            assert {p.name: digest(p) for p in folder.glob('*.lean')} == row['files']
+            llbc = folder / (PLAN[sl][1] + '.llbc')
+            assert digest(llbc) == row['llbc']
+            data = json.loads(llbc.read_bytes())
+            assert data['charon_version'] == '0.1.341' and not data['has_errors']
+            check_profile(data['translated'], release)
+            if sl == 'Mesh':
+                lowered = folder / 'adapted' / llbc.name
+                plan = mesh_lower.validate(llbc, lowered)
+                assert plan == row['flow'] and plan['original'] == row['llbc']
+                plans.append(plan)
+    expected = mesh_lower.proof(*plans).encode()
+    assert (VER / 'proof/Exits/Plans.lean').read_bytes() == expected, 'compact loop plan mismatch'
+
+
 def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tuple[dict, dict[str, Path]]:
     cargo_home = Path(env['CARGO_HOME']).resolve()
     index, core_src, deps = check_dependencies(src_root, cargo_home)
@@ -829,10 +983,14 @@ def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tup
             bound = release_profile.bind(sl, bind_slice_bytes(sl, 'Funs.lean', raw))
             other['bound_sha256'] = release_profile.write(work_dir / 'generated', sl, bound)
             other['bound_blake3'] = release_profile.blake3.hash(bound).hex()
+        if sl in SHARED:
+            for folder, row, release in ((d, meta, False), (rel, other, True)):
+                row['bare'] = extract_direct_slice(sl, src_root, folder / 'bare', env, release=release, shared=True)
+                same_layer(row, row['bare'])
         meta['release'] = other
         return sl, d, meta
 
-    heavy = tuple(sl for sl in ('Masks', 'Rapid', 'Lanes', 'Wave', 'Proofmasks', 'Office') if sl in ALL)
+    heavy = tuple(sl for sl in ('Mesh', 'Rapid', 'Masks', 'Lanes', 'Wave', 'Proofmasks', 'Office') if sl in ALL)
     schedule = list(heavy) + [sl for sl in ALL if sl not in heavy]
     assert len(schedule) == len(ALL) and set(schedule) == set(ALL)
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
@@ -849,6 +1007,7 @@ def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tup
 
     for profile in ('slices', 'release'):
         check_client_links(work_dir / profile, index)
+    check_recipient(work_dir, slice_meta)
     tables = verify_const_tables(src_root, work_dir, env)
     eq_info = verify_digest_eq(core_src)
     clients = VER / 'clients.rs'

@@ -261,7 +261,24 @@ RESTORE_CONTROLS: tuple[Control, ...] = (
      'verify_core(&pub_eng, self.pk.root(), r, out)', 'Restore', 'RestoreGate'),
 )
 
-RELEASE_CONTROLS: tuple[Control, ...] = STREAM_CONTROLS + PIN_CONTROLS + RESTORE_CONTROLS + (
+RECIPIENT_CONTROLS: tuple[Control, ...] = (
+    ('mesh_first', 'src/few_time.rs', 'out[rec_base..rec_base + N].copy_from_slice(raw_leaf);',
+     'out[(rec_base & 31)..(rec_base & 31) + N].copy_from_slice(raw_leaf);', 'Mesh', 'MeshInvariant'),
+    ('mesh_stack', 'src/few_time.rs', 'out[off..off + N].copy_from_slice(&node);',
+     'out[(off & 255)..(off & 255) + N].copy_from_slice(&node);', 'Mesh', 'MeshStack'),
+    ('bare_salt', COMPACT, 'out[WIRE_SALT_OFF..WIRE_SALT_OFF + SALT_LEN].copy_from_slice(r);',
+     'let _ = r; out[WIRE_SALT_OFF..WIRE_SALT_OFF + SALT_LEN].copy_from_slice(x);', 'Restore', 'RestoreWrap'),
+    ('bare_message', 'src/content.rs', '*convenience::hash_with(Mode::Keyed(key), message)',
+     'let _ = message; *convenience::hash_with(Mode::Keyed(key), key)', 'Relay', 'RelayCheck'),
+    ('bare_hedge', 'src/content.rs', 'pk.derive_k_msg(&r);\n    let d_msg = hash_message_slice',
+     'pk.derive_k_msg(opt_rand);\n    let d_msg = hash_message_slice', 'Relay', 'RelayCheck'),
+    ('bare_domain', 'src/lib.rs', 't_h_msg_fin());\n        if verify_core(&pub_eng, &root, &x, sig)',
+     't_k_msg());\n        if verify_core(&pub_eng, &root, &x, sig)', 'Relay', 'RelayCheck'),
+    ('bare_decision', 'src/lib.rs', 'if verify_core(&pub_eng, &root, &x, sig)',
+     'if !verify_core(&pub_eng, &root, &x, sig)', 'Relay', 'RelayCheck'),
+)
+
+RELEASE_CONTROLS: tuple[Control, ...] = STREAM_CONTROLS + PIN_CONTROLS + RESTORE_CONTROLS + RECIPIENT_CONTROLS + (
     ('mask_wrong_direction', STANDALONE,
      'c.wrapping_mul(u64::from(fac)) >> tz', 'c.wrapping_mul(u64::from(fac)) << tz',
      'Masks', 'ProfileMasks'),
@@ -387,6 +404,7 @@ RESTORE_RESULTS = {
 # Require the entire disputed dev/release pair. Number the introduced
 # variables by first use: equality or exchange of operands still matters.
 FLASH_PAIRS = {
+    'bare_salt': 'Keeps (lift r.to_slice) (lift x.to_slice)',
     'flash_block': 'Keeps (compact.stream_subtree_compact 7#usize s.sk v#0 2#u8 0#u32 v#1 v#2 v#3.1.1 v#4.1) '
                    '(compact.stream_subtree_compact 7#usize s.sk v#0 2#u8 0#u32 v#2 v#1 v#3.1.1 v#4.1)',
     'flash_c2_slot': 'Keeps (params.top_heap_slot 7#usize (word (↑v#0 / 128))) '
@@ -399,7 +417,26 @@ FLASH_PAIRS = {
     'flash_parent': 'Keeps (params.t_ht_node 2#u8 0#u32 v#0 v#1) (release.params.t_ht_node 1#u8 0#u32 v#0 v#1)',
     'flash_c3': 'Keeps (massert (v#0 = true)) (massert ¬v#0 = true)',
 }
+# First three: require the type on each side, not just a word anywhere
+# in the error. Last three: require the complete single residual goal.
+_STACK = 'b.wrapping_add ((Usize.wrapping_add 1#usize h).wrapping_mul params.N)'
+RECIPIENT_TYPES = {
+    'mesh_first': ('32 ≤ ↑b', '32 ≤ ↑(b &&& 31#usize)'),
+    'mesh_stack': (f'32 ≤ ↑({_STACK})', f'32 ≤ ↑({_STACK} &&& 255#usize)'),
+    'bare_hedge': ('release.params.PublicKey.derive_k_msg pk o = ok k',
+                   'release.params.PublicKey.derive_k_msg pk $salt = ok k'),
+}
+RECIPIENT_RESULTS = {
+    'bare_message': ('(do blincs_verify.Engine.init let s ← lift (Array.to_slice p) blincs_verify.Engine.hash p s) '
+                     '= do blincs_verify.Engine.init blincs_verify.Engine.hash p m',),
+    'bare_domain': ('(do let x ← release.engine.HashEngine.compress_at { hasher := pk.p } d.to_slice $key '
+                    'let b ← release.one_time.verify_core { hasher := pk.p } pk.root x y '
+                    'if b = true then ok (core.result.Result.Ok ()) else ok (core.result.Result.Err ())) '
+                    '= ok (core.result.Result.Ok ())',),
+    'bare_decision': ('ok (core.result.Result.Err ()) = ok (core.result.Result.Ok ())',),
+}
 GOALS = {
+    **RECIPIENT_TYPES, **RECIPIENT_RESULTS,
     **RESTORE_RESULTS, **{name: (pair,) for name, pair in FLASH_PAIRS.items()},
     **{f'{client}_{fault}': parts for client in ('host', 'standalone') for fault, parts in PIN_GOALS.items()},
     'overflow_not_sticky': ('ok (false, s,', 'overflowed := false', 'overflowed := true'),
@@ -458,8 +495,40 @@ def require_goal(name: str, line: str, output: str) -> None:
     mismatch = line.endswith(('Type mismatch', 'Application type mismatch: The argument'))
     marker = 'but is expected to have type' if mismatch else '⊢'
     context, _, goal = first.partition(marker)
+    if name in RECIPIENT_TYPES or name in FLASH_PAIRS:
+        assert mismatch and '⊢' not in first and first.count(marker) == 1 and context.count('\nhas type\n') == 1
+    if name in RECIPIENT_TYPES:
+        assert line.endswith('Application type mismatch: The argument')
+        actual = context.split('\nhas type\n')[1]
+        needed, site, _ = goal.partition('\nin the application\n')
+        assert site and '$' not in first
+        left, right = ' '.join(actual.split()), ' '.join(needed.split())
+        if name == 'bare_hedge':
+            right = re.sub(r'w✝[⁰¹²³⁴⁵⁶⁷⁸⁹]*', '$salt', right)
+        assert (left, right) == RECIPIENT_TYPES[name], (name, left, right)
+        return
+    if name in RECIPIENT_RESULTS:
+        assert line.endswith('unsolved goals') and first.count(marker) == 1
+        expected, = RECIPIENT_RESULTS[name]
+        if name in ('bare_domain', 'bare_decision'):
+            assert 'pass : release.one_time.verify_core { hasher := pk.p } pk.root x y = ok true' in context.splitlines()
+        if name == 'bare_domain':
+            # The same key-derivation counter must actually replace the
+            # *different* finalization counter in the disputed call.
+            def counter(label):
+                found = re.findall(r'^' + label + r' = ok (w✝[⁰¹²³⁴⁵⁶⁷⁸⁹]*)$', context, re.M)
+                assert len(found) == 1
+                return found[0]
+            key = counter(r'km : release\.params\.t_k_msg')
+            final = counter(r'fin : release\.params\.t_h_msg_fin')
+            assert key != final
+            step = 'finalized : release.engine.HashEngine.compress_at { hasher := pk.p } d.to_slice '
+            assert step + final + ' = ok x' in context.splitlines()
+            expected = expected.replace('$key', key)
+        assert ' '.join(goal.split()) == expected, (name, goal)
+        return
     if name in FLASH_PAIRS:
-        assert line.endswith('Type mismatch') and first.count(marker) == 1 and 'v#' not in goal, name
+        assert line.endswith('Type mismatch') and 'v#' not in goal, name
         variables = {}
         text = re.sub(r'v✝[⁰¹²³⁴⁵⁶⁷⁸⁹]*', lambda m: variables.setdefault(m[0], f'v#{len(variables)}'),
                       ' '.join(goal.split()))
@@ -492,7 +561,7 @@ def copy_workspace(dst: Path) -> None:
 
 
 def release_body(target: str) -> bool:
-    return target.startswith(('Profile', 'Stream', 'Restore'))
+    return target.startswith(('Profile', 'Stream', 'Restore', 'Mesh', 'Relay'))
 
 
 def control_profile(sl: str, target: str) -> str:
@@ -742,7 +811,8 @@ def baseline(lean_build: Path) -> str:
     compact = info['extract']['compact_checks']
     assert compact == {'host': info['extract']['pin_checks']['host'], 'vectors': 3,
                        'prefix_bits': 256, 'root_bits': 128, 'slots': 9, 'views': 2,
-                       'features': [], 'kat': list(extract_lib.KAT)}
+                       'features': [], 'kat': list(extract_lib.KAT), 'salt_bits': 256, 'extended': 3, 'receivers': 2}
+    extract_lib.check_recipient(lean_build.parent, info['extract']['slices'])
     for sl in extract_lib.DUAL:
         verify_generated(lean_build.parent, sl, info['extract']['slices'][sl])
     return info['input_sha256']

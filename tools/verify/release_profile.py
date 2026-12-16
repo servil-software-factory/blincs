@@ -21,6 +21,10 @@ assert Path(blake3.__file__).resolve() == REFERENCE / 'blake3.py'
 # release, of which shifts. The explicit core.num.*.wrapping_* intrinsics
 # are common to both profiles, not part of these counts.
 WRAPPING = {
+    'Mesh': ('92437f34ad6e5bd0a856d80833a70105e27dead282c6c33ff8d3d39abcb436fb',
+             '0f534b7ea23753da60ccede4a6e28a48c5faff88566c4640dca61c0d65e37f21', 14, 2),
+    'Relay': ('e6b18ea10a9ccd364f0fb9a8a51b3f376fc64dbe6593480bacb9008067acd35c',
+              '6a9480f07902b26b7c732af54525ade55c03cf48f9c3f07b60ea12735189bf60', 29, 21),
     'Restore': ('70578fb1c60486b9b0951b898dea8ecb33ae7a85d128dedb9f86ed8d514f70e1',
                 'acdc2cb27af1bc636b2bea3af6a9d1834d8b1ad29cf36f9e63b93b9459e90615', 29, 5),
     'Streams': ('3900f4c6bc2a40a46939d5c3999a3a92cdece8a50c6b010a046c4ad8d16fb90b',
@@ -64,7 +68,7 @@ WRAPPING = {
 # release callee bindings. QuickVerify already has its own dual modules.
 MODULES = (*WRAPPING, 'Intake', 'Issue')
 CALLBACKS = {'BlincsVerify', 'Active', 'Wave', 'Host', 'Cache', 'Rapid', 'Digits',
-             'Farms', 'Lanes', 'Intake', 'Issue', 'Restore'}
+             'Farms', 'Lanes', 'Intake', 'Issue', 'Restore', 'Relay'}
 
 
 def imports(sl: str) -> tuple[str, ...]:
