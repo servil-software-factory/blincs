@@ -53,6 +53,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+If a packet carries its own verifying key, **do not trust that key just because its signature verifies**. Use the independently authenticated `expected` key as above. If the packet must name it too, parse the supplied key with `SignetId::try_from` and require `presented == expected`. The [checked examples for both crates](tools/verify/clients.rs) compare all 48 bytes, including the 16-byte root, before verifying. They cannot authenticate the source of `expected` for you.
+
 ## Runtime Profile & Platforms
 
 - **Memory:** Host `Signet` keeps a `512 KiB` rebuildable layer-2 Merkle cache (`TopCache`, `h = 0..=14`) plus reusable thread-local scratch. `SignetId::verify` and `crates/blincs-verify` are stack-only (`0 B` heap, `0 B` lookup tables). `#![no_std]` `CompactSignet` uses `0 B` heap and a `4 KiB` external Flash cache.

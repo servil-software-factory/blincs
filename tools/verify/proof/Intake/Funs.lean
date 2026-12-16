@@ -26,6 +26,15 @@ noncomputable section
 namespace rust_intake
 variable [api : Board]
 
+/-- [blake3_servil_core::{blake3_servil_core::Hash}::from_bytes]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/blake3-servil-core-0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822/src/lib.rs', lines 498:4-498:57
+    Name pattern: [blake3_servil_core::{blake3_servil_core::Hash}::from_bytes]
+    Visibility: public -/
+@[rust_fun "blake3_servil_core::{blake3_servil_core::Hash}::from_bytes"]
+def blake3_servil_core.Hash.from_bytes
+  (bytes : Array Std.U8 32#usize) : Result blake3_servil_core.Hash := do
+  ok bytes
+
 /-- [blincs::{blincs::Imprint}::as_bytes]:
     Source: '/desktop/src/lib.rs', lines 180:4-180:48
     Name pattern: [blincs::{blincs::Imprint}::as_bytes]
@@ -82,6 +91,98 @@ def blincs.SignetId.as_bytes
   (self : blincs.SignetId) : Result (Array Std.U8 48#usize) := do
   ok self.bytes
 
+/-- [blincs::params::ct_eq_32]:
+    Source: '/desktop/src/params.rs', lines 354:0-354:58
+    Name pattern: [blincs::params::ct_eq_32] -/
+@[rust_fun "blincs::params::ct_eq_32"]
+def blincs.params.ct_eq_32
+  (a : Array Std.U8 32#usize) (b : Array Std.U8 32#usize) : Result Bool := do
+  let h ← blake3_servil_core.Hash.from_bytes a
+  blake3_servil_core.Hash.Insts.CoreCmpPartialEqArrayU832.eq h b
+
+/-- [blincs::params::N]
+    Source: '/desktop/src/params.rs', lines 18:0-18:25
+    Name pattern: [blincs::params::N] -/
+@[global_simps, irreducible, rust_const "blincs::params::N"]
+def blincs.params.N : Std.Usize := 16#usize
+
+/-- [blincs::params::ct_eq_16]:
+    Source: '/desktop/src/params.rs', lines 344:0-344:56
+    Name pattern: [blincs::params::ct_eq_16] -/
+@[rust_fun "blincs::params::ct_eq_16"]
+def blincs.params.ct_eq_16
+  (a : Array Std.U8 16#usize) (b : Array Std.U8 16#usize) : Result Bool := do
+  let x := Array.repeat 32#usize 0#u8
+  let y := Array.repeat 32#usize 0#u8
+  let (s, index_mut_back) ←
+    core.array.Array.index_mut (core.ops.index.IndexMutSlice
+      (core.slice.index.SliceIndexRangeToUsizeSlice Std.U8)) x
+      { «end» := blincs.params.N }
+  let s1 ← lift (Array.to_slice a)
+  let s2 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s s1
+  let (s3, index_mut_back1) ←
+    core.array.Array.index_mut (core.ops.index.IndexMutSlice
+      (core.slice.index.SliceIndexRangeToUsizeSlice Std.U8)) y
+      { «end» := blincs.params.N }
+  let s4 ← lift (Array.to_slice b)
+  let s5 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s3 s4
+  let x1 := index_mut_back s2
+  let h ← blake3_servil_core.Hash.from_bytes x1
+  let y1 := index_mut_back1 s5
+  blake3_servil_core.Hash.Insts.CoreCmpPartialEqArrayU832.eq h y1
+
+/-- [blincs::params::ct_eq_48]:
+    Source: '/desktop/src/params.rs', lines 360:0-360:80
+    Name pattern: [blincs::params::ct_eq_48] -/
+@[rust_fun "blincs::params::ct_eq_48"]
+def blincs.params.ct_eq_48
+  (a : Array Std.U8 48#usize) (b : Array Std.U8 48#usize) : Result Bool := do
+  let a0 := Array.repeat 32#usize 0#u8
+  let b0 := Array.repeat 32#usize 0#u8
+  let (s, to_slice_mut_back) ← lift (Array.to_slice_mut a0)
+  let s1 ←
+    core.array.Array.index (core.ops.index.IndexSlice
+      (core.slice.index.SliceIndexRangeToUsizeSlice Std.U8)) a
+      { «end» := 32#usize }
+  let s2 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s s1
+  let (s3, to_slice_mut_back1) ← lift (Array.to_slice_mut b0)
+  let s4 ←
+    core.array.Array.index (core.ops.index.IndexSlice
+      (core.slice.index.SliceIndexRangeToUsizeSlice Std.U8)) b
+      { «end» := 32#usize }
+  let s5 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s3 s4
+  let a1 := Array.repeat 16#usize 0#u8
+  let b1 := Array.repeat 16#usize 0#u8
+  let (s6, to_slice_mut_back2) ← lift (Array.to_slice_mut a1)
+  let s7 ←
+    core.array.Array.index (core.ops.index.IndexSlice
+      (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U8)) a
+      { start := 32#usize }
+  let s8 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s6 s7
+  let (s9, to_slice_mut_back3) ← lift (Array.to_slice_mut b1)
+  let s10 ←
+    core.array.Array.index (core.ops.index.IndexSlice
+      (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U8)) b
+      { start := 32#usize }
+  let s11 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s9 s10
+  let a01 := to_slice_mut_back s2
+  let b01 := to_slice_mut_back1 s5
+  let b2 ← blincs.params.ct_eq_32 a01 b01
+  let a11 := to_slice_mut_back2 s8
+  let b11 := to_slice_mut_back3 s11
+  let b3 ← blincs.params.ct_eq_16 a11 b11
+  ok (b2 && b3)
+
+/-- [blincs::{impl core::cmp::PartialEq<blincs::SignetId> for blincs::SignetId}::eq]:
+    Source: '/desktop/src/lib.rs', lines 319:4-319:38
+    Name pattern: [blincs::{core::cmp::PartialEq<blincs::SignetId, blincs::SignetId>}::eq]
+    Visibility: public -/
+@[rust_fun
+  "blincs::{core::cmp::PartialEq<blincs::SignetId, blincs::SignetId>}::eq"]
+def blincs.SignetId.Insts.CoreCmpPartialEqSignetId.eq
+  (self : blincs.SignetId) (other : blincs.SignetId) : Result Bool := do
+  blincs.params.ct_eq_48 self.bytes other.bytes
+
 /-- [blincs::{impl core::convert::TryFrom<&'_0 [u8], core::array::TryFromSliceError> for blincs::SignetId}::try_from]:
     Source: '/desktop/src/lib.rs', lines 337:4-337:58
     Name pattern: [blincs::{core::convert::TryFrom<blincs::SignetId, &'0 [u8], core::array::TryFromSliceError>}::try_from]
@@ -104,6 +205,12 @@ def
       blincs.SignetId (core.convert.FromSame core.array.TryFromSliceError)
       residual
 
+/-- [blincs_verify::N]
+    Source: '/desktop/crates/blincs-verify/src/lib.rs', lines 27:0-27:14
+    Name pattern: [blincs_verify::N] -/
+@[global_simps, irreducible, rust_const "blincs_verify::N"]
+def blincs_verify.N : Std.Usize := 16#usize
+
 /-- [blincs_verify::{blincs_verify::SignetId}::from_bytes]:
     Source: '/desktop/crates/blincs-verify/src/lib.rs', lines 145:4-145:58
     Name pattern: [blincs_verify::{blincs_verify::SignetId}::from_bytes]
@@ -122,6 +229,86 @@ def blincs_verify.SignetId.from_bytes
 def blincs_verify.SignetId.as_bytes
   (self : blincs_verify.SignetId) : Result (Array Std.U8 48#usize) := do
   ok self.bytes
+
+/-- [blincs_verify::ct_eq_16]:
+    Source: '/desktop/crates/blincs-verify/src/lib.rs', lines 907:0-907:45
+    Name pattern: [blincs_verify::ct_eq_16] -/
+@[rust_fun "blincs_verify::ct_eq_16"]
+def blincs_verify.ct_eq_16
+  (a : Array Std.U8 16#usize) (b : Array Std.U8 16#usize) : Result Bool := do
+  let x := Array.repeat 32#usize 0#u8
+  let y := Array.repeat 32#usize 0#u8
+  let (s, index_mut_back) ←
+    core.array.Array.index_mut (core.ops.index.IndexMutSlice
+      (core.slice.index.SliceIndexRangeToUsizeSlice Std.U8)) x
+      { «end» := blincs_verify.N }
+  let s1 ← lift (Array.to_slice a)
+  let s2 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s s1
+  let (s3, index_mut_back1) ←
+    core.array.Array.index_mut (core.ops.index.IndexMutSlice
+      (core.slice.index.SliceIndexRangeToUsizeSlice Std.U8)) y
+      { «end» := blincs_verify.N }
+  let s4 ← lift (Array.to_slice b)
+  let s5 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s3 s4
+  let x1 := index_mut_back s2
+  let h ← blake3_servil_core.Hash.from_bytes x1
+  let y1 := index_mut_back1 s5
+  blake3_servil_core.Hash.Insts.CoreCmpPartialEqArrayU832.eq h y1
+
+/-- [blincs_verify::ct_eq_48]:
+    Source: '/desktop/crates/blincs-verify/src/lib.rs', lines 916:0-916:69
+    Name pattern: [blincs_verify::ct_eq_48] -/
+@[rust_fun "blincs_verify::ct_eq_48"]
+def blincs_verify.ct_eq_48
+  (a : Array Std.U8 48#usize) (b : Array Std.U8 48#usize) : Result Bool := do
+  let a0 := Array.repeat 32#usize 0#u8
+  let b0 := Array.repeat 32#usize 0#u8
+  let (s, to_slice_mut_back) ← lift (Array.to_slice_mut a0)
+  let s1 ←
+    core.array.Array.index (core.ops.index.IndexSlice
+      (core.slice.index.SliceIndexRangeToUsizeSlice Std.U8)) a
+      { «end» := 32#usize }
+  let s2 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s s1
+  let (s3, to_slice_mut_back1) ← lift (Array.to_slice_mut b0)
+  let s4 ←
+    core.array.Array.index (core.ops.index.IndexSlice
+      (core.slice.index.SliceIndexRangeToUsizeSlice Std.U8)) b
+      { «end» := 32#usize }
+  let s5 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s3 s4
+  let a1 := Array.repeat 16#usize 0#u8
+  let b1 := Array.repeat 16#usize 0#u8
+  let (s6, to_slice_mut_back2) ← lift (Array.to_slice_mut a1)
+  let s7 ←
+    core.array.Array.index (core.ops.index.IndexSlice
+      (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U8)) a
+      { start := 32#usize }
+  let s8 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s6 s7
+  let (s9, to_slice_mut_back3) ← lift (Array.to_slice_mut b1)
+  let s10 ←
+    core.array.Array.index (core.ops.index.IndexSlice
+      (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U8)) b
+      { start := 32#usize }
+  let s11 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s9 s10
+  let a01 := to_slice_mut_back s2
+  let h ← blake3_servil_core.Hash.from_bytes a01
+  let b01 := to_slice_mut_back1 s5
+  let b2 ← blake3_servil_core.Hash.Insts.CoreCmpPartialEqArrayU832.eq h b01
+  let a11 := to_slice_mut_back2 s8
+  let b11 := to_slice_mut_back3 s11
+  let b3 ← blincs_verify.ct_eq_16 a11 b11
+  ok (b2 && b3)
+
+/-- [blincs_verify::{impl core::cmp::PartialEq<blincs_verify::SignetId> for blincs_verify::SignetId}::eq]:
+    Source: '/desktop/crates/blincs-verify/src/lib.rs', lines 929:4-929:38
+    Name pattern: [blincs_verify::{core::cmp::PartialEq<blincs_verify::SignetId, blincs_verify::SignetId>}::eq]
+    Visibility: public -/
+@[rust_fun
+  "blincs_verify::{core::cmp::PartialEq<blincs_verify::SignetId, blincs_verify::SignetId>}::eq"]
+def blincs_verify.SignetId.Insts.CoreCmpPartialEqSignetId.eq
+  (self : blincs_verify.SignetId) (other : blincs_verify.SignetId) :
+  Result Bool
+  := do
+  blincs_verify.ct_eq_48 self.bytes other.bytes
 
 /-- [blincs_verify::{impl core::convert::TryFrom<&'_0 [u8], core::array::TryFromSliceError> for blincs_verify::SignetId}::try_from]:
     Source: '/desktop/crates/blincs-verify/src/lib.rs', lines 947:4-947:58
@@ -205,5 +392,62 @@ def host_bytes
 def standalone_bytes
   (id : blincs_verify.SignetId) : Result (Array Std.U8 48#usize) := do
   blincs_verify.SignetId.as_bytes id
+
+/-- [consumer::pinned_host]:
+    Source: 'src/lib.rs', lines 39:0-51:1
+    Visibility: public -/
+def pinned_host
+  (anchor : blincs.SignetId) (k : Slice Std.U8) (m : Slice Std.U8)
+  (s : Slice Std.U8) :
+  Result Bool
+  := do
+  let r ←
+    blincs.SignetId.Insts.CoreConvertTryFromShared0SliceU8TryFromSliceError.try_from
+      k
+  match r with
+  | core.result.Result.Ok id =>
+    let b ← blincs.SignetId.Insts.CoreCmpPartialEqSignetId.eq id anchor
+    if b
+    then
+      let r1 ←
+        blincs.Imprint.Insts.CoreConvertTryFromShared0SliceU8TryFromSliceError.try_from
+          s
+      match r1 with
+      | core.result.Result.Ok sig =>
+        let r2 ← blincs.SignetId.verify id m sig
+        match r2 with
+        | core.result.Result.Ok _ => ok true
+        | core.result.Result.Err _ => ok false
+      | core.result.Result.Err _ => ok false
+    else ok false
+  | core.result.Result.Err _ => ok false
+
+/-- [consumer::pinned_standalone]:
+    Source: 'src/lib.rs', lines 53:0-65:1
+    Visibility: public -/
+def pinned_standalone
+  (anchor : blincs_verify.SignetId) (k : Slice Std.U8) (m : Slice Std.U8)
+  (s : Slice Std.U8) :
+  Result Bool
+  := do
+  let r ←
+    blincs_verify.SignetId.Insts.CoreConvertTryFromShared0SliceU8TryFromSliceError.try_from
+      k
+  match r with
+  | core.result.Result.Ok id =>
+    let b ←
+      blincs_verify.SignetId.Insts.CoreCmpPartialEqSignetId.eq id anchor
+    if b
+    then
+      let r1 ← core.array.TryFromSharedArraySlice.try_from 6656#usize s
+      match r1 with
+      | core.result.Result.Ok sig =>
+        let r2 ← blincs_verify.SignetId.verify id m sig
+        match r2 with
+        | core.result.Result.Ok _ => ok true
+        | core.result.Result.Err _ => ok false
+      | core.result.Result.Err _ => ok false
+    else ok false
+  | core.result.Result.Err _ => ok false
 
 end rust_intake

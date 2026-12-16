@@ -3,12 +3,26 @@ import AdapterLaws
 import SafeRelease
 import ShortComplete
 import ProfileGame
-import ProfileChecks
+import ProfilePinned
 import ProfileOffline
 import StreamEnd
 
 /- One import must close over the complete signer and both verifiers. These
    names and the allowed axiom set are checked again outside Lean. -/
+#print axioms Source.Profile.Pin.host_parts
+#print axioms Source.Profile.Pin.standalone_parts
+#print axioms Source.Profile.Pin.identity
+#print axioms Source.Profile.Pin.host_eq
+#print axioms Source.Profile.Pin.standalone_eq
+#print axioms Source.Profile.Pin.host_gate
+#print axioms Source.Profile.Pin.standalone_gate
+#print axioms Source.Profile.Pin.accepted
+#print axioms Source.Profile.Pin.bound
+#print axioms Source.Profile.Pin.comparisons
+#print axioms Source.Profile.Pin.profiles
+#print axioms Source.Profile.Pin.agreement
+#print axioms Source.Profile.Pin.decision
+#print axioms Source.Profile.Pin.exchange
 #print axioms Source.Stream.total
 #print axioms Source.Stream.push
 #print axioms Source.Stream.refused

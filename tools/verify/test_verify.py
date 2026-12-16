@@ -39,7 +39,7 @@ class TestBlincsVerify(unittest.TestCase):
 
     def test_module_dag_and_static_hygiene(self):
         job_list = check.tasks()
-        self.assertEqual(len(job_list), 360)
+        self.assertEqual(len(job_list), 363)
         check.static_hygiene(job_list)
         generated = {m for _, d, m in job_list if d == check.GENERATED}
         self.assertEqual(generated, {'Rel/' + sl for sl in release_profile.MODULES})
@@ -66,11 +66,23 @@ class TestBlincsVerify(unittest.TestCase):
         self.assertEqual(set(extract_lib.BIND_PLAN) | extract_lib.BASIC, slices)
         self.assertEqual(len(check.REQUIRED_CHAIN), 36)
         self.assertEqual(len(check.RELEASE_CHAIN), 69)
-        self.assertEqual(len(check.ROOTS), 106)
-        self.assertEqual(sum(map(len, check.SAFETY_CHAINS.values())), 214)
-        self.assertEqual(sum(map(len, check.EXECUTIONS.values())), 101)
+        self.assertEqual(len(check.ROOTS), 120)
+        self.assertEqual(sum(map(len, check.SAFETY_CHAINS.values())), 250)
+        self.assertEqual(sum(map(len, check.EXECUTIONS.values())), 127)
         dev = check.dev_bodies()
-        self.assertEqual(len(dev), 681)
+        self.assertEqual(len(dev), 693)
+        self.assertIn('rust_intake.pinned_host', dev)
+        self.assertIn('rust_intake.pinned_standalone', dev)
+        for call in ('desktop', 'standalone'):
+            path = check.EXECUTIONS['Source.Profile.Pin.' + call]
+            self.assertIn('rust_compare.blake3_servil_core.Hash.Insts.CoreCmpPartialEqArrayU832.eq', path)
+            self.assertIn('Source.Digest.eq32', path)
+            self.assertIn('rust_intake.release.pinned_' + ('host' if call == 'desktop' else call), path)
+            self.assertTrue(any(name.endswith('.ct_eq_48') for name in path))
+            self.assertTrue(any(name.endswith('.ct_eq_16') for name in path))
+        self.assertIn('Source.Profile.Checks.lengths', check.SAFETY_CHAINS['Source.Profile.Pin.bound'])
+        self.assertIn('Blincs.verify', check.SAFETY_CHAINS['Source.Profile.Pin.decision'])
+        self.assertIn('Source.Profile.End.exchange', check.SAFETY_CHAINS['Source.Profile.Pin.exchange'])
         self.assertIn('rust_streams.Signet.imprint_with', dev)
         self.assertIn('rust_streams.SignetId.verify_with', dev)
         self.assertIn('rust_streams.release.content.Sink.push_loop.body', check.EXECUTIONS['Source.Stream.model'])
@@ -97,6 +109,38 @@ class TestBlincsVerify(unittest.TestCase):
         self.assertIn('Source.SliceCalls.derive', check.SAFETY_CHAINS['Source.SingleBlock.roundtrip'])
         for root in check.ROOTS:
             self.assertIn('#print axioms ' + root, (VER / 'proof/FinalAudit.lean').read_text().splitlines())
+
+    def test_compilation_respects_imports_and_stops_at_a_failure(self):
+        tasks = check.tasks()
+        deps = check.prerequisites(tasks)
+        self.assertEqual(deps['ProfilePinParts'], {'Rel/Intake', 'MerklePair'})
+        self.assertEqual(deps['ProfilePinned'], {'ProfilePinGate', 'ProfileEnd'})
+        self.assertIn('Rebind/Intake', deps['Rel/Intake'])
+        self.assertIn('Compare/Funs', deps['Intake/FunsExternal'])
+        self.assertIn('ProfilePinned', deps['FinalAudit'])
+        # Check the release and dev DAG, including the generated imports,
+        # without a Lean installation. A failed build cannot unlock a caller.
+        for workers in (1, 3):
+            completed = set()
+            def build(task):
+                mod = task[2]
+                self.assertTrue(deps[mod] <= completed, mod)
+                completed.add(mod)
+                return mod
+            result = list(check.run_lean_jobs(tasks, workers, build))
+            self.assertEqual(len(result), len(tasks))
+            self.assertEqual(set(result), set(deps))
+            completed.clear()
+            def fail(task):
+                if task[2] == 'Rel/Intake':
+                    raise RuntimeError('bad release')
+                return build(task)
+            with self.assertRaisesRegex(RuntimeError, 'bad release'):
+                list(check.run_lean_jobs(tasks, workers, fail))
+            self.assertFalse(completed & {'ProfilePinParts', 'ProfilePinGate', 'ProfilePinned', 'FinalAudit'})
+        for bad in (tasks + tasks[:1], [t for t in tasks if t[2] != 'Rel/Intake'], tasks[::-1]):
+            with self.assertRaises(AssertionError):
+                check.prerequisites(bad)
 
     def test_wired_into_ci_and_docs(self):
         ci = (ROOT / '.github/workflows/ci.yml').read_text().split('  verify_lean:', 1)[1]
@@ -250,24 +294,86 @@ class TestBlincsVerify(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 release_profile.audit('Streams', raw.replace(old, b'bad'), rel)
 
-    def test_stream_template_changes_are_not_silent(self):
+    def test_stream_and_intake_template_changes_are_not_silent(self):
+        self.assertEqual(set(extract_lib.TEMPLATES), {'Streams', 'Intake'})
+        for sl, entries in extract_lib.TEMPLATES.items():
+            with self.subTest(sl=sl), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                pins = {}
+                for name in entries:
+                    (root / name).write_bytes(name.encode())
+                    pins[name] = (extract_lib.sha(name.encode()), release_profile.blake3.hash(name.encode()).hex())
+                expected = {'FunsExternal_Template.lean'}
+                if sl == 'Streams':
+                    expected.add('TypesExternal_Template.lean')
+                self.assertEqual(set(pins), expected)
+                with patch.dict(extract_lib.TEMPLATES, {sl: pins}):
+                    extract_lib.signatures(sl, root)
+                    for name in pins:
+                        (root / name).write_bytes(b'changed')
+                        with self.assertRaises(AssertionError):
+                            extract_lib.signatures(sl, root)
+                        (root / name).write_bytes(name.encode())
+                    (root / 'Other_Template.lean').touch()
+                    with self.assertRaises(AssertionError):
+                        extract_lib.signatures(sl, root)
+
+    def test_pinned_callers_and_kat_identity(self):
+        src = (VER / 'clients.rs').read_text()
+        roots, cuts, includes = extract_lib.LOWER_PLANS['Intake']
+        self.assertFalse(cuts)
+        for name in ('pinned_host', 'pinned_standalone'):
+            self.assertIn(name, roots)
+            self.assertEqual(src.count('pub fn ' + name + '('), 1)
+        for namespace in ('blincs::params', 'blincs_verify'):
+            self.assertTrue({namespace + '::' + n for n in ('N', 'ct_eq_16', 'ct_eq_48')} <= set(includes))
+        data = (ROOT / 'test_vectors/blincs_v2_kat.json').read_bytes()
+        self.assertEqual((extract_lib.sha(data), release_profile.blake3.hash(data).hex()), extract_lib.KAT)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            pins = {}
-            for name in extract_lib.STREAM_TEMPLATES:
-                (root / name).write_bytes(name.encode())
-                pins[name] = (extract_lib.sha(name.encode()), release_profile.blake3.hash(name.encode()).hex())
-            self.assertEqual(set(pins), {'TypesExternal_Template.lean', 'FunsExternal_Template.lean'})
-            with patch.dict(extract_lib.STREAM_TEMPLATES, pins):
-                extract_lib.stream_signatures(root)
-                for name in pins:
-                    (root / name).write_bytes(b'changed')
-                    with self.assertRaises(AssertionError):
-                        extract_lib.stream_signatures(root)
-                    (root / name).write_bytes(name.encode())
-                (root / 'Other_Template.lean').touch()
+            (root / 'test_vectors').mkdir()
+            (root / 'test_vectors/blincs_v2_kat.json').write_bytes(data + b' ')
+            with self.assertRaisesRegex(AssertionError, 'review public vectors'):
+                extract_lib.client_examples(root, root, {})
+
+    def test_intake_links_require_same_source_and_a_body(self):
+        call = {'is_opaque': True, 'lean_file': 'FunsExternal_Template.lean', 'rust_name': 'key::verify',
+                'source': {'file': '/desktop/src/lib.rs', 'begin_line': 37, 'end_line': 37}}
+        body = {'is_opaque': False, 'lean_file': 'Funs.lean', 'rust_name': 'key::verify',
+                'source': {'file': 'src/lib.rs', 'begin_line': 37, 'end_line': 46}}
+        extract_lib.match_client_call(call, body, '/desktop/src/lib.rs')
+        other = call | {'source': call['source'] | {'file': '/cargo/lib.rs'}}
+        extract_lib.match_client_call(other, body | {'source': other['source']}, '/cargo/lib.rs')
+        for wrong in (body | {'is_opaque': True}, body | {'lean_file': 'Other.lean'},
+                      body | {'rust_name': 'other::verify'}, body | {'source': body['source'] | {'begin_line': 38}},
+                      body | {'source': body['source'] | {'file': 'src/old.rs'}}):
+            with self.assertRaises(AssertionError):
+                extract_lib.match_client_call(call, wrong, '/desktop/src/lib.rs')
+        for wrong in (other, call | {'is_opaque': False}, call | {'lean_file': 'Funs.lean'}):
+            with self.assertRaises(AssertionError):
+                extract_lib.match_client_call(wrong, body, '/desktop/src/lib.rs')
+
+    def test_staged_consumer_uses_the_workspace_registry_packages(self):
+        lock = (ROOT / 'Cargo.lock').read_text()
+        # A temporary client drops dev dependencies and adds a local package.
+        # Registry identity must not change in the process.
+        consumer = lock.split('[metadata]')[0].replace(' "blincs-verify",\n', '') + '''
+[[package]]
+name = "consumer"
+version = "0.0.0"
+dependencies = ["blake3-servil-core", "blincs", "blincs-verify"]
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp)
+            (app / 'Cargo.lock').write_text(consumer)
+            extract_lib.check_consumer_lock(ROOT, app)
+            for wrong in (consumer.replace(extract_lib.CORE_SHA256, '1' * 64),
+                          consumer.replace('0.20.0+', '0.20.1+', 1),
+                          consumer.replace('registry+', 'git+', 1),
+                          consumer + consumer.split('version = 4')[1]):
+                (app / 'Cargo.lock').write_text(wrong)
                 with self.assertRaises(AssertionError):
-                    extract_lib.stream_signatures(root)
+                    extract_lib.check_consumer_lock(ROOT, app)
 
     def test_only_shift_counts_get_converted(self):
         raw = (b'lift (Std.U64.wrapping_shl 1#u64 54#i32)\n'
@@ -318,6 +424,12 @@ class TestBlincsVerify(unittest.TestCase):
                          functions_blake3=release_profile.blake3.hash(raw).hex())
             pair = dev | {'release': other}
             controls.verify_generated(work, 'Selector', pair)
+            # A matching local summary does not replace the independent
+            # template pins checked at extraction time.
+            wrong = {'FunsExternal_Template.lean': ('stale', 'stale')}
+            with patch.dict(extract_lib.TEMPLATES, {'Selector': wrong}):
+                with self.assertRaisesRegex(AssertionError, 'review Selector/'):
+                    controls.verify_generated(work, 'Selector', pair)
             for key in ('functions_blake3', 'bound_blake3', 'bound_sha256', 'wrapping_shifts', 'wrapping_sites'):
                 with self.assertRaises(AssertionError):
                     controls.verify_generated(work, 'Selector', dev | {'release': other | {key: 'stale'}})
@@ -391,10 +503,14 @@ class TestBlincsVerify(unittest.TestCase):
             if sl == 'QuickVerify':
                 self.assertTrue({'QuickVerify/Release', 'QuickVerify/Funs'} <= {m for _, _, m in cone})
             slices.add(sl)
-        self.assertEqual(len(names), 54)
+        self.assertEqual(len(names), 64)
         self.assertEqual(slices, set(extract_lib.ALL) - {'Compare'})
         self.assertEqual({c[4] for c in controls.RELEASE_CONTROLS}, set(release_profile.MODULES))
-        self.assertEqual(len(controls.RELEASE_CONTROLS), 37)
+        self.assertEqual(len(controls.RELEASE_CONTROLS), 47)
+        self.assertEqual(len(controls.PIN_CONTROLS), 10)
+        self.assertEqual(Counter(c[1] for c in controls.PIN_CONTROLS),
+                         {'src/params.rs': 3, 'src/lib.rs': 1, 'crates/blincs-verify/src/lib.rs': 4,
+                          'tools/verify/clients.rs': 2})
         self.assertEqual(len(controls.STREAM_CONTROLS), 14)
         self.assertEqual(Counter(controls.control_profile(sl, mod) for *_, sl, mod in controls.BASE_CONTROLS),
                          {'dev': 10, 'release': 6, 'dev+release': 1})
@@ -434,7 +550,8 @@ class TestBlincsVerify(unittest.TestCase):
         self.assertTrue(controls.proof_error(1, '/home/timeout-tests/' + err, 'Guards'))
         for rc in (0, 2, 124, 137, -9):
             self.assertIsNone(controls.proof_error(rc, err, 'Guards'))
-        for text in (lint, 'error: unsolved goals', 'Not' + err, 'A.lean:3:4: error: unsolved goals\n' + err,
+        for text in (lint, 'Guards.lean:43:8: error: `simp` made no progress',
+                     'error: unsolved goals', 'Not' + err, 'A.lean:3:4: error: unsolved goals\n' + err,
                      'Guards.lean:31:4: error: unexpected token', 'Select.lean:30:89: error: (deterministic) timeout'):
             self.assertIsNone(controls.proof_error(1, text, 'Guards'))
         for why in ('(kernel) deterministic timeout', 'maximum recursion depth', 'out of memory',
@@ -470,19 +587,29 @@ class TestBlincsVerify(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 controls.require_goal('wrong_rank_window', goal, goal + '\n' + no)
 
-    def test_stream_controls_require_a_disagreement_in_the_intended_goal(self):
-        for name, _, _, _, sl, target in controls.STREAM_CONTROLS:
-            self.assertEqual(sl, 'Streams')
+    def test_stream_and_pin_controls_require_the_intended_disagreement(self):
+        for name, _, _, _, sl, target in controls.STREAM_CONTROLS + controls.PIN_CONTROLS:
+            self.assertIn(sl, ('Streams', 'Intake'))
             self.assertEqual(controls.control_profile(sl, target), 'release')
-            self.assertTrue(target.startswith('Stream'))
+            self.assertTrue(target.startswith('Stream' if sl == 'Streams' else 'ProfilePin'))
             snippets = controls.GOALS[name]
             self.assertTrue(snippets)
             err = target + '.lean:1:2: error: unsolved goals'
             message = ' … '.join(snippets)
-            controls.require_goal(name, err, f'{err}\n⊢ {message}')
-            for bad in (f'{message}\n⊢ True', f'⊢ True\n\nHint: {message}', f'⊢ {message}\n{err}\n⊢ unrelated'):
+            ctx = 'hit : ¬↑k = ↑a\n' if name.endswith('_ignores_pin') else ''
+            controls.require_goal(name, err, f'{err}\n{ctx}⊢ {message}')
+            for bad in (f'{message}\n⊢ True', f'⊢ True\n\nHint: {message}', f'⊢ {message}\n{err}\n⊢ unrelated',
+                        f'⊢ True\n⊢ {message}'):
                 with self.assertRaises(AssertionError):
-                    controls.require_goal(name, err, f'{err}\n{bad}')
+                    controls.require_goal(name, err, f'{err}\n{ctx}{bad}')
+            if ctx:
+                for other in ('', 'hit : ↑k = ↑a\n', 'hit : ¬↑k = ↑b\n'):
+                    with self.assertRaises(AssertionError):
+                        controls.require_goal(name, err, f'{err}\n{other}⊢ {message}')
+            if sl == 'Intake':
+                for missing in snippets:
+                    with self.assertRaises(AssertionError):
+                        controls.require_goal(name, err, f'{err}\n{ctx}⊢ {message.replace(missing, "")}')
         line = 'StreamHistory.lean:27:11: error: Application type mismatch: The argument'
         goal = 'x { «end» := 0#usize }\n  release.content.Sink.push s s_1 = ok (t, f)'
         marker = 'but is expected to have type'

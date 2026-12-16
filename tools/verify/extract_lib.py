@@ -92,6 +92,9 @@ PACKED = '''compress_one_at compress_many_at_on compress_many_32_seq_on compress
  compress_chains_16_strided_on compress_merkle_path_on compress_merkle_paths_on'''.split()
 FOCUS = [n + '::' + s for n in ('blincs', 'blincs_verify') for s in ['SignetId', '_::try_from', '_::as_bytes', '_::from_bytes']] + [
     'blincs::Imprint', 'blincs::params::ensure_init',
+    'blincs::_::eq', 'blincs_verify::_::eq', 'blincs::params::ct_eq_16', 'blincs::params::ct_eq_48',
+    'blincs_verify::ct_eq_16', 'blincs_verify::ct_eq_48', 'blincs::params::ct_eq_32',
+    'blake3_servil_core::Hash', 'blake3_servil_core::_::from_bytes', 'blincs::params::N', 'blincs_verify::N',
 ]
 CORE_SLICES = {'Office', 'Startup', 'Blockgate'}
 LOWER_PLANS = {
@@ -101,7 +104,7 @@ LOWER_PLANS = {
         ['throughput::_::hash_long', 'hash_one_block_root', 'platform::_::detect',
          'self_test::ensure', 'ffi_packed::compress_one_at'], [],
     ),
-    'Intake': ('host standalone host_bytes standalone_bytes'.split(), [], FOCUS),
+    'Intake': ('host standalone host_bytes standalone_bytes pinned_host pinned_standalone'.split(), [], FOCUS),
     'Compare': (['same'], [], ['blake3_servil_core::_::eq', 'blake3_servil_core::Hash']),
     'Startup': (['platform::Platform::detect', 'self_test::ensure'], ['self_test::run_checks', 'self_test::_::drop'], []),
     'Office': (
@@ -142,43 +145,10 @@ BIND_PLAN = {
     'Wave': ('rust_wave', '[library : blincs_verify.Engine]'),
 }
 
-CONSUMER_LIB_RS = '''//! Private, ordinary downstream clients. Do not modify either dependency.
-//! The two functions differ deliberately: the standalone verifier does not
-//! have a separate `Imprint` type, just an exact-size signature parameter.
-#![forbid(unsafe_code)]
-
-pub fn host(k: &[u8], m: &[u8], s: &[u8]) -> bool {
-    let Ok(id) = blincs::SignetId::try_from(k) else {
-        return false;
-    };
-    let Ok(sig) = blincs::Imprint::try_from(s) else {
-        return false;
-    };
-    matches!(id.verify(m, &sig), Ok(()))
-}
-
-pub fn standalone(k: &[u8], m: &[u8], s: &[u8]) -> bool {
-    let Ok(id) = blincs_verify::SignetId::try_from(k) else {
-        return false;
-    };
-    let Ok(sig) = <&[u8; 6656]>::try_from(s) else {
-        return false;
-    };
-    matches!(id.verify(m, sig), Ok(()))
-}
-
-pub fn host_bytes(id: &blincs::SignetId, y: &blincs::Imprint) -> ([u8; 48], [u8; 6656]) {
-    (*id.as_bytes(), *y.as_bytes())
-}
-
-pub fn standalone_bytes(id: &blincs_verify::SignetId) -> [u8; 48] {
-    *id.as_bytes()
-}
-
-pub fn same(hash: blake3_servil_core::Hash, b: &[u8; 32]) -> bool {
-    hash == *b
-}
-'''
+INTAKE_TEMPLATE = ('54965faba550924d617f095d4014809d169028a67a83c83e90575d43479f745e',
+                   '5ba7ef47862c42e925519bdb2fe8f1244de28e800d5a7b7f15c4623e55bbbc7e')
+KAT = ('f2a8d7e4235166fdfaa677e485e45e3ab5ed11b23de1ea829a4465437a5d6cb3',
+       '8a2b93ad1a2194066dc03da1949619ab2fea13c69cee84fdd7f932e3596b2aae')
 
 
 def sha(b: bytes) -> str:
@@ -227,6 +197,18 @@ def check_dependencies(src_root: Path, cargo_home: Path) -> tuple[str, Path, dic
     return idx_name, src_idx / CORE, receipts
 
 
+def check_consumer_lock(src_root: Path, consumer: Path) -> None:
+    # Path packages differ (consumer added, dev dependencies omitted).
+    # Even an offline cache can contain several registry versions.
+    def external(folder):
+        packages = tomllib.loads((folder / 'Cargo.lock').read_text())['package']
+        return [p for p in packages if 'source' in p]
+
+    expected = external(src_root)
+    assert [p['name'] for p in expected] == ['blake3-servil-core', 'blake3-servil-version']
+    assert external(consumer) == expected, 'private client does not use the locked dependencies'
+
+
 def stage_consumer(src_root: Path, work_dir: Path, env: dict) -> Path:
     cdir = work_dir / 'consumer'
     (cdir / 'src').mkdir(parents=True)
@@ -237,9 +219,44 @@ def stage_consumer(src_root: Path, work_dir: Path, env: dict) -> Path:
         f'blincs-verify = {{ path = "{src_root / "crates" / "blincs-verify"}" }}\n'
         'blake3-servil-core = { version = "=0.20.0", default-features = false }\n'
     )
-    (cdir / 'src' / 'lib.rs').write_text(CONSUMER_LIB_RS)
+    shutil.copyfile(VER / 'clients.rs', cdir / 'src' / 'lib.rs')
     sp.run(['cargo', 'generate-lockfile', '--offline'], check=True, cwd=cdir, env=env, timeout=20, stdout=sp.DEVNULL, stderr=sp.PIPE)
+    check_consumer_lock(src_root, cdir)
     return cdir
+
+
+def client_examples(src_root: Path, consumer: Path, env: dict) -> dict:
+    """Exercise the very clients just extracted. Keep the presentation
+    valid but vary the anchor independently, one bit at a time. Only
+    public vector bytes enter the example program. This runs on the
+    host, not necessarily the target of the source proof.
+    """
+    raw = (src_root / 'test_vectors/blincs_v2_kat.json').read_bytes()
+    assert (sha(raw), release_profile.blake3.hash(raw).hex()) == KAT, 'review public vectors'
+    doc = json.loads(raw)
+    assert [(row['id'], row['msg_len']) for row in doc['vectors']] == [(0, 0), (1, 28), (2, 1025)]
+    folder = consumer / 'src/bin'
+    folder.mkdir()
+    (folder / 'key').write_bytes(bytes.fromhex(doc['pk']))
+    for i, row in enumerate(doc['vectors']):
+        msg = bytes.fromhex(row['msg_hex'])
+        sig = bytes.fromhex(row['sig_hex'])
+        assert len(msg) == row['msg_len'] and len(sig) == 6656
+        (folder / f'msg{i}').write_bytes(msg)
+        (folder / f'sig{i}').write_bytes(sig)
+    shutil.copyfile(VER / 'pin_checks.rs', folder / 'pin_checks.rs')
+    expected = '3 vectors, 384 single-bit pin changes each, both clients'
+    with tempfile.TemporaryDirectory(dir=consumer) as target:
+        native = dict(env, CARGO_TARGET_DIR=target, CARGO_INCREMENTAL='0')
+        vv = sp.check_output(['rustc', '-vV'], cwd=consumer, env=native, text=True, timeout=20)
+        host, = re.findall(r'^host: (\S+)$', vv, re.M)
+        cmd = ['cargo', 'run', '--locked', '--offline', '--release', '--target', host, '--bin', 'pin_checks']
+        proc = sp.run(['timeout', '-k', '3s', '300s', *cmd], env=native, cwd=consumer,
+                      capture_output=True, text=True, timeout=310)
+        (consumer / 'pin_checks.log').write_text(proc.stderr + proc.stdout)
+        assert proc.returncode == 0 and proc.stdout.strip() == expected, (proc.returncode, proc.stderr[-1024:])
+    print(f'[blincs-extract] PASS pinned clients on {host}: {expected}', flush=True)
+    return {'host': host, 'vectors': 3, 'anchor_bits': 384, 'clients': 2, 'kat': list(KAT)}
 
 
 # Pin the complete external interface of the mutable producer slice, not
@@ -253,11 +270,43 @@ STREAM_TEMPLATES = {
 }
 
 
-def stream_signatures(folder: Path) -> None:
-    assert {f.name for f in folder.glob('*_Template.lean')} == STREAM_TEMPLATES.keys()
-    for name, expected in STREAM_TEMPLATES.items():
+TEMPLATES = {'Streams': STREAM_TEMPLATES, 'Intake': {'FunsExternal_Template.lean': INTAKE_TEMPLATE}}
+
+
+def signatures(sl: str, folder: Path) -> None:
+    pins = TEMPLATES[sl]
+    assert {f.name for f in folder.glob('*_Template.lean')} == pins.keys()
+    for name, expected in pins.items():
         raw = (folder / name).read_bytes()
-        assert (sha(raw), release_profile.blake3.hash(raw).hex()) == expected, f'review Streams/{name}'
+        assert (sha(raw), release_profile.blake3.hash(raw).hex()) == expected, f'review {sl}/{name}'
+
+
+def match_client_call(call: dict, body: dict, source: str) -> None:
+    # A dependency reports only the signature span. Compare the declaration
+    # start, not the end of the local implementation.
+    assert call['is_opaque'] and call['lean_file'] == 'FunsExternal_Template.lean'
+    assert not body['is_opaque'] and body['lean_file'] == 'Funs.lean'
+    assert call['rust_name'] == body['rust_name']
+    assert call['source']['file'] == source
+    assert body['source']['file'] == source.removeprefix('/desktop/')
+    assert call['source']['begin_line'] == body['source']['begin_line']
+
+
+def check_client_links(slices: Path, index: str) -> None:
+    """Check the digest comparison and both verifier cuts used at intake."""
+    def find(sl, name):
+        items = json.loads((slices / sl / 'translation.json').read_bytes())['functions']
+        entry, = (f for f in items if f['lean_name'] == name)
+        return entry
+
+    eq = 'blake3_servil_core.Hash.Insts.CoreCmpPartialEqArrayU832.eq'
+    for name, sl, linked, path in (
+        (eq, 'Compare', 'rust_compare.' + eq, f'/cargo/registry/src/{index}/{CORE}/src/lib.rs'),
+        ('blincs.SignetId.verify', 'Host', 'rust_host.SignetId.verify', '/desktop/src/lib.rs'),
+        ('blincs_verify.SignetId.verify', 'BlincsVerify', 'blincs_verify.SignetId.verify',
+         '/desktop/crates/blincs-verify/src/lib.rs'),
+    ):
+        match_client_call(find('Intake', name), find(sl, linked), path)
 
 
 def bind_feeders(source: bytes) -> bytes:
@@ -694,7 +743,7 @@ def check_dual(sl: str, dev: dict, release: dict, *, bodies: tuple[bytes, bytes]
 
 def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tuple[dict, dict[str, Path]]:
     cargo_home = Path(env['CARGO_HOME']).resolve()
-    _, core_src, deps = check_dependencies(src_root, cargo_home)
+    index, core_src, deps = check_dependencies(src_root, cargo_home)
     consumer_dir = stage_consumer(src_root, work_dir, env)
     slice_dirs: dict[str, Path] = {}
     slice_meta: dict[str, dict] = {}
@@ -719,9 +768,9 @@ def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tup
             other = extract_lower_slice(sl, src_root, consumer_dir, core_src, rel, env, release=True)
         raw = (rel / 'Funs.lean').read_bytes()
         check_dual(sl, meta, other, bodies=((d / 'Funs.lean').read_bytes(), raw))
-        if sl == 'Streams':
-            stream_signatures(d)
-            stream_signatures(rel)
+        if sl in TEMPLATES:
+            signatures(sl, d)
+            signatures(sl, rel)
         other['wrapping_sites'], other['wrapping_shifts'] = release_profile.inventory(raw)
         other['functions_blake3'] = release_profile.blake3.hash(raw).hex()
         if sl == 'QuickVerify':
@@ -748,6 +797,14 @@ def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tup
     assert set(slice_meta) == set(ALL)
     assert {sl for sl, meta in slice_meta.items() if 'release' in meta} == set(DUAL)
 
+    for profile in ('slices', 'release'):
+        check_client_links(work_dir / profile, index)
     tables = verify_const_tables(src_root, work_dir, env)
     eq_info = verify_digest_eq(core_src)
-    return {'slices': slice_meta, 'tables': tables, 'digest_eq': eq_info, 'deps': list(deps)}, slice_dirs
+    clients = VER / 'clients.rs'
+    assert (consumer_dir / 'src/lib.rs').read_bytes() == clients.read_bytes()
+    for sl in ('Intake', 'Compare'):
+        assert slice_meta[sl]['inputs'] == {'src/lib.rs': digest(clients)}
+    examples = client_examples(src_root, consumer_dir, env)
+    return {'slices': slice_meta, 'tables': tables, 'digest_eq': eq_info, 'deps': list(deps),
+            'pin_checks': examples}, slice_dirs

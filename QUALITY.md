@@ -17,11 +17,13 @@
 
 [The Lean suite](tools/verify/README.md) extracts 26 Rust slices for `aarch64-apple-darwin` in **both dev and release**. It checks the host signer, including reuse of its workspaces, and both in-memory verification clients against the executable specification. The release proof uses the real wrapping operations, not a build with overflow checks turned back on. For 0–64 bytes, the signing and verification results do not depend on replies from long-message hash workers. The `glitch-hardening` comparison is checked with default-feature workers.
 
+For packets carrying a key, the [pinned clients](tools/verify/README.md#which-key-is-trusted) accept only if the presented key is identical to an independently authenticated `SignetId` and the ordinary verification succeeds. The exact comparison covers the 32-byte public seed and the 16-byte root. Native release cross-checks hold each of the three valid packets fixed and flip each bit of the separate pin for both crates. This is not a proof of key provisioning or comparison timing.
+
 The [message stream proofs](tools/verify/README.md#streamed-messages) check `Sink::update`, both passes of `Signet::imprint_with`, and `SignetId::verify_with` on finite update histories. A successful signature matches the specification on the second observation. A change that passes the check would give an equal-length keyed BLAKE3 collision. This assumes the incremental hash contract and producer writebacks. It is not a proof of an I/O implementation, file identity, or `blincs-verify`'s streamed-signature API.
 
 The capped multi-user bound applies to fresh-message forgeries in the slice experiment under its stated assumptions. It does not extend that experiment to changing streams or certify machine code, entropy, timing, physical fault resistance or the compact signer.
 
-CI builds 360 Lean modules, exports 106 theorem roots, checks that release execution paths do not call dev bodies in place of release functions, and replays the certificate with both Lean kernel checkers. Its **54 planted Rust faults** (including 37 testing release against clean dev) are separate from the 23 native test controls above. A failed extraction, failed prerequisite, timeout, lint alone or mixed unrelated error is not a proof rejection.
+CI builds 363 Lean modules, exports 120 theorem roots, checks that release execution paths do not call dev bodies in place of release functions, and replays the certificate with both Lean kernel checkers. Its **64 planted Rust faults** (including 47 testing release against clean dev) are separate from the 23 native test controls above. A failed extraction, failed prerequisite, timeout, lint alone or mixed unrelated error is not a proof rejection.
 
 ## Reproduction commands
 

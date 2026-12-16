@@ -20,6 +20,13 @@ set_option maxRecDepth 20000
 
 namespace rust_intake
 
+/-- [blake3_servil_core::Hash]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/blake3-servil-core-0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822/src/lib.rs', lines 383:0-383:15
+    Name pattern: [blake3_servil_core::Hash]
+    Visibility: public -/
+@[reducible, rust_type "blake3_servil_core::Hash"]
+def blake3_servil_core.Hash := Array Std.U8 32#usize
+
 /-- [blincs::InvalidImprint]
     Source: '/desktop/src/lib.rs', lines 97:0-97:25
     Name pattern: [blincs::InvalidImprint]

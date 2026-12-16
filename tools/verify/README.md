@@ -11,7 +11,7 @@ of the machine running the checker. A successful run is not a certificate
 for a compiled binary or every build configuration.
 
 ```sh
-python3 tools/verify/run.py --controls    # fresh proofs, kernel replays, then 54 planted Rust faults
+python3 tools/verify/run.py --controls    # fresh proofs, kernel replays, then 64 planted Rust faults
 python3 tools/verify/test_verify.py       # fast completeness, pin and failure-path tests
 ```
 
@@ -20,11 +20,55 @@ Run from a checkout with Python 3.11+, rustup, Git, curl, GNU `timeout` (or
 macOS arm64 hosts. It downloads pinned tools, verifies the archive SHA-256s,
 checks the rustc commit and caches the installation under
 `~/.cache/blincs-lean-verify`. `--bootstrap-only` provisions just the tools.
-Use `--jobs 3` to limit concurrent extractions/controls and `--out-dir PATH`
-to retain the results in a **new** directory outside the repository. Otherwise
-its temporary output is removed. Add `--compact` to `--out-dir PATH --controls`
+Use `--jobs 3` to limit concurrent extractions, Lean builds and controls.
+Independent modules build together. The clean build and the fault controls
+use the same import graph, and a failed prerequisite stops the gate.
+Use `--out-dir PATH` to retain the results in a **new** directory outside
+the repository. Otherwise its temporary output is removed. Add `--compact` to `--out-dir PATH --controls`
 to keep the export and all rejection logs without the successful mutation
 workspaces. Omit `--controls` for just the positive proof.
+
+## Which key is trusted?
+
+Use a `SignetId` from an authenticated channel. When a packet also carries
+its own key, check it against that separate anchor. [clients.rs](clients.rs)
+contains the ordinary and pinned examples for both crates. They are **private
+verification clients**, not a change to the shipped APIs. Plain `verify` does
+not check a pin for you.
+
+- [ProfilePinParts](proof/ProfilePinParts.lean) proves the actual `PartialEq`
+  implementations test all 48 bytes: the first 32 bytes (`P`) **and** the
+  last 16 (`root`). The value proof uses the extracted BLAKE3 comparison,
+  including the AArch64 integer reduction. No collision assumption.
+- [ProfilePinGate](proof/ProfilePinGate.lean) checks both release clients
+  with arbitrary verifier replies. A returned `true` requires the exact
+  anchor, a 6,656-byte signature and a `true` from the ordinary client.
+  Conversely, an exact key match preserves that client's result. A key of
+  the wrong size is refused before initialization. At the right size a
+  startup failure may precede refusal even for a different key.
+- [ProfilePinned](proof/ProfilePinned.lean) connects the two profiles and
+  both release anchor constructors to the existing verifier proofs. Under
+  `Hardware.Lower`, the verdict is exactly key equality **and** the specified
+  `Blincs.verify` for the **anchor**. `exchange` generates a handle, signs
+  once and varies only the anchor: both clients return true precisely for
+  the generated `SignetId`. Supplying the anchor itself from an untrusted
+  packet defeats this policy. Nothing here authenticates a key store,
+  handles rotation, or proves constant-time execution.
+
+The temporary client must resolve the same registry packages as `Cargo.lock`.
+In each profile the extractor matches `Hash::eq` and both `verify` calls
+at the client boundary to their separately translated bodies by Rust name,
+file and declaration line. Startup remains a service.
+
+The runner also builds these clients natively in release mode. The [host
+check](pin_checks.rs) tests the three published vectors, 384 single-bit
+anchor changes per vector with the valid presentation unchanged, bad lengths
+and changed messages and signatures. The input is the pinned public vector
+file (`test_vectors/blincs_v2_kat.json`, SHA-256
+`f2a8d7e4235166fdfaa677e485e45e3ab5ed11b23de1ea829a4465437a5d6cb3`,
+BLAKE3 `8a2b93ad1a2194066dc03da1949619ab2fea13c69cee84fdd7f932e3596b2aae`).
+This test runs on the **host**, not necessarily the proof target. Only public
+key, message and signature bytes are staged. No entropy is needed.
 
 ## Guarantees that do not assume a correct signature or digest
 
@@ -265,21 +309,23 @@ point, not a test bound or a fuel parameter.
   against [DigestBlock.lean](proof/DigestBlock.lean). The known generator
   notices concern unused `Step` methods and the `Iterator::zip` specialization
   modeled in [Office/FunsExternal.lean](proof/Office/FunsExternal.lean).
-- [check.py](check.py) rebuilds 360 modules with Lean 4.36.0, treating Lean
-  warnings as errors. It audits 106 theorem roots in one export for standard
+- [check.py](check.py) rebuilds 363 modules with Lean 4.36.0, treating Lean
+  warnings as errors. It audits 120 theorem roots in one export for standard
   axioms only (`propext`, `Classical.choice`, `Quot.sound`), checks 36 required paths
   from the dev deployment, 69 release paths from `Source.Profile.Game.deployment`
-  and 214 additional safety paths. The simulation proofs must refer to dev code;
+  and 250 additional safety paths. The simulation proofs must refer to dev code;
   the release executions must not call those functions. A separate traversal
-  from ten definitions checks 101 execution paths without following theorems
-  and rejects references to the 681 dev definitions of the separately bound
+  from twelve definitions checks 127 execution paths without following theorems
+  and rejects references to the 693 dev definitions of the separately bound
   slices. Both `leanchecker` and `leanchecker-paranoid` replay the same export.
   Retained evidence is in `check/summary.json` and `check/kernel/proof.ndjson`.
 - [controls.py](controls.py) changes only disposable copies. The first 17
   controls exercise the original specifications and gates (10 dev, 6 release,
   one in both). In the last of those, the two standalone message counters
-  still agree, but both are wrong. The 37 release-only controls hold dev
-  fixed and cover every `Rel` module. Fourteen change the stream calls,
+  still agree, but both are wrong. The 47 release-only controls hold dev
+  fixed and cover every `Rel` module. Ten exercise key pinning (eight change
+  the library comparisons and two change the private callers' refusal of
+  mismatched keys). Fourteen change the stream calls,
   including sticky overflow, which bytes reach each hasher, the two lengths,
   digest and key order, comparison, error tags, signing arguments and verifier
   verdict. Other examples include overlapping

@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 from array import array
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from graphlib import TopologicalSorter
 import hashlib
 import json
 import os
@@ -25,7 +27,7 @@ import extract_lib
 import release_profile
 from run import fresh_dir
 
-MODULES = 360
+MODULES = 363
 RUST = '739adecd444342128b4ef32cbbd8352856cb1651'
 CHARON = '0.1.341'
 AENEAS = 'nightly-2026.12.12-b89ab1e'
@@ -76,6 +78,9 @@ ROOTS.extend('Source.Profile.' + name for name in '''
     Startup.observed End.generate_error End.exchange Trial.transcript Game.same_event Game.mu_euf Game.deployment
     Checks.framing Checks.lengths Checks.checked Offline.signing Offline.verification Offline.unavailable
     Offline.candidate Offline.roundtrip
+    Pin.host_parts Pin.standalone_parts Pin.identity Pin.host_eq Pin.standalone_eq
+    Pin.host_gate Pin.standalone_gate Pin.accepted Pin.bound Pin.comparisons
+    Pin.profiles Pin.agreement Pin.decision Pin.exchange
 '''.split())
 
 ROOTS.extend('Source.Stream.' + name for name in '''
@@ -137,6 +142,27 @@ RELEASE_CHAIN = tuple('''
 # The proofs are *supposed* to depend on dev. The release execution itself
 # must not accidentally resolve a cut to a dev function of the same name.
 EXECUTIONS = {
+    'Source.Profile.Pin.desktop': tuple('''
+        rust_intake.release.blincs.SignetId.from_bytes rust_intake.release.pinned_host
+        rust_intake.release.blincs.SignetId.Insts.CoreConvertTryFromShared0SliceU8TryFromSliceError.try_from
+        rust_intake.release.blincs.SignetId.Insts.CoreCmpPartialEqSignetId.eq
+        rust_intake.release.blincs.params.ct_eq_48 rust_intake.release.blincs.params.ct_eq_32
+        rust_intake.release.blincs.params.ct_eq_16 rust_intake.release.blake3_servil_core.Hash.from_bytes
+        rust_compare.blake3_servil_core.Hash.Insts.CoreCmpPartialEqArrayU832.eq Source.Digest.eq32
+        rust_intake.release.blincs.Imprint.Insts.CoreConvertTryFromShared0SliceU8TryFromSliceError.try_from
+        rust_intake.release.blincs.SignetId.verify rust_host.release.SignetId.verify_bytes
+        rust_host.release.one_time.verify_core
+    '''.split()),
+    'Source.Profile.Pin.standalone': tuple('''
+        rust_intake.release.blincs_verify.SignetId.from_bytes rust_intake.release.pinned_standalone
+        rust_intake.release.blincs_verify.SignetId.Insts.CoreConvertTryFromShared0SliceU8TryFromSliceError.try_from
+        rust_intake.release.blincs_verify.SignetId.Insts.CoreCmpPartialEqSignetId.eq
+        rust_intake.release.blincs_verify.ct_eq_48 rust_intake.release.blincs_verify.ct_eq_16
+        rust_intake.release.blake3_servil_core.Hash.from_bytes
+        rust_compare.blake3_servil_core.Hash.Insts.CoreCmpPartialEqArrayU832.eq Source.Digest.eq32
+        rust_intake.release.blincs_verify.SignetId.verify blincs_verify.release.SignetId.verify
+        blincs_verify.release.verify_slice_from_x
+    '''.split()),
     'Source.Stream.issue': tuple('''
         rust_streams.release.Signet.imprint_with rust_streams.release.content.derive_r_x_from_stream
         rust_streams.release.content.hash_message_with rust_streams.release.content.hash_message_with_recheck
@@ -213,6 +239,25 @@ def dev_bodies() -> set[str]:
 # Safety claims are separate from the capped experiment. Require paths
 # from their own exported roots, not just membership in the same export.
 SAFETY_CHAINS = {
+    'Source.Profile.Pin.bound': tuple('''
+        Source.Profile.Pin.accepted Source.Profile.Pin.host_gate Source.Profile.Pin.standalone_gate
+        Source.Profile.Checks.lengths Source.Profile.Pin.host_eq Source.Profile.Pin.standalone_eq
+        Source.Profile.Pin.identity Source.Profile.Pin.host_parts Source.Profile.Pin.standalone_parts
+        Source.Digest.compared Source.Digest.exact_block
+        rust_intake.release.blincs.params.ct_eq_48 rust_intake.release.blincs_verify.ct_eq_48
+        rust_intake.release.pinned_host rust_intake.release.pinned_standalone
+    '''.split()),
+    'Source.Profile.Pin.decision': tuple('''
+        Source.Profile.Pin.profiles Source.Profile.Pin.agreement Source.Profile.Pin.desktop
+        Source.Profile.Pin.standalone Source.Profile.Intake.agreement Source.Profile.Office.linked
+        rust_intake.pinned_host rust_intake.pinned_standalone rust_intake.release.pinned_host
+        rust_intake.release.pinned_standalone Source.Profile.Pin.expected Blincs.verify
+    '''.split()),
+    'Source.Profile.Pin.exchange': tuple('''
+        Source.Profile.Pin.decision Source.Profile.End.exchange Source.Profile.Carry.generate
+        rust_host.release.Signet.from_seed rust_host.release.Signet.id rust_host.release.Signet.imprint
+        Blincs.keygen Blincs.sign Blincs.verify
+    '''.split()),
     'Source.Stream.profiles': (
         'rust_streams.Signet.imprint_with', 'rust_streams.release.Signet.imprint_with',
         'rust_streams.SignetId.verify_with', 'rust_streams.release.SignetId.verify_with',
@@ -424,11 +469,36 @@ def tasks() -> list[tuple[str, str, str]]:
     return out
 
 
+def prerequisites(job_list) -> dict[str, set[str]]:
+    """The same local import edges drive the clean build and each mutation.
+    Aeneas is the pinned prelude. Every other import must already be a task.
+    """
+    graph = {}
+    for _, folder, mod in job_list:
+        parents = {n.replace('.', '/') for n in imports(folder, mod) if n != 'Aeneas'}
+        assert mod not in graph and parents <= graph.keys(), (mod, parents - graph.keys())
+        graph[mod] = parents
+    return graph
+
+
+def run_lean_jobs(job_list, jobs, build):
+    tasks_by_name = {task[2]: task for task in job_list}
+    order = TopologicalSorter(prerequisites(job_list))
+    order.prepare()
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        while order.is_active():
+            ready = order.get_ready()
+            yield from pool.map(build, (tasks_by_name[m] for m in ready))
+            # Only completed, checked modules can unlock further work.
+            order.done(*ready)
+
+
 def input_sha256() -> str:
     """Bind retained baselines to the Rust, extractor and Lean inputs they checked."""
     paths = [ROOT / 'Cargo.toml', ROOT / 'Cargo.lock', ROOT / 'crates/blincs-verify/Cargo.toml',
              VER / 'extract_lib.py', VER / 'check.py', VER / 'release_profile.py', VER / 'run.py',
-             ROOT / 'reference/blake3.py']
+             ROOT / 'reference/blake3.py', ROOT / 'test_vectors/blincs_v2_kat.json',
+             VER / 'clients.rs', VER / 'pin_checks.rs']
     # Generated modules are a deterministic function of the translations
     # and audited generator, not proof files supplied by the checkout.
     paths += [VER / d / (m + '.lean') for _, d, m in tasks() if d != GENERATED]
@@ -473,7 +543,7 @@ def static_hygiene(job_list: list[tuple[str, str, str]], work: Path | None = Non
             raise AssertionError(f'disallowed token {m.group(0)!r} in {p}')
 
 
-def rebuild_lean(work_dir: Path, env: dict, aeb: Path, leanbin: Path, slices: dict) -> tuple[Path, dict]:
+def rebuild_lean(work_dir: Path, env: dict, aeb: Path, leanbin: Path, slices: dict, jobs: int) -> tuple[Path, dict]:
     out = work_dir / 'lean_build'
     for d in ('core', 'lean', 'mine', 'logs'):
         (out / d).mkdir(parents=True)
@@ -489,9 +559,9 @@ def rebuild_lean(work_dir: Path, env: dict, aeb: Path, leanbin: Path, slices: di
     base_env['LEAN_PATH'] = os.pathsep.join(map(str, own + lib))
     lean_exe = str(leanbin / 'lean')
     t0 = time.monotonic()
-    found: set[str] = set()
-    total_reports = 0
-    for idx, (bucket, subdir, mod) in enumerate(job_list, 1):
+
+    def build_one(task):
+        bucket, subdir, mod = task
         root = (work_dir if subdir == GENERATED else VER) / subdir
         src = root / (mod + '.lean')
         if subdir == GENERATED:
@@ -521,8 +591,13 @@ def rebuild_lean(work_dir: Path, env: dict, aeb: Path, leanbin: Path, slices: di
             extra = {a.strip() for a in raw.split(',') if a.strip()} - ALLOWED
             assert not extra, f'disallowed axiom on {n}: {extra}'
             names.append(n)
-            found.add(n)
         assert names == expect, f'{mod}: axiom report mismatch ({len(names)} vs {len(expect)})'
+        return names
+
+    found: set[str] = set()
+    total_reports = 0
+    for idx, names in enumerate(run_lean_jobs(job_list, jobs, build_one), 1):
+        found.update(names)
         total_reports += len(names)
         if idx % 25 == 0 or idx == len(job_list):
             print(f'[blincs-lean] {idx:03d}/{len(job_list)} compiled ({time.monotonic() - t0:.1f}s)', flush=True)
@@ -716,7 +791,7 @@ def main():
           f'+ const tables + ct::eq_32 (jobs={args.jobs})...', flush=True)
     ext_info, _ = extract_lib.extract_all(ROOT, out_dir, env, jobs=args.jobs)
     print(f'[blincs-verify] rebuilding all {MODULES} Lean 4 modules from source...', flush=True)
-    build_dir, build_info = rebuild_lean(out_dir, env, aeb, leanbin, ext_info['slices'])
+    build_dir, build_info = rebuild_lean(out_dir, env, aeb, leanbin, ext_info['slices'], args.jobs)
     print('[blincs-verify] exporting proof certificate & replaying with leanchecker...', flush=True)
     kern_info = export_and_replay(build_dir, out_dir, env, aeb, leanbin)
     assert input_sha256() == inputs, 'verification inputs changed during run'

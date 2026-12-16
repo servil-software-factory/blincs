@@ -1,10 +1,15 @@
 module
 public import Intake.Types
+public import Compare.Funs
 public import Host.Funs
 public import BlincsVerify.Funs
 @[expose] public section
 open Aeneas Aeneas.Std
 namespace rust_intake
+
+-- The extracted 0.20 Hash comparison, not a key-equality oracle.
+abbrev blake3_servil_core.Hash.Insts.CoreCmpPartialEqArrayU832.eq :=
+  rust_compare.blake3_servil_core.Hash.Insts.CoreCmpPartialEqArrayU832.eq
 
 /-- `initialize` is shared by the two callers. The two WOTS kernels are not. -/
 class Board where

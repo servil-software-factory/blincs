@@ -1,7 +1,7 @@
 """Planted semantic Rust fault controls for BLINCS Lean 4 verification (Rule #6).
 
-Each control mutates a Rust source in `blincs`, `crates/blincs-verify` or
-its pinned `blake3-servil-core` inside a disposable copy, re-extracts the
+Each control mutates Rust in `blincs`, `crates/blincs-verify`, the pinned
+`blake3-servil-core` or a private caller in a disposable copy, re-extracts the
 slice, applies the audited binding transform, and requires Lean to reject the
 proof cleanly in the exact intended proof module (no compiler/extractor/timeout
 failures).
@@ -206,7 +206,32 @@ STREAM_CONTROLS: tuple[Control, ...] = (
     ('too_long_as_invalid', 'src/lib.rs', 'return Err(VerifyError::StreamTooLong);',
      'return Err(VerifyError::InvalidImprint);', 'Streams', 'StreamVerify'),
 )
-RELEASE_CONTROLS: tuple[Control, ...] = STREAM_CONTROLS + (
+# For the two private callers, change only what happens when the
+# authenticated key and the well-framed presentation do not match.
+PIN_CONTROLS: tuple[Control, ...] = (
+    ('host_ignore_seed', 'src/params.rs', 'ct_eq_32(&a0, &b0)',
+     'ct_eq_32(&a0, &a0)', 'Intake', 'ProfilePinParts'),
+    ('host_ignore_root', 'src/params.rs', 'ct_eq_16(&a1, &b1)',
+     'ct_eq_16(&a1, &a1)', 'Intake', 'ProfilePinParts'),
+    ('host_either_half', 'src/params.rs', 'ct_eq_32(&a0, &b0) & ct_eq_16',
+     'ct_eq_32(&a0, &b0) | ct_eq_16', 'Intake', 'ProfilePinParts'),
+    ('host_wrong_identity', 'src/lib.rs', 'ct_eq_48(&self.bytes, &other.bytes)',
+     '!ct_eq_48(&self.bytes, &other.bytes)', 'Intake', 'ProfilePinParts'),
+    ('standalone_ignore_seed', 'crates/blincs-verify/src/lib.rs', 'Hash::from_bytes(a0) == b0',
+     'Hash::from_bytes(a0) == a0', 'Intake', 'ProfilePinParts'),
+    ('standalone_ignore_root', 'crates/blincs-verify/src/lib.rs', 'ct_eq_16(&a1, &b1)',
+     'ct_eq_16(&a1, &a1)', 'Intake', 'ProfilePinParts'),
+    ('standalone_either_half', 'crates/blincs-verify/src/lib.rs', '== b0) & ct_eq_16',
+     '== b0) | ct_eq_16', 'Intake', 'ProfilePinParts'),
+    ('standalone_wrong_identity', 'crates/blincs-verify/src/lib.rs', 'ct_eq_48(&self.bytes, &other.bytes)',
+     '!ct_eq_48(&self.bytes, &other.bytes)', 'Intake', 'ProfilePinParts'),
+    ('host_ignores_pin', 'tools/verify/clients.rs', 'matches!(id.verify(m, &sig), Ok(()))\n    } else {\n        false',
+     'matches!(id.verify(m, &sig), Ok(()))\n    } else {\n        true', 'Intake', 'ProfilePinGate'),
+    ('standalone_ignores_pin', 'tools/verify/clients.rs', 'matches!(id.verify(m, sig), Ok(()))\n    } else {\n        false',
+     'matches!(id.verify(m, sig), Ok(()))\n    } else {\n        true', 'Intake', 'ProfilePinGate'),
+)
+
+RELEASE_CONTROLS: tuple[Control, ...] = STREAM_CONTROLS + PIN_CONTROLS + (
     ('mask_wrong_direction', STANDALONE,
      'c.wrapping_mul(u64::from(fac)) >> tz', 'c.wrapping_mul(u64::from(fac)) << tz',
      'Masks', 'ProfileMasks'),
@@ -273,9 +298,10 @@ CONTROLS = BASE_CONTROLS + RELEASE_CONTROLS
 # A linter message can accompany a failed proof but is never enough by itself.
 _LOCATION = re.compile(r'^(.+\.lean):\d+:\d+: error(?:\([^)]*\))?: (.*)$')
 _UNLOCATED = re.compile(r'(?:^|:)\s*error(?:\([^)]*\))?:', re.I)
-_SECONDARY = {'This simp argument is unused:', 'unused termination hints, function is not recursive'}
+_SECONDARY = {'This simp argument is unused:', 'unused termination hints, function is not recursive',
+              '`simp` made no progress'}
 _PROOF_ERRORS = ('unsolved goals', 'Tactic `', 'Type mismatch', 'Application type mismatch',
-                 'Not a definitional equality: the left-hand side', 'omega could not', '`simp` made no progress')
+                 'Not a definitional equality: the left-hand side', 'omega could not')
 _INVALID = ('timeout', 'timed out', 'maximum number of steps', 'maximum number of heartbeats',
             'maximum recursion depth', 'deep recursion', 'excessive memory consumption',
             'out of memory', 'stack overflow', 'unknown identifier', 'unknown constant',
@@ -308,7 +334,17 @@ def proof_error(rc: int, output: str, module: str) -> str | None:
 
 # Pin the operands of the disagreement, not file positions or generated
 # binder names. A diagnostic about another subgoal is not evidence.
+_BOTH = '= ok (decide (vk0 a = vk0 b) && decide (vk1 a = vk1 b))'
+PIN_GOALS = {
+    'ignore_seed': ('ok (decide True && decide (vk1 a = vk1 b))', _BOTH),
+    'ignore_root': ('ok (decide (vk0 a = vk0 b) && decide True)', _BOTH),
+    'either_half': ('ok (decide (vk0 a = vk0 b) || decide (vk1 a = vk1 b))', _BOTH),
+    'wrong_identity': ('let b ← ok (decide (a.bytes = b.bytes))', 'ok (decide ¬b = true)',
+                       '= ok (decide (a.bytes = b.bytes))'),
+    'ignores_pin': ('blincs_verify.Engine.init ok true)', '= do blincs_verify.Engine.init ok false'),
+}
 GOALS = {
+    **{f'{client}_{fault}': parts for client in ('host', 'standalone') for fault, parts in PIN_GOALS.items()},
     'overflow_not_sticky': ('ok (false, s,', 'overflowed := false', 'overflowed := true'),
     'empty_recheck_update': ('(front x 16384) { «end» := 0#usize }', 'seen := xs ++ ↑x'),
     'drop_update': ('x { «end» := 0#usize }', 'release.content.Sink.push s s_1', 'ok (t, f)'),
@@ -364,8 +400,11 @@ def require_goal(name: str, line: str, output: str) -> None:
     first = re.split(r"(?m)^(?:.+\.lean:\d+:\d+: error|'.+' (?:depends|does not depend))", detail, maxsplit=1)[0]
     mismatch = line.endswith(('Type mismatch', 'Application type mismatch: The argument'))
     marker = 'but is expected to have type' if mismatch else '⊢'
-    goal = first.partition(marker)[2].partition('\n\n')[0]
-    text = ' '.join(goal.split())
+    context, _, goal = first.partition(marker)
+    if name.endswith('_ignores_pin'):
+        # A different answer on a matching key is not this fault.
+        assert 'hit : ¬↑k = ↑a' in context.splitlines(), f'{name}: not the key mismatch branch'
+    text = ' '.join(goal.partition('\n\n')[0].partition('⊢')[0].split())
     assert all(part in text for part in GOALS[name]), f'{name}: wrong failed goal: {text[:1200]}'
 
 
@@ -395,14 +434,8 @@ def control_profile(sl: str, target: str) -> str:
 def cone_to_target(slice_name: str, target_mod: str) -> list[tuple[str, str, str]]:
     """Minimal ordered list of Lean modules from `slice_name` to `target_mod`."""
     all_tasks = check.tasks()
-    by_mod = {m: (b, d, m) for b, d, m in all_tasks}
-    assert target_mod in by_mod, f'unknown target module {target_mod}'
-
-    # Direct imports, including those checked against the generated modules.
-    imp_cache: dict[str, set[str]] = {}
-    for _, d, m in all_tasks:
-        imps = {n.replace('.', '/') for n in check.imports(d, m)}
-        imp_cache[m] = imps & by_mod.keys()
+    imp_cache = check.prerequisites(all_tasks)
+    assert target_mod in imp_cache, f'unknown target module {target_mod}'
 
     # Ancestors of target_mod
     anc: set[str] = set()
@@ -493,7 +526,14 @@ def run_control(
         shutil.copytree(core_src, csrc)
     else:
         copy_workspace(csrc)
-    fpath = csrc / rel
+    client = None
+    if sl in extract_lib.LOWER_PLANS and sl not in CORE_SLICES:
+        client = extract_lib.stage_consumer(csrc, cdir, env)
+    if rel == 'tools/verify/clients.rs':
+        assert sl == 'Intake' and client is not None
+        fpath = client / 'src/lib.rs'
+    else:
+        fpath = csrc / rel
     text = fpath.read_text()
     assert text.count(old) == 1, f'{name}: expected 1 match in {rel}, got {text.count(old)}'
     fpath.write_text(text.replace(old, new, 1))
@@ -516,7 +556,7 @@ def run_control(
     elif sl in CORE_SLICES:
         extract_lib.extract_lower_slice(sl, ROOT, None, csrc, sdir, env, release=release)
     else:
-        client = extract_lib.stage_consumer(csrc, cdir, env)
+        assert client is not None
         extract_lib.extract_lower_slice(sl, csrc, client, core_src, sdir, env, release=release)
 
     # 2. Apply exact audited binding transform & verify the mutation reached Lean
@@ -592,6 +632,8 @@ def verify_generated(work: Path, sl: str, pair: dict) -> None:
     release = work / 'release' / sl
     for path, receipt in ((dev, pair), (release, pair['release'])):
         assert {p.name: check.digest(p) for p in path.glob('*.lean')} == receipt['files'], path
+        if sl in extract_lib.TEMPLATES:
+            extract_lib.signatures(sl, path)
     d = (dev / 'Funs.lean').read_bytes()
     r = (release / 'Funs.lean').read_bytes()
     receipt = pair['release']
@@ -616,6 +658,13 @@ def baseline(lean_build: Path) -> str:
     assert info['kernel']['roots'] == len(check.ROOTS)
     assert info['kernel']['release_chain_verified'] == len(check.RELEASE_CHAIN)
     assert info['kernel']['release_code_paths'] == {k: len(v) for k, v in check.EXECUTIONS.items()}
+    index, _, _ = extract_lib.find_registry_index(Path(os.environ['CARGO_HOME']))
+    for profile in ('slices', 'release'):
+        extract_lib.check_client_links(lean_build.parent / profile, index)
+    consumer = lean_build.parent / 'consumer'
+    extract_lib.check_consumer_lock(ROOT, consumer)
+    assert (consumer / 'src/lib.rs').read_bytes() == (VER / 'clients.rs').read_bytes()
+    assert (consumer / 'src/bin/pin_checks.rs').read_bytes() == (VER / 'pin_checks.rs').read_bytes()
     for sl in extract_lib.DUAL:
         verify_generated(lean_build.parent, sl, info['extract']['slices'][sl])
     return info['input_sha256']
