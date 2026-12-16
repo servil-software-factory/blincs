@@ -12,8 +12,11 @@ import re
 import shutil
 import subprocess as sp
 import tarfile
+import tempfile
 import time
 import tomllib
+
+import release_profile
 
 ROOT = Path(__file__).resolve().parents[2]
 VER = ROOT / 'tools' / 'verify'
@@ -37,7 +40,7 @@ _ADDR = ' '.join(
 # These small slices treat the callee results as arbitrary. Keep the
 # pre-output checks themselves transparent, including the hardened loop.
 _GATE_CUTS = 'randomness::_ content::derive_r_x_from_slice one_time::verify_core _::sign_once'
-DUAL = ('Intake', 'Barrier', 'Harden', 'ShortHost', 'Blockgate', 'QuickVerify')
+GATES = ('Intake', 'Barrier', 'Harden', 'ShortHost', 'Blockgate', 'QuickVerify')
 PLAN = {
     'ShortHost': ('root', 'short_host', 'rust_short_host', 'content::derive_r_x_from_slice',
                   'params::_::derive_k_salt params::_::derive_k_msg params::_::finalize_h_msg'),
@@ -108,6 +111,7 @@ LOWER_PLANS = {
     ),
 }
 ALL = tuple(PLAN) + tuple(LOWER_PLANS)
+DUAL = ALL
 
 BIND_PLAN = {
     'Blockgate': ('rust_blockgate', '[gate : Routes]'),
@@ -311,10 +315,29 @@ def check_profile(d: dict, release: bool) -> None:
     assert d['runtime_checks'] == {'ub_checks': not release, 'overflow_checks': not release, 'contract_checks': False}
 
 
+def check_log(sl: str, log: Path) -> None:
+    """Only known manifest and adapter notices, never a partial translation."""
+    text = re.sub(r'\033\[[0-9;]*m', '', log.read_text())
+    assert '[Error' not in text and 'partial file' not in text, log
+    for line in text.splitlines():
+        if line.lower().startswith('warning:'):
+            assert sl in CORE_SLICES and (
+                ('`blake3-servil-version` includes semver metadata' in line and 'Cargo.toml:' in line)
+                or line == 'warning: `blake3-servil-core` (manifest) generated 1 warning'
+            ), line
+        if '[Warn' in line:
+            # Neither Step method occurs in the compiled translation.
+            # Office/FunsExternal.lean supplies the specialized zip model.
+            assert 'When retrieving the builtin information for trait decl' in line and (
+                ('range::Step' in line and ('forward_overflowing' in line or 'backward_overflowing' in line))
+                or (sl == 'Office' and 'iterator::Iterator' in line and "item 'zip'" in line)
+            ), line
+
+
 def extract_direct_slice(sl: str, src_root: Path, out_dir: Path, env: dict, *, release: bool = False) -> dict:
     package, stem, ns, starts, cuts = PLAN[sl]
     out_dir.mkdir(parents=True)
-    c_env = dict(env, CARGO_TARGET_DIR=str(out_dir / 'cargo'), CARGO_BUILD_JOBS='2')
+    c_env = dict(env, CARGO_BUILD_JOBS='2')
     cwd = src_root if package == 'root' else src_root / 'crates' / 'blincs-verify'
     llbc_path = out_dir / (stem + '.llbc')
     c_cmd = ['charon', 'cargo', '--sysroot', 'default', '--preset=aeneas', '--dest-file', str(llbc_path)]
@@ -337,7 +360,8 @@ def extract_direct_slice(sl: str, src_root: Path, out_dir: Path, env: dict, *, r
     ]
     log = out_dir / 'build.log'
     t0 = time.monotonic()
-    with log.open('w') as fp:
+    with log.open('w') as fp, tempfile.TemporaryDirectory(dir=out_dir, prefix='cargo-') as target:
+        c_env['CARGO_TARGET_DIR'] = target
         for cmd in (c_cmd, a_cmd):
             fp.write(' '.join(cmd) + '\n')
             fp.flush()
@@ -357,11 +381,7 @@ def extract_direct_slice(sl: str, src_root: Path, out_dir: Path, env: dict, *, r
             assert src.resolve().is_relative_to(src_root.resolve()) and src.read_bytes() == f['contents'].encode(), (name, llbc_path)
             inputs[name] = digest(src)
     assert str((cwd / 'src/lib.rs').relative_to(src_root)) in inputs
-    text = re.sub(r'\033\[[0-9;]*m', '', log.read_text())
-    warnings = [l for l in text.splitlines() if '[Warn' in l or l.lower().startswith('warning:')]
-    for l in warnings:
-        assert 'range::Step' in l and ('forward_overflowing' in l or 'backward_overflowing' in l), l
-    assert '[Error' not in text and 'partial file' not in text
+    check_log(sl, log)
     files = {p.name: digest(p) for p in sorted(out_dir.glob('*.lean'))}
     for n in ('Types.lean', 'Funs.lean'):
         assert n in files and not re.search(
@@ -377,7 +397,7 @@ def extract_lower_slice(sl: str, src_root: Path, consumer_dir: Path | None, core
     library_only = sl in CORE_SLICES
     stem = sl.lower()
     llbc_path = out_dir / (stem + '.llbc')
-    c_env = dict(env, CARGO_TARGET_DIR=str(out_dir / 'cargo'), CARGO_BUILD_JOBS='2')
+    c_env = dict(env, CARGO_BUILD_JOBS='2')
     if library_only:
         pkg = out_dir / 'crate'
         shutil.copytree(core_src, pkg)
@@ -411,7 +431,8 @@ def extract_lower_slice(sl: str, src_root: Path, consumer_dir: Path | None, core
     ]
     log = out_dir / 'build.log'
     t0 = time.monotonic()
-    with log.open('w') as fp:
+    with log.open('w') as fp, tempfile.TemporaryDirectory(dir=out_dir, prefix='cargo-') as target:
+        c_env['CARGO_TARGET_DIR'] = target
         for cmd in (c_cmd, a_cmd):
             fp.write(' '.join(cmd) + '\n')
             fp.flush()
@@ -429,11 +450,13 @@ def extract_lower_slice(sl: str, src_root: Path, consumer_dir: Path | None, core
             assert src.resolve().is_relative_to(pkg.resolve()) and src.read_bytes() == f['contents'].encode(), name
             inputs[name] = digest(src)
     assert 'src/lib.rs' in inputs
-    text = re.sub(r'\033\[[0-9;]*m', '', log.read_text())
-    assert '[Error' not in text
+    check_log(sl, log)
     files = {p.name: digest(p) for p in sorted(out_dir.glob('*.lean'))}
     for n in ('Types.lean', 'Funs.lean'):
-        assert n in files and not re.search(rb'\b(?:sorry|axiom|admit|unsafe|opaque|extern)\b', (out_dir / n).read_bytes()), sl
+        assert n in files and not re.search(
+            rb'\b(?:sorry|axiom|admit|unsafe|opaque|extern|forward_overflowing|backward_overflowing)\b',
+            (out_dir / n).read_bytes(),
+        ), sl
     return {'files': files, 'inputs': inputs, 'llbc': digest(llbc_path), 'seconds': round(time.monotonic() - t0, 2)}
 
 
@@ -468,21 +491,25 @@ def verify_const_tables(src_root: Path, work_dir: Path, env: dict) -> dict:
         assert len(vals) == dims[0]
         return b''.join(typed(x, dims[1:], bits) for x in vals)
 
-    def run_mode(mode: str, raw: bool) -> dict[str, bytes]:
-        folder = work_dir / ('consts_' + mode)
-        folder.mkdir(parents=True, exist_ok=True)
-        c_env = dict(env, CARGO_TARGET_DIR=str(folder / 'cargo'), CARGO_BUILD_JOBS='2')
+    def run_mode(mode: str, raw: bool, release: bool) -> dict[str, bytes]:
+        folder = (work_dir / 'release' if release else work_dir) / ('consts_' + mode)
+        folder.mkdir(parents=True)
         flags = [
             'charon', 'cargo', '--sysroot', 'default', '--preset=aeneas',
             '--no-dedup-serialized-ast', '--consts=' + mode, '--dest-file', str(folder / 'constants.llbc'),
         ]
         for name in plan:
             flags += ['--start-from', 'crate::coding::' + name]
-        sp.run(flags + ['--', '--locked', '--lib', '--target', TARGET], cwd=src_root, check=True, env=c_env, timeout=180, stdout=sp.DEVNULL, stderr=sp.PIPE)
+        flags += ['--', '--locked', '--lib', '--target', TARGET]
+        if release:
+            flags.append('--release')
+        with tempfile.TemporaryDirectory(dir=folder, prefix='cargo-') as target:
+            sp.run(flags, cwd=src_root, check=True, env=dict(env, CARGO_TARGET_DIR=target, CARGO_BUILD_JOBS='2'),
+                   timeout=180, stdout=sp.DEVNULL, stderr=sp.PIPE)
         root = json.loads((folder / 'constants.llbc').read_text())
         assert root['charon_version'] == '0.1.341' and root['has_errors'] is False
         d = root['translated']
-        check_profile(d, release=False)
+        check_profile(d, release=release)
         vals = {}
         for g in d['global_decls']:
             if not g or g['global_kind'] != 'NamedConst':
@@ -511,9 +538,10 @@ def verify_const_tables(src_root: Path, work_dir: Path, env: dict) -> dict:
         assert set(vals) == set(plan)
         return vals
 
-    v_vals = run_mode('values', False)
-    v_bytes = run_mode('bytes', True)
-    assert v_vals == v_bytes
+    v_vals = run_mode('values', False, False)
+    assert v_vals == run_mode('bytes', True, False)
+    assert v_vals == run_mode('values', False, True)
+    assert v_vals == run_mode('bytes', True, True)
     for i in range(4):
         s = '-- Charon --consts=values AND --consts=bytes. Little-endian integer pages.\nnamespace Source.Const\n'
         s += f'def rows{i} : Nat := 0x{v_vals["BINOM"][3072*i:3072*(i+1)][::-1].hex()}\n'
@@ -590,7 +618,13 @@ def check_dual(sl: str, dev: dict, release: dict, *, bodies: tuple[bytes, bytes]
     assert set(dev['files']) >= {'Types.lean', 'Funs.lean'} and dev['inputs'], sl
     assert dev['inputs'] == release['inputs'], f'{sl}: dev/release inputs differ'
     expected = dev['files'].copy()
-    if sl == 'QuickVerify':
+    if sl in release_profile.WRAPPING:
+        assert bodies is not None
+        d, r = bodies
+        assert sha(d) == expected['Funs.lean']
+        release_profile.audit(sl, d, r)
+        expected['Funs.lean'] = sha(r)
+    elif sl == 'QuickVerify':
         # Audit the only different line. This comparison is NOT a proof
         # input: each file is compiled verbatim after binding its namespace.
         assert bodies is not None
@@ -620,20 +654,25 @@ def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tup
             bound = bind_slice_bytes(sl, fn, (d / fn).read_bytes())
             expected = (proof_dir(sl) / fn).read_bytes()
             assert bound == expected, f'extracted {sl}/{fn} diverged from checked-in proof/{sl}/{fn}'
-        if sl in DUAL:
-            # Share Lean modules only on byte-identical raw translations.
-            rel = work_dir / 'release' / sl
-            if sl in PLAN:
-                other = extract_direct_slice(sl, src_root, rel, env, release=True)
-            else:
-                other = extract_lower_slice(sl, src_root, consumer_dir, core_src, rel, env, release=True)
-            if sl == 'QuickVerify':
-                raw = (rel / 'Funs.lean').read_bytes()
-                check_dual(sl, meta, other, bodies=((d / 'Funs.lean').read_bytes(), raw))
-                assert bind_slice_bytes(sl, 'Release.lean', raw) == (proof_dir(sl) / 'Release.lean').read_bytes()
-            else:
-                check_dual(sl, meta, other)
-            meta['release'] = other
+        # All signatures (including external templates) must match. Compile
+        # the real release Funs separately for every changed function body
+        # and the two byte-identical clients with new callee bindings.
+        rel = work_dir / 'release' / sl
+        if sl in PLAN:
+            other = extract_direct_slice(sl, src_root, rel, env, release=True)
+        else:
+            other = extract_lower_slice(sl, src_root, consumer_dir, core_src, rel, env, release=True)
+        raw = (rel / 'Funs.lean').read_bytes()
+        check_dual(sl, meta, other, bodies=((d / 'Funs.lean').read_bytes(), raw))
+        other['wrapping_sites'], other['wrapping_shifts'] = release_profile.inventory(raw)
+        other['functions_blake3'] = release_profile.blake3.hash(raw).hex()
+        if sl == 'QuickVerify':
+            assert bind_slice_bytes(sl, 'Release.lean', raw) == (proof_dir(sl) / 'Release.lean').read_bytes()
+        elif sl in release_profile.MODULES:
+            bound = release_profile.bind(sl, bind_slice_bytes(sl, 'Funs.lean', raw))
+            other['bound_sha256'] = release_profile.write(work_dir / 'generated', sl, bound)
+            other['bound_blake3'] = release_profile.blake3.hash(bound).hex()
+        meta['release'] = other
         return sl, d, meta
 
     heavy = tuple(sl for sl in ('Masks', 'Rapid', 'Lanes', 'Wave', 'Proofmasks', 'Office') if sl in ALL)
@@ -645,8 +684,8 @@ def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tup
             sl, d, meta = fut.result()
             slice_dirs[sl] = d
             slice_meta[sl] = meta
-            replay = 'separate' if sl == 'QuickVerify' else 'identical'
-            extra = f', {replay} release {meta["release"]["seconds"]}s' if 'release' in meta else ''
+            replay = 'separate' if sl in release_profile.MODULES or sl == 'QuickVerify' else 'identical'
+            extra = f', {replay} release {meta["release"]["seconds"]}s'
             print(f'[blincs-extract] PASS {sl} (dev {meta["seconds"]}s{extra})', flush=True)
     assert set(slice_meta) == set(ALL)
     assert {sl for sl, meta in slice_meta.items() if 'release' in meta} == set(DUAL)

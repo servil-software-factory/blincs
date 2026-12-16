@@ -27,12 +27,14 @@ VER = ROOT / 'tools' / 'verify'
 sys.path.insert(0, str(VER))
 import check
 import extract_lib
+import release_profile
 from run import fresh_dir, outside_repo
 
 CORE_SLICES = extract_lib.CORE_SLICES
 
 # (name, rel_rust_path, old_text, new_text, slice_name, expected_failing_module)
-CONTROLS: tuple[tuple[str, str, str, str, str, str], ...] = (
+Control = tuple[str, str, str, str, str, str]
+BASE_CONTROLS: tuple[Control, ...] = (
     (
         'params_wots_chain_dom_collision',
         'src/params.rs',
@@ -171,6 +173,72 @@ CONTROLS: tuple[tuple[str, str, str, str, str, str], ...] = (
     ),
 )
 
+# Modify *only* Cargo release and keep the checked dev side fixed. These
+# controls exercise the transfer proofs, not the positive translation pins.
+STANDALONE = 'crates/blincs-verify/src/lib.rs'
+RELEASE_CONTROLS: tuple[Control, ...] = (
+    ('mask_wrong_direction', STANDALONE,
+     'c.wrapping_mul(u64::from(fac)) >> tz', 'c.wrapping_mul(u64::from(fac)) << tz',
+     'Masks', 'ProfileMasks'),
+    ('forest_wrong_sibling', 'src/few_time.rs',
+     'let sib0 = target ^ 1;', 'let sib0 = target ^ 2;', 'Farms', 'ProfileForest'),
+    ('wrong_rank_window', 'src/coding.rs',
+     'let mut r2 = u32::try_from((hi >> 28)', 'let mut r2 = u32::try_from((hi >> 27)',
+     'Proofmasks', 'ProfileDigits'),
+    ('parent_count', 'src/one_time.rs',
+     'let n_parents = 1usize << (H_L2 - h);', 'let n_parents = 1usize >> (H_L2 - h);',
+     'Farms', 'ProfileTop'),
+    ('wrong_capture_cut', 'src/one_time.rs',
+     'let cut = usize::from(WOTS_STEPS - vc);', 'let cut = usize::from(WOTS_STEPS + vc);',
+     'Farms', 'ProfileTrees'),
+    ('binomial_second_bit', 'src/coding.rs',
+     '(u64::from(p1) << (X - 1))', '(u64::from(p1) << (X - 2))', 'Bin', 'ProfileBin'),
+    ('selector_overlap', STANDALONE,
+     '(w1 << 8)', '(w1 << 7)', 'Selector', 'ProfileSelector'),
+    ('standalone_wrong_stride', STANDALONE,
+     '1u64 << 14,', '1u64 << 13,', 'BlincsVerify', 'ProfileVerifier'),
+    ('keep_used_positions', STANDALONE,
+     'let keep = usize::from(((pm0 >> i) & 1) == 0);', 'let keep = usize::from(((pm0 >> i) & 1) == 1);',
+     'Active', 'ProfileActive'),
+    ('wave_skip_step', STANDALONE,
+     'sc.w_ctr[6 + s] = sc.w_ctr[15 + s] + 1;', 'sc.w_ctr[6 + s] = sc.w_ctr[15 + s] + 2;',
+     'Wave', 'ProfileWave'),
+    ('chain_overlap', 'src/params.rs',
+     '((layer as u64) << 44)', '((layer as u64) << 43)', 'Blincs', 'ProfileRoot'),
+    ('wrong_tree_shift', 'src/params.rs',
+     'let tree1 = tree0 >> H_L1;', 'let tree1 = tree0 << H_L1;', 'Host', 'ProfileHost'),
+    ('wrong_salt_domain', 'src/params.rs',
+     'DOM_KDF_SALT << 54', 'DOM_KDF_SALT << 53', 'Host', 'ProfileSigning'),
+    ('sign_challenge_as_salt', 'src/lib.rs',
+     'self.sign_once(r, x, &mut out);', 'self.sign_once(x, r, &mut out);', 'Host', 'ProfileSigning'),
+    ('heap_reversed_index', 'src/params.rs',
+     '(1usize << (H_L2 - h)) + u', '(1usize << (H_L2 - h)) - u', 'Cache', 'ProfileCache'),
+    ('host_chain_gap', 'src/one_time.rs',
+     'sc.w_ctr[11 + s] = chain_base | (u64::from(c_u8) << 2) | 3;',
+     'sc.w_ctr[11 + s] = chain_base | (u64::from(c_u8) << 3) | 3;', 'Rapid', 'ProfileRapid'),
+    ('undersized_scratch', 'src/one_time.rs',
+     'ctrs: vec![0u64; HOST_WOTS_TILE * 16]', 'ctrs: vec![0u64; HOST_WOTS_TILE * 15]',
+     'Storage', 'ProfileMemory'),
+    ('tile_misses_capture', 'src/one_time.rs',
+     'if vc == cut_match {', 'if vc != cut_match {', 'Lanes', 'ProfileLanes'),
+    ('wrong_digit_mask', 'src/coding.rs',
+     'let bit = usize::from(((pm0 >> i) & 1) != 0);', 'let bit = usize::from(((pm0 >> i) & 2) != 0);',
+     'Digits', 'ProfileDigits'),
+    ('repeat_first_seed_byte', 'src/lib.rs',
+     'Ok(Self::from_seed(&seed))', 'Ok(Self::from_seed(&[seed[0]; SEED_LEN]))', 'Issue', 'ProfileCarry'),
+    ('accept_key_prefix', 'src/lib.rs',
+     'let arr: &[u8; SIGNET_ID_LEN] = slice.try_into()?;', 'let arr: &[u8; SIGNET_ID_LEN] = slice[..48].try_into()?;',
+     'Intake', 'ProfileIntake'),
+    ('owner_tag_shift', 'src/self_test.rs',
+     'let running_tag: InitVal = (1u64 << 32)', 'let running_tag: InitVal = (1u64 << 31)',
+     'Startup', 'ProfileStartup'),
+    ('third_chunk_on_two_chunk_path', 'src/throughput.rs',
+     'if input.len() <= 2 * CHUNK_LEN {\n            let _ = crate::platform::Platform::detect();',
+     'if input.len() <= 3 * CHUNK_LEN {\n            let _ = crate::platform::Platform::detect();',
+     'Office', 'ProfileOffice'),
+)
+CONTROLS = BASE_CONTROLS + RELEASE_CONTROLS
+
 # Same positive diagnostic policy as BLAKE3 tools/verify/api/control_result.py.
 # A linter message can accompany a failed proof but is never enough by itself.
 _LOCATION = re.compile(r'^(.+\.lean):\d+:\d+: error(?:\([^)]*\))?: (.*)$')
@@ -208,6 +276,51 @@ def proof_error(rc: int, output: str, module: str) -> str | None:
     return found
 
 
+# Pin the operands of the disagreement, not file positions or generated
+# binder names. A diagnostic about another subgoal is not evidence.
+GOALS = {
+    'mask_wrong_direction': ('>>> tz)', 'wrapping_shl (UScalar.cast UScalarTy.U32 tz)'),
+    'forest_wrong_sibling': ('^^^ 1#usize', '^^^ 2#usize'),
+    'wrong_rank_window': ('27#i32 = 28#i32',),
+    'parent_count': ('1#usize <<< Usize.wrapping_sub 14#usize', 'Usize.wrapping_shr 1#usize'),
+    'wrong_capture_cut': ('4#u8 - ', 'U8.wrapping_add 4#u8'),
+    'binomial_second_bit': ('<<< x.wrapping_sub 1#usize', 'wrapping_shl', 'x.wrapping_sub 2#usize'),
+    'selector_overlap': ('<<< 8#i32', 'wrapping_shl', 'IScalar.hcast UScalarTy.U32 7#i32'),
+    'standalone_wrong_stride': ('1#u64 <<< 14#i32', 'U64.wrapping_shl 1#u64', 'UScalarTy.U32 13#i32'),
+    'keep_used_positions': ('FromUsizeBool.from', '= 0#u64', '= 1#u64'),
+    'wave_skip_step': ('+ 1#u64', 'wrapping_add 2#u64'),
+    'chain_overlap': ('<<< 44#i32', 'U64.wrapping_shl', 'IScalar.hcast UScalarTy.U32 43#i32'),
+    'wrong_tree_shift': ('>>> 8#usize', 'U32.wrapping_shl', 'UScalar.cast UScalarTy.U32 8#usize'),
+    'wrong_salt_domain': ('3#u64 <<< 54#i32', 'U64.wrapping_shl 3#u64', 'UScalarTy.U32 53#i32'),
+    'sign_challenge_as_salt': ('release.Signet.sign_once s x r', 'r x (Array.repeat 6656#usize',
+                               'release.one_time.verify_core'),
+    'heap_reversed_index': ('+ u)', 'Usize.wrapping_sub', ' u))'),
+    'host_chain_gap': ('<<< 2#i32', 'wrapping_shl', 'IScalar.hcast UScalarTy.U32 3#i32'),
+    'undersized_scratch': ('wrapping_mul 256#usize 16#usize', 'wrapping_mul 256#usize 15#usize'),
+    'tile_misses_capture': ('Slice.copy_from_slice', 'index_mut_back s2))) (ok (ControlFlow.cont'),
+    'wrong_digit_mask': ('&&& 1#u64', '&&& 2#u64'),
+    'repeat_first_seed_byte': ('Array.index_usize x 0#usize', 'boot e q (Array.repeat 64#usize i)', 'boot e q x'),
+    'accept_key_prefix': ('k { «end» := 48#usize }', 'try_from 48#usize s', 'try_from 48#usize k'),
+    'owner_tag_shift': ('U64.wrapping_shl 1#u64', 'UScalarTy.U32 31#i32', 'ok 4294967296#u64'),
+    'third_chunk_on_two_chunk_path': ('Usize.wrapping_mul 3#usize release.CHUNK_LEN', '2#usize * CHUNK_LEN',
+                                      'hash_two_chunks_unrolled'),
+}
+
+
+def require_goal(name: str, line: str, output: str) -> None:
+    """One proof error, with the disagreement in the first failed goal
+    (or the expected type of that goal), not anywhere in the context.
+    """
+    errors = [s for s in output.splitlines() if (loc := _LOCATION.match(s)) and loc[2] not in _SECONDARY]
+    assert errors == [line], f'{name}: unexpected additional diagnostics: {errors}'
+    detail = output.split(line, 1)[1]
+    first = re.split(r"(?m)^(?:.+\.lean:\d+:\d+: error|'.+' (?:depends|does not depend))", detail, maxsplit=1)[0]
+    marker = 'but is expected to have type' if line.endswith('Type mismatch') else '⊢'
+    goal = first.partition(marker)[2].partition('\n\n')[0]
+    text = ' '.join(goal.split())
+    assert all(part in text for part in GOALS[name]), f'{name}: wrong failed goal: {text[:1200]}'
+
+
 def copy_workspace(dst: Path) -> None:
     dst.mkdir(parents=True)
     for name in ('Cargo.toml', 'Cargo.lock', 'src', 'crates'):
@@ -218,17 +331,25 @@ def copy_workspace(dst: Path) -> None:
             shutil.copy2(src, dst / name)
 
 
+def control_profile(sl: str, target: str) -> str:
+    if target.startswith('Profile'):
+        assert sl in release_profile.MODULES, (sl, target)
+        return 'release'
+    if sl == 'QuickVerify':
+        return 'dev+release'
+    return 'release' if sl in extract_lib.GATES else 'dev'
+
+
 def cone_to_target(slice_name: str, target_mod: str) -> list[tuple[str, str, str]]:
     """Minimal ordered list of Lean modules from `slice_name` to `target_mod`."""
     all_tasks = check.tasks()
     by_mod = {m: (b, d, m) for b, d, m in all_tasks}
     assert target_mod in by_mod, f'unknown target module {target_mod}'
 
-    # Transitive imports of each module
+    # Direct imports, including those checked against the generated modules.
     imp_cache: dict[str, set[str]] = {}
     for _, d, m in all_tasks:
-        src = VER / d / (m + '.lean')
-        imps = {n.replace('.', '/') for n in check.IMPORT_RE.findall(src.read_text())}
+        imps = {n.replace('.', '/') for n in check.imports(d, m)}
         imp_cache[m] = imps & by_mod.keys()
 
     # Ancestors of target_mod
@@ -241,8 +362,15 @@ def cone_to_target(slice_name: str, target_mod: str) -> list[tuple[str, str, str
         anc.add(cur)
         stack.extend(imp_cache[cur])
 
-    # Descendants of slice_name/{Types,Funs} inside anc
-    dirty: set[str] = {f'{slice_name}/Types', f'{slice_name}/Funs'}
+    # The dev types and functions are the clean reference in a profile
+    # control. Force the changed function itself to be a target ancestor.
+    if target_mod.startswith('Profile'):
+        dirty = {'Rel/' + slice_name}
+    else:
+        dirty = {f'{slice_name}/Types', f'{slice_name}/Funs'}
+        if slice_name == 'QuickVerify':
+            dirty.add('QuickVerify/Release')
+    assert dirty <= anc, (target_mod, dirty - anc)
     changed = True
     while changed:
         changed = False
@@ -252,8 +380,6 @@ def cone_to_target(slice_name: str, target_mod: str) -> list[tuple[str, str, str
                 changed = True
 
     assert target_mod in dirty, f'{target_mod} does not depend on {slice_name}'
-    if slice_name == 'QuickVerify':
-        assert {'QuickVerify/Funs', 'QuickVerify/Release'} <= dirty & anc
     return [t for t in all_tasks if t[2] in dirty]
 
 
@@ -269,8 +395,33 @@ def seed_siblings(cone: list[tuple[str, str, str]], lean_build: Path, overlay_ob
                     shutil.copy2(f, overlay_obj / sub / f.name)
 
 
+def body(src: bytes) -> list[bytes]:
+    # Ignore doc locations and formatting, not changes to expressions.
+    return re.sub(rb'/-.*?-/', b'', src, flags=re.S).split()
+
+
+def bind_release_control(sl: str, build: Path, sdir: Path, overlay: Path) -> str:
+    """Do not use pin rejection as evidence. Compile the new body against
+    exactly the same types, external templates, binders and release callees.
+    """
+    clean = build.parent / 'release' / sl
+    def signatures(folder):
+        return {p.name: check.digest(p) for p in folder.glob('*.lean') if p.name != 'Funs.lean'}
+    sig = signatures(clean)
+    assert 'Types.lean' in sig and signatures(sdir) == sig, f'{sl}: changed signature or template'
+    raw = (sdir / 'Funs.lean').read_bytes()
+    before = (clean / 'Funs.lean').read_bytes()
+    assert body(raw) != body(before), f'{sl}: unchanged raw functions'
+    assert release_profile.inventory(raw) == release_profile.inventory(before), f'{sl}: unexpected arithmetic inventory'
+    bound = release_profile.bind(sl, extract_lib.bind_slice_bytes(sl, 'Funs.lean', raw))
+    original = (build.parent / check.GENERATED / 'Rel' / (sl + '.lean')).read_bytes()
+    assert body(bound) != body(original), f'{sl}: unchanged release functions'
+    assert not check.BAD_RE.search(bound.decode()), sl
+    return release_profile.write(overlay, sl, bound)
+
+
 def run_control(
-    ctrl: tuple[str, str, str, str, str, str],
+    ctrl: Control,
     lean_build: Path,
     work_root: Path,
     env: dict,
@@ -297,13 +448,12 @@ def run_control(
 
     # 1. Re-extract ONLY the mutated slice with Charon + Aeneas
     sdir = cdir / 'slice'
-    release = sl in extract_lib.DUAL
-    profile = 'release' if release else 'dev'
+    profile = control_profile(sl, expected_mod)
+    release = profile == 'release'
     sources = {fn: sdir / fn for fn in ('Types.lean', 'Funs.lean')}
     if sl == 'QuickVerify':
         # Plant the same fault in BOTH profiles. Equality of the two
         # replies must survive; the dispatch specification must not.
-        profile = 'dev+release'
         dev = extract_lib.extract_direct_slice(sl, csrc, sdir, env)
         rel = extract_lib.extract_direct_slice(sl, csrc, cdir / 'release', env, release=True)
         sources['Release.lean'] = cdir / 'release/Funs.lean'
@@ -320,24 +470,24 @@ def run_control(
     # 2. Apply exact audited binding transform & verify the mutation reached Lean
     overlay_src = cdir / 'overlay_src'
     overlay_obj = cdir / 'overlay_obj'
-    (overlay_src / sl).mkdir(parents=True)
-    overlay_obj.mkdir(parents=True)
-
-    def body(src: bytes) -> bytes:
-        # A line-number change in a doc comment is not a mutation.
-        return re.sub(rb'/-.*?-/', b'', src, flags=re.S)
-
-    for fn, src in sources.items():
-        bound = extract_lib.bind_slice_bytes(sl, fn, src.read_bytes())
-        orig = (extract_lib.proof_dir(sl) / fn).read_bytes()
-        if fn in ('Funs.lean', 'Release.lean'):
-            assert body(bound) != body(orig), f'{name}: mutation did not change {sl} functions'
-        (overlay_src / sl / fn).write_bytes(bound)
+    overlay_obj.mkdir()
+    if expected_mod.startswith('Profile'):
+        assert release and ctrl in RELEASE_CONTROLS
+        dirty = {'Rel/' + sl: bind_release_control(sl, lean_build, sdir, overlay_src)}
+    else:
+        (overlay_src / sl).mkdir(parents=True)
+        dirty = {}
+        for fn, src in sources.items():
+            bound = extract_lib.bind_slice_bytes(sl, fn, src.read_bytes())
+            orig = (extract_lib.proof_dir(sl) / fn).read_bytes()
+            if fn in ('Funs.lean', 'Release.lean'):
+                assert body(bound) != body(orig), f'{name}: mutation did not change {sl} functions'
+            (overlay_src / sl / fn).write_bytes(bound)
+            dirty[sl + '/' + Path(fn).stem] = extract_lib.sha(bound)
 
     # 3. Recompile ONLY the minimal dependency cone from `sl` -> `expected_mod`
     cone = cone_to_target(sl, expected_mod)
-    dirty = {sl + '/' + Path(fn).stem for fn in sources}
-    assert dirty <= {mod for _, _, mod in cone} and cone[-1][2] == expected_mod
+    assert dirty.keys() <= {mod for _, _, mod in cone} and cone[-1][2] == expected_mod
     seed_siblings(cone, lean_build, overlay_obj)
     libs = [overlay_obj, lean_build / 'core', lean_build / 'lean', lean_build / 'mine', aeb / '.lake/build/lib/lean']
     for pkg in sorted((aeb / '.lake/packages').iterdir()):
@@ -351,8 +501,9 @@ def run_control(
     for _, subdir, mod in cone:
         if mod in dirty:
             root_dir = overlay_src
+            assert check.digest(root_dir / (mod + '.lean')) == dirty[mod]
         else:
-            root_dir = VER / subdir
+            root_dir = (lean_build.parent if subdir == check.GENERATED else VER) / subdir
         obj = overlay_obj / (mod + '.olean')
         obj.parent.mkdir(parents=True, exist_ok=True)
         log = cdir / (mod.replace('/', '.') + '.log')
@@ -371,12 +522,35 @@ def run_control(
             evidence = proof_error(p.returncode, p.stdout, mod)
             if not evidence or obj.exists():
                 raise AssertionError(f'{name}: expected proof error in {mod}, rc={p.returncode}; see {log}\n{p.stdout[:1200]}')
+            if ctrl in RELEASE_CONTROLS:
+                require_goal(name, evidence, p.stdout)
+            with (work_root / (name + '.log')).open('x') as f:
+                f.write(p.stdout)
             elapsed = round(time.monotonic() - t0, 2)
             print(f'[blincs-control] PASS {name} ({sl}/{profile}) -> {evidence} ({elapsed}s)', flush=True)
             return {'name': name, 'slice': sl, 'profile': profile, 'rejected_in': mod,
-                    'diagnostic': evidence, 'cone_len': len(cone), 'seconds': elapsed}
+                    'diagnostic': evidence, 'cone_len': len(cone), 'bound_sha256': dirty, 'seconds': elapsed}
 
     raise AssertionError(f'{name}: unreachable')
+
+
+def verify_generated(work: Path, sl: str, pair: dict) -> None:
+    """Recheck the retained clean comparison inputs, not just their names."""
+    dev = work / 'slices' / sl
+    release = work / 'release' / sl
+    for path, receipt in ((dev, pair), (release, pair['release'])):
+        assert {p.name: check.digest(p) for p in path.glob('*.lean')} == receipt['files'], path
+    d = (dev / 'Funs.lean').read_bytes()
+    r = (release / 'Funs.lean').read_bytes()
+    receipt = pair['release']
+    extract_lib.check_dual(sl, pair, receipt, bodies=(d, r))
+    assert release_profile.inventory(r) == (receipt['wrapping_sites'], receipt['wrapping_shifts']), sl
+    assert release_profile.blake3.hash(r).hex() == receipt['functions_blake3'], sl
+    if sl in release_profile.MODULES:
+        bound = release_profile.bind(sl, extract_lib.bind_slice_bytes(sl, 'Funs.lean', r))
+        assert extract_lib.sha(bound) == receipt['bound_sha256'], sl
+        assert release_profile.blake3.hash(bound).hex() == receipt['bound_blake3'], sl
+        assert bound == (work / check.GENERATED / 'Rel' / (sl + '.lean')).read_bytes(), sl
 
 
 def baseline(lean_build: Path) -> str:
@@ -386,6 +560,12 @@ def baseline(lean_build: Path) -> str:
     assert set(info['kernel']['checkers']) == {'leanchecker', 'leanchecker-paranoid'}
     assert set(info['extract']['slices']) == set(extract_lib.ALL)
     assert info['input_sha256'] == check.input_sha256(), 'baseline out of date; rerun check.py'
+    assert info['kernel']['export_sha256'] == check.digest(lean_build.parent / 'kernel/proof.ndjson')
+    assert info['kernel']['roots'] == len(check.ROOTS)
+    assert info['kernel']['release_chain_verified'] == len(check.RELEASE_CHAIN)
+    assert info['kernel']['release_code_paths'] == {k: len(v) for k, v in check.EXECUTIONS.items()}
+    for sl in extract_lib.DUAL:
+        verify_generated(lean_build.parent, sl, info['extract']['slices'][sl])
     return info['input_sha256']
 
 
@@ -393,6 +573,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('lean_build', type=Path)
     parser.add_argument('out_dir', type=Path, nargs='?')
+    parser.add_argument('--compact', action='store_true', help='keep diagnostics, not successful control workspaces')
     parser.add_argument('--jobs', type=int, default=min(4, max(1, (os.cpu_count() or 2) // 2)))
     args = parser.parse_args()
     if args.jobs < 1:
@@ -401,6 +582,7 @@ def main():
     work_root = fresh_dir(args.out_dir, 'blincs-controls-')
     print(f'[blincs-controls] artifacts: {work_root}', flush=True)
     inputs = baseline(lean_build)
+    driver = check.digest(Path(__file__))
     aeb = Path(os.environ['AEB']).resolve()
     leanbin = Path(os.environ['LEANBIN']).resolve()
     env = dict(os.environ)
@@ -415,12 +597,17 @@ def main():
             while len(pending) < args.jobs and (c := next(queue, None)) is not None:
                 pending.add(pool.submit(run_control, c, lean_build, work_root, env, aeb, leanbin))
             done, pending = wait(pending, return_when=FIRST_COMPLETED)
-            results.extend(f.result() for f in done)
+            for task in done:
+                result = task.result()
+                results.append(result)
+                if args.compact:
+                    shutil.rmtree(work_root / result['name'])
     results.sort(key=lambda r: [c[0] for c in CONTROLS].index(r['name']))
     assert [r['name'] for r in results] == [c[0] for c in CONTROLS]
-    assert inputs == check.input_sha256(), 'baseline inputs changed during controls'
+    assert inputs == baseline(lean_build), 'baseline inputs changed during controls'
+    assert driver == check.digest(Path(__file__)), 'controls changed during run'
     summary = {'total': len(results), 'seconds': round(time.monotonic() - t0, 2),
-               'input_sha256': inputs, 'controls': results}
+               'input_sha256': inputs, 'driver_sha256': driver, 'controls': results}
     (work_root / 'controls_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(f'[blincs-controls] PASS: {len(results)}/{len(CONTROLS)} planted faults rejected cleanly in {summary["seconds"]}s')
 

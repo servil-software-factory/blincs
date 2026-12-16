@@ -2,6 +2,9 @@ import Bindings
 import AdapterLaws
 import SafeRelease
 import ShortComplete
+import ProfileGame
+import ProfileChecks
+import ProfileOffline
 
 /- One import must close over the complete signer and both verifiers. These
    names and the allowed axiom set are checked again outside Lean. -/
@@ -125,6 +128,42 @@ import ShortComplete
 #print axioms Source.SingleBlock.same_block
 #print axioms Source.SingleBlock.candidate
 #print axioms Source.SingleBlock.roundtrip
+#print axioms Source.Profile.Keeps.unsigned_count
+#print axioms Source.Profile.Keeps.signed_count
+#print axioms Source.Profile.Keeps.iterate
+#print axioms Source.Profile.Root.pair_host
+#print axioms Source.Profile.Root.pair_standalone
+#print axioms Source.Profile.Standalone.decision
+#print axioms Source.Profile.Host.decision
+#print axioms Source.Profile.Intake.agreement
+#print axioms Source.Profile.Signing.hardened
+#print axioms Source.Profile.Memory.start
+#print axioms Source.Profile.Top.build
+#print axioms Source.Profile.Forest.sign
+#print axioms Source.Profile.Trees.sign
+#print axioms Source.Profile.Work.project_make
+#print axioms Source.Profile.Work.project_forest
+#print axioms Source.Profile.Work.project_trees
+#print axioms Source.Profile.Carry.erase_boot
+#print axioms Source.Profile.Carry.erase_generate
+#print axioms Source.Profile.Carry.erase_step
+#print axioms Source.Profile.Carry.erase_imprint
+#print axioms Source.Profile.Office.same
+#print axioms Source.Profile.Startup.observed
+#print axioms Source.Profile.End.generate_error
+#print axioms Source.Profile.End.exchange
+#print axioms Source.Profile.Trial.transcript
+#print axioms Source.Profile.Game.same_event
+#print axioms Source.Profile.Game.mu_euf
+#print axioms Source.Profile.Game.deployment
+#print axioms Source.Profile.Checks.framing
+#print axioms Source.Profile.Checks.lengths
+#print axioms Source.Profile.Checks.checked
+#print axioms Source.Profile.Offline.signing
+#print axioms Source.Profile.Offline.verification
+#print axioms Source.Profile.Offline.unavailable
+#print axioms Source.Profile.Offline.candidate
+#print axioms Source.Profile.Offline.roundtrip
 #print axioms Source.Hardware.Encoding.le_bytes
 #print axioms Source.Hardware.Encoding.parent
 #print axioms Source.Hardware.Values.message

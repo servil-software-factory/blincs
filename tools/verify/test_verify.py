@@ -1,4 +1,5 @@
 """Completeness & pinning unit tests for BLINCS's Lean 4 verification suite."""
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ sys.path.insert(0, str(VER))
 import check
 import controls
 import extract_lib
+import release_profile
 import run
 
 
@@ -37,20 +39,51 @@ class TestBlincsVerify(unittest.TestCase):
 
     def test_module_dag_and_static_hygiene(self):
         job_list = check.tasks()
-        self.assertEqual(len(job_list), 286)
+        self.assertEqual(len(job_list), 345)
         check.static_hygiene(job_list)
-        built = {VER / d / (m + '.lean') for _, d, m in job_list}
+        generated = {m for _, d, m in job_list if d == check.GENERATED}
+        self.assertEqual(generated, {'Rel/' + sl for sl in release_profile.MODULES})
+        self.assertEqual(len(generated), 19)
+        self.assertEqual(len(release_profile.CALLBACKS), 11)
+        self.assertEqual({p.stem for p in (VER / 'proof/Rebind').glob('*.lean')}, release_profile.CALLBACKS)
+        self.assertEqual(set(release_profile.MODULES), set(release_profile.WRAPPING) | {'Intake', 'Issue'})
+        self.assertEqual({m for _, _, m in job_list if m.startswith('Rel/')}, generated)
+        order = [m for _, _, m in job_list]
+        for m in generated:
+            for name in check.imports(check.GENERATED, m):
+                if name != 'Aeneas':
+                    self.assertLess(order.index(name.replace('.', '/')), order.index(m))
+        built = {VER / d / (m + '.lean') for _, d, m in job_list if d != check.GENERATED}
         for d in ('proof', 'base', 'compat'):
             self.assertFalse(set((VER / d).rglob('*.lean')) - built)
         slices = {p.parent.name for p in built if p.name == 'Funs.lean'}
         self.assertEqual(slices, set(extract_lib.ALL))
         self.assertEqual(len(slices), 25)
-        self.assertEqual(set(extract_lib.DUAL), {'Intake', 'Barrier', 'Harden', 'ShortHost', 'QuickVerify', 'Blockgate'})
+        self.assertEqual(extract_lib.DUAL, extract_lib.ALL)
+        self.assertEqual(set(extract_lib.GATES), {'Intake', 'Barrier', 'Harden', 'ShortHost', 'QuickVerify', 'Blockgate'})
+        self.assertEqual(slices - set(release_profile.MODULES), {'QuickVerify', 'Barrier', 'Harden', 'ShortHost', 'Blockgate', 'Compare'})
         self.assertEqual({p.parent.name for p in built if p.name == 'Release.lean'}, {'QuickVerify'})
         self.assertEqual(set(extract_lib.BIND_PLAN) | extract_lib.BASIC, slices)
         self.assertEqual(len(check.REQUIRED_CHAIN), 36)
-        self.assertEqual(len(check.ROOTS), 42)
-        self.assertEqual(sum(map(len, check.SAFETY_CHAINS.values())), 78)
+        self.assertEqual(len(check.RELEASE_CHAIN), 69)
+        self.assertEqual(len(check.ROOTS), 78)
+        self.assertEqual(sum(map(len, check.SAFETY_CHAINS.values())), 153)
+        self.assertEqual(sum(map(len, check.EXECUTIONS.values())), 70)
+        dev = check.dev_bodies()
+        self.assertEqual(len(dev), 653)
+        self.assertIn('rust_farms.one_time.sign_hypertree_host', dev)
+        self.assertIn('blincs_verify.SignetId.verify', dev)
+        self.assertIn('rust_host.Signet.sign_once', dev)
+        for root, calls in check.EXECUTIONS.items():
+            self.assertNotIn(root, calls)
+            self.assertEqual(len(calls), len(set(calls)))
+            self.assertFalse(set(calls) & dev)
+            self.assertTrue(any('.release.' in c for c in calls))
+        self.assertTrue({'Source.Profile.Game.fresh', 'Source.Profile.Office.linked',
+                         'Source.Profile.Startup.boot'} <= check.EXECUTIONS.keys())
+        self.assertIn('rust_farms.release.one_time.sign_hypertree_host', check.RELEASE_CHAIN)
+        self.assertIn('Blincs.Game.euf_bound', check.RELEASE_CHAIN)
+        self.assertIn('Source.Profile.Keeps.iterate', check.RELEASE_CHAIN)
         self.assertIn('rust_quick.release.SignetId.verify', check.SAFETY_CHAINS['Source.SingleBlock.roundtrip'])
         self.assertIn('Source.SliceCalls.derive', check.SAFETY_CHAINS['Source.SingleBlock.roundtrip'])
         for root in check.ROOTS:
@@ -70,6 +103,45 @@ class TestBlincsVerify(unittest.TestCase):
         self.assertIn(f'{sum(map(len, check.SAFETY_CHAINS.values()))} additional safety paths', readme)
         self.assertIn(f'{len(extract_lib.ALL)} dev slices', readme)
         self.assertIn(f'{len(extract_lib.DUAL)} release repeats', readme)
+        self.assertIn(f'{len(check.RELEASE_CHAIN)} release paths', readme)
+        self.assertIn(f'{sum(map(len, check.EXECUTIONS.values()))} execution paths', readme)
+        self.assertIn(f'{len(controls.RELEASE_CONTROLS)} release-only', readme)
+        self.assertIn(f'{len(check.dev_bodies())} dev', readme)
+        self.assertIn(f'{check.MODULES} Lean modules', ci)
+        self.assertIn(f'{n} planted Rust faults', (ROOT / 'QUALITY.md').read_text())
+
+    def test_execution_edges_are_not_proof_edges(self):
+        # Synthetic name/expression graph for the path auditor only. A proof
+        # of simulation must use dev; an executable root must not call it.
+        roots = ['Source.Hardware.deployment', 'Source.Profile.Game.deployment']
+        names = [*sorted(check.ALLOWED), *roots, 'release', 'dev', 'simulation', 'entry']
+        ids = {n: i for i, n in enumerate(names, 1)}
+        rows = [{'meta': {'lean': {'version': '4.36.0', 'githash': check.LEAN}, 'format': {'version': '3.1.0'}}}]
+        rows.extend({'in': i, 'str': {'pre': 0, 'str': n}} for n, i in ids.items())
+        rows.append({'ie': 0, 'sort': {}})
+        for i, n in enumerate(('release', 'dev', 'simulation'), 1):
+            rows.append({'ie': i, 'const': {'name': ids[n]}})
+        rows.extend([{'ie': 4, 'app': {'fn': 1, 'arg': 2}}, {'ie': 5, 'app': {'fn': 1, 'arg': 3}}])
+        for n in check.ALLOWED:
+            rows.append({'axiom': {'name': ids[n], 'type': 0}})
+        for n in (*roots, 'simulation'):
+            rows.append({'thm': {'name': ids[n], 'type': 0, 'value': 4}})
+        for n in ('release', 'dev'):
+            rows.append({'def': {'name': ids[n], 'type': 0, 'value': 0}})
+        with tempfile.TemporaryDirectory() as temp, patch.multiple(
+            check, ROOTS=roots, REQUIRED_CHAIN=('dev',), RELEASE_CHAIN=('release', 'dev'), SAFETY_CHAINS={},
+            EXECUTIONS={'entry': ('release',)}, dev_bodies=lambda: {'dev'},
+        ):
+            path = Path(temp) / 'graph.ndjson'
+            def visit(value):
+                entry = {'def': {'name': ids['entry'], 'type': 0, 'value': value}}
+                path.write_text(''.join(json.dumps(row) + '\n' for row in (*rows, entry)))
+                return check.inspect_export(path)
+            self.assertEqual(visit(5)['release_code_paths'], {'entry': 1})
+            with self.assertRaisesRegex(AssertionError, 'unexpected dev functions'):
+                visit(4)
+            with self.assertRaisesRegex(AssertionError, 'missing dependency'):
+                visit(3)  # release reachable only through a theorem
 
     def test_profiles_check_target_and_flags(self):
         target = {'key': extract_lib.TARGET,
@@ -92,7 +164,7 @@ class TestBlincsVerify(unittest.TestCase):
         files = {'Funs.lean': 'a', 'Types.lean': 'b', 'FunsExternal_Template.lean': 'c'}
         dev = {'files': files, 'inputs': {'src/lib.rs': 'd'}, 'llbc': 'dev'}
         rel = dev | {'llbc': 'release'}
-        for sl in set(extract_lib.DUAL) - {'QuickVerify'}:
+        for sl in set(extract_lib.DUAL) - release_profile.WRAPPING.keys() - {'QuickVerify'}:
             extract_lib.check_dual(sl, dev, rel)
             for key in ('files', 'inputs'):
                 for k in dev[key]:
@@ -100,6 +172,117 @@ class TestBlincsVerify(unittest.TestCase):
                         extract_lib.check_dual(sl, dev, rel | {key: dev[key] | {k: 'changed'}})
         with self.assertRaises(AssertionError):
             extract_lib.check_dual('Harden', dev | {'files': {}}, rel | {'files': {}})
+
+    def test_wrapping_inventory_and_pin(self):
+        pins = release_profile.WRAPPING
+        self.assertEqual(len(pins), 17)
+        self.assertEqual(sum(ops for _, _, ops, _ in pins.values()), 497)
+        self.assertEqual(sum(shifts for _, _, _, shifts in pins.values()), 199)
+        for sha, b3, ops, shifts in pins.values():
+            self.assertRegex(sha, '^[0-9a-f]{64}$')
+            self.assertRegex(b3, '^[0-9a-f]{64}$')
+            self.assertNotEqual(sha, b3)
+            self.assertTrue(0 <= shifts <= ops)
+        d = b'checked'
+        r = b'lift (Std.U32.wrapping_shl mask n)'
+        dev = {'inputs': {'src/lib.rs': 'rust'}, 'files': {
+            'Types.lean': 'a', 'Funs.lean': extract_lib.sha(d), 'FunsExternal_Template.lean': 'b'}}
+        def candidate(raw):
+            return dev | {'files': dev['files'] | {'Funs.lean': extract_lib.sha(raw)}}
+        sha, b3 = extract_lib.sha(r), release_profile.blake3.hash(r).hex()
+        with patch.dict(pins, {'Selector': (sha, b3, 1, 1)}):
+            extract_lib.check_dual('Selector', dev, candidate(r), bodies=(d, r))
+            for raw in (r.replace(b'n)', b'm)'), r.replace(b'shl', b'shr'), d):
+                with self.assertRaisesRegex(AssertionError, 'unreviewed'):
+                    extract_lib.check_dual('Selector', dev, candidate(raw), bodies=(d, raw))
+            for field in dev['files']:
+                bad = candidate(r)
+                bad['files'][field] = 'other'
+                with self.assertRaises(AssertionError):
+                    extract_lib.check_dual('Selector', dev, bad, bodies=(d, r))
+            with self.assertRaises(AssertionError):
+                extract_lib.check_dual('Selector', dev, candidate(r))
+            with self.assertRaises(AssertionError):
+                release_profile.audit('Selector', r, r)
+            for pin in ((sha, b3, 0, 1), (sha, b3, 1, 0), (sha, b3, 2, 1), (sha, 'other', 1, 1), ('other', b3, 1, 1)):
+                pins['Selector'] = pin
+                with self.assertRaises(AssertionError):
+                    release_profile.audit('Selector', d, r)
+            with self.assertRaisesRegex(AssertionError, 'unexpected wrapping'):
+                release_profile.inventory(b'Std.U64.wrapping_new')
+
+    def test_only_shift_counts_get_converted(self):
+        raw = (b'lift (Std.U64.wrapping_shl 1#u64 54#i32)\n'
+               b'lift (Std.Usize.wrapping_shr x i)\n'
+               b'lift (Std.U32.wrapping_shr x 8#usize)\n'
+               b'lift (Std.Usize.wrapping_add t 1#usize)')
+        adjusted = release_profile.counts(raw)
+        self.assertEqual(adjusted, b'lift (Std.U64.wrapping_shl 1#u64 (IScalar.hcast .U32 54#i32))\n'
+                         b'lift (Std.Usize.wrapping_shr x (UScalar.cast .U32 i))\n'
+                         b'lift (Std.U32.wrapping_shr x (UScalar.cast .U32 8#usize))\n'
+                         b'lift (Std.Usize.wrapping_add t 1#usize)')
+        for bad in (adjusted, raw.replace(b'8#usize', b'(inc i)'), raw.replace(b' x i)', b' (f x) i)')):
+            with self.assertRaisesRegex(AssertionError, 'shift arguments'):
+                release_profile.counts(bad)
+
+    def test_scope_release_and_import_correct_callee(self):
+        raw = (b'module\npublic import Aeneas\npublic import Active.Types\npublic import Active.FunsExternal\n'
+               b'@[expose] public section\nnamespace rust_active\ndef a := b\nend rust_active\n')
+        scoped = release_profile.bind('Active', raw)
+        self.assertEqual(scoped, raw.replace(b'rust_active', b'rust_active.release').replace(
+            b'@[expose]', b'public import Rebind.Active\n@[expose]'))
+        for bad in (scoped, raw.replace(b'Active.Types', b'Active.Funs'), raw + raw):
+            with self.assertRaises((AssertionError, ValueError)):
+                release_profile.bind('Active', bad)
+
+    def test_clean_generated_receipt_and_release_overlay(self):
+        raw = (b'module\npublic import Aeneas\npublic import Selector.Types\npublic import Selector.FunsExternal\n'
+               b'@[expose] public section\nnamespace selector\n/- line 1 -/\n'
+               b'def a := lift (Std.U32.wrapping_shr x n)\nend selector\n')
+        bound = release_profile.bind('Selector', raw)
+        with tempfile.TemporaryDirectory() as temp, patch.dict(release_profile.WRAPPING, {
+            'Selector': (extract_lib.sha(raw), release_profile.blake3.hash(raw).hex(), 1, 1),
+        }):
+            work = Path(temp)
+            build = work / 'lean_build'
+            release = work / 'release/Selector'
+            def write(folder, body):
+                folder.mkdir(parents=True)
+                (folder / 'Funs.lean').write_bytes(body)
+                (folder / 'Types.lean').write_bytes(b'types')
+                (folder / 'FunsExternal_Template.lean').write_bytes(b'external')
+                return {'files': {p.name: check.digest(p) for p in folder.iterdir()}, 'inputs': {'s': 'h'}}
+            dev = write(work / 'slices/Selector', b'checked')
+            other = write(release, raw)
+            gen = work / check.GENERATED
+            other['bound_sha256'] = release_profile.write(gen, 'Selector', bound)
+            other.update(wrapping_sites=1, wrapping_shifts=1, bound_blake3=release_profile.blake3.hash(bound).hex(),
+                         functions_blake3=release_profile.blake3.hash(raw).hex())
+            pair = dev | {'release': other}
+            controls.verify_generated(work, 'Selector', pair)
+            for key in ('functions_blake3', 'bound_blake3', 'bound_sha256', 'wrapping_shifts', 'wrapping_sites'):
+                with self.assertRaises(AssertionError):
+                    controls.verify_generated(work, 'Selector', dev | {'release': other | {key: 'stale'}})
+            with self.assertRaises(FileExistsError):
+                release_profile.write(gen, 'Selector', bound)
+            changed, overlay = work / 'mutated', work / 'overlay'
+            write(changed, raw.replace(b'line 1', b'line 2'))
+            with self.assertRaisesRegex(AssertionError, 'unchanged raw'):
+                controls.bind_release_control('Selector', build, changed, overlay)
+            (changed / 'Funs.lean').write_bytes(raw.replace(b'shr', b'add'))
+            with self.assertRaisesRegex(AssertionError, 'arithmetic inventory'):
+                controls.bind_release_control('Selector', build, changed, overlay)
+            (changed / 'Funs.lean').write_bytes(raw.replace(b'shr', b'shl'))
+            for name in ('Types.lean', 'FunsExternal_Template.lean'):
+                (changed / name).write_bytes(b'wrong')
+                with self.assertRaisesRegex(AssertionError, 'signature or template'):
+                    controls.bind_release_control('Selector', build, changed, overlay)
+                (changed / name).write_bytes((release / name).read_bytes())
+            controls.bind_release_control('Selector', build, changed, overlay)
+            self.assertEqual((overlay / 'Rel/Selector.lean').read_bytes(), bound.replace(b'shr', b'shl'))
+            (gen / 'Rel/Selector.lean').write_bytes(b'stale')
+            with self.assertRaises(AssertionError):
+                controls.verify_generated(work, 'Selector', pair)
 
     def test_both_standalone_bodies_survive_binding(self):
         folder = extract_lib.proof_dir('QuickVerify')
@@ -150,8 +333,25 @@ class TestBlincsVerify(unittest.TestCase):
             if sl == 'QuickVerify':
                 self.assertTrue({'QuickVerify/Release', 'QuickVerify/Funs'} <= {m for _, _, m in cone})
             slices.add(sl)
-        self.assertEqual(len(names), 17)
-        self.assertTrue(controls.CORE_SLICES | set(extract_lib.DUAL) <= slices)
+        self.assertEqual(len(names), 40)
+        self.assertEqual(slices, set(extract_lib.ALL) - {'Compare'})
+        self.assertEqual({c[4] for c in controls.RELEASE_CONTROLS}, set(release_profile.MODULES))
+        self.assertEqual(len(controls.RELEASE_CONTROLS), 23)
+        self.assertEqual(Counter(controls.control_profile(sl, mod) for *_, sl, mod in controls.BASE_CONTROLS),
+                         {'dev': 10, 'release': 6, 'dev+release': 1})
+
+    def test_profile_controls_rebuild_release_not_dev(self):
+        for *_, sl, mod in controls.RELEASE_CONTROLS:
+            self.assertEqual(controls.control_profile(sl, mod), 'release')
+            path = controls.cone_to_target(sl, mod)
+            self.assertEqual(path[0], ('mine', check.GENERATED, 'Rel/' + sl))
+            self.assertTrue(mod.startswith('Profile'))
+            self.assertTrue(all(m.startswith(('Profile', 'Rel/', 'Rebind/')) for _, _, m in path))
+        with self.assertRaises(AssertionError):
+            controls.cone_to_target('Farms', 'ProfileSelector')
+        self.assertIn('Rebind/Digits', [m for _, _, m in controls.cone_to_target('Proofmasks', 'ProfileDigits')])
+        self.assertEqual(controls.control_profile('Selector', 'Select'), 'dev')
+        self.assertEqual(controls.control_profile('Intake', 'Guards'), 'release')
 
     def test_overlay_clean_siblings_use_full_module_names(self):
         cone = controls.cone_to_target('Selector', 'Select')
@@ -192,6 +392,36 @@ class TestBlincsVerify(unittest.TestCase):
                       'QuickRoute.lean:3:1: error: Tactic `apply` failed: deep recursion'):
             for pair in ((err, other), (other, err)):
                 self.assertIsNone(controls.proof_error(1, '\n'.join(pair), 'QuickRoute'))
+
+    def test_all_transfer_controls_need_disputed_operands(self):
+        self.assertEqual(set(controls.GOALS), {c[0] for c in controls.RELEASE_CONTROLS})
+        err = 'ProfileForest.lean:57:6: error: Type mismatch'
+        target = 'Keeps (lift (i ^^^ 1#usize)) (lift (i ^^^ 2#usize))'
+        log = err + '\nhas type\n  Keeps a a\nbut is expected to have type\n  ' + target
+        controls.require_goal('forest_wrong_sibling', err, log)
+        with self.assertRaises(AssertionError):
+            controls.require_goal('forest_wrong_sibling', err, log.replace('2#usize', '1#usize'))
+        with self.assertRaises(AssertionError):
+            controls.require_goal('forest_wrong_sibling', err, log + '\n' + err)
+        goal = 'ProfileDigits.lean:22:4: error: unsolved goals'
+        yes = '27#i32 = 28#i32'
+        controls.require_goal('wrong_rank_window', goal, goal + '\n⊢ ' + yes)
+        for no in (yes + '\n⊢ True', '⊢ True\n\ncase next\n⊢ ' + yes, '⊢ 28#i32 = 28#i32'):
+            with self.assertRaises(AssertionError):
+                controls.require_goal('wrong_rank_window', goal, goal + '\n' + no)
+
+    def test_partial_or_unexpected_translation_notices(self):
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / 'build.log'
+            notice = "[Warn ] When retrieving the builtin information for trait decl 'core::iter::traits::iterator::Iterator', could not find the information for item 'zip'."
+            log.write_text(notice)
+            extract_lib.check_log('Office', log)
+            with self.assertRaises(AssertionError):
+                extract_lib.check_log('Host', log)
+            for bad in ('partial file', 'warning: unused variable', '[Error ] cannot translate', '[Warn ] unexpected'):
+                log.write_text(notice + '\n' + bad)
+                with self.assertRaises(AssertionError):
+                    extract_lib.check_log('Office', log)
 
     def test_no_optimized_python_or_skip_extract(self):
         for script in ('run.py', 'check.py', 'controls.py'):
@@ -244,6 +474,17 @@ class TestBlincsVerify(unittest.TestCase):
                 self.assertEqual(command[command.index('--jobs') + 1], '1')
                 self.assertTrue(call.kwargs['check'])
             self.assertIn(str(root.resolve() / 'check/lean_build'), controls_call.args[0])
+
+    def test_compact_keeps_explicit_output_only(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
+            'AEB': '/tools/backends/lean', 'LEANBIN': '/bin', 'CARGO_HOME': '/cargo',
+        }), patch.object(run.subprocess, 'run') as spawn, patch('builtins.print'):
+            root = Path(temp) / 'test'
+            run.main(['--use-env-tools', '--out-dir', str(root), '--controls', '--compact'])
+            check_call, controls_call = spawn.call_args_list
+            self.assertNotIn('--compact', check_call.args[0])
+            self.assertIn('--compact', controls_call.args[0])
+            self.assertTrue(root.is_dir())
 
     def test_proof_env_strips_ambient_overrides(self):
         dirty = {

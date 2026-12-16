@@ -1,13 +1,17 @@
 # What the BLINCS Lean proofs cover
 
 These proofs start at **Rust source**, not a separate pseudocode signer. They
-cover the host `Signet` and the in-memory verification paths in both `blincs`
-and `blincs-verify`. The target for extraction is **`aarch64-apple-darwin`**,
-independent of the machine running the checker. A successful run is not a
-certificate for a compiled binary or every build configuration.
+cover the host `Signet` and the in-memory verification paths in `blincs`
+and `blincs-verify` in **both Cargo dev and release**. Given a successful
+seed draw and hedge and the stated lower-service contracts, key generation
+and signing return the specified bytes, not just some signature that passes.
+The two verifier clients agree with the specification on **every** byte
+candidate. The target for extraction is **`aarch64-apple-darwin`**, independent
+of the machine running the checker. A successful run is not a certificate
+for a compiled binary or every build configuration.
 
 ```sh
-python3 tools/verify/run.py --controls    # fresh proofs, kernel replay, then 17 planted Rust faults
+python3 tools/verify/run.py --controls    # fresh proofs, kernel replays, then 40 planted Rust faults
 python3 tools/verify/test_verify.py       # fast completeness, pin and failure-path tests
 ```
 
@@ -18,14 +22,16 @@ checks the rustc commit and caches the installation under
 `~/.cache/blincs-lean-verify`. `--bootstrap-only` provisions just the tools.
 Use `--jobs 3` to limit concurrent extractions/controls and `--out-dir PATH`
 to retain the results in a **new** directory outside the repository. Otherwise
-its temporary output is removed. Omit `--controls` for just the positive proof.
+its temporary output is removed. Add `--compact` to `--out-dir PATH --controls`
+to keep the export and all rejection logs without the successful mutation
+workspaces. Omit `--controls` for just the positive proof.
 
 ## Guarantees that do not assume a correct signature or digest
 
-The first three slices and the three message gates below are separately
-extracted in **dev and release**. Local source digests and raw Lean modules
-(including external templates) must match between profiles, except for one
-addition in `QuickVerify`. We compile and prove **both** bodies there.
+The following checks need no assumption that signing or verification is
+correct. In particular [ProfileChecks.lean](proof/ProfileChecks.lean) states
+framing and the self-check directly on the release clients and signer with
+no premise about the hash or signing workers.
 
 - **`Intake` — framing.** The two downstream slice clients use the crates'
   actual `TryFrom` conversions. Neither can return `true` unless the key is
@@ -86,6 +92,15 @@ remaining services interpreted mathematically and the long ones failing:
 - `roundtrip`: the two signing gates return the same **specified bytes**, and
   both clients and the composed standalone gate accept them.
 
+[ProfileOffline.lean](proof/ProfileOffline.lean) checks the release workers
+themselves. It compares two release executions directly, without assuming a
+successful dev call. `signing` includes the returned scratch state, ordinary
+and hardened results and arbitrary hedge replies. `verification` covers
+both byte clients. `candidate` and `roundtrip` instantiate **all five**
+general routes with failure, the rest with their mathematical values.
+The key, signature and verdict results still hold, with the actual updated
+workspaces passed from key generation into signing.
+
 This neither adds a short-only protocol nor removes the general hash from
 the product. In particular the OS randomness path is **not** replaced by a
 single compression: the key-generation ratchet uses 72 bytes. Startup,
@@ -94,12 +109,19 @@ claim about the compact signer, `no_std` host or streaming paths.
 
 ## Connecting successful operations to the specification
 
-The **full chain is dev-profile**. [SafeRelease.lean](proof/SafeRelease.lean)
-also installs the full dev workers in the two-pass gate: for deterministic
-replies its result equals the ordinary signer's, including failures. Given
-successful seed/hedge replies and the lower service contract, both gates yield
-the specified signature and both clients accept it. This does not extend
-release extraction to the workers.
+[ProfileEnd.lean](proof/ProfileEnd.lean), `Source.Profile.End.exchange`, is
+the release statement. It starts with the modeled allocator, any 64-byte seed,
+32-byte hedge and message. Under `Hardware.Lower` it checks the generated
+handle, saved seed, identifier, **all 6,656 signature bytes**, live workspaces
+and successful verification. `generate_error` checks propagation of an error
+from the key draw. [ProfileIntake.lean](proof/ProfileIntake.lean) proves both
+clients return `Blincs.verify` on **arbitrary** slices, including rejections.
+
+The two-pass feature gate with deterministic replies agrees with ordinary
+signing, including failures ([SafeRelease.lean](proof/SafeRelease.lean),
+[ProfileSigning.lean](proof/ProfileSigning.lean)). Only the gate itself is
+extracted with `glitch-hardening`. It is connected to the **default-feature**
+workers for the corresponding profile, not a second independent implementation.
 
 1. [Completion.lean](proof/Completion.lean) proves `Source.Hardware.end_to_end`
    in a concrete mathematical interpretation of the remaining services.
@@ -117,8 +139,12 @@ release extraction to the workers.
    contracts; the witness that satisfies them is **not** their implementation.
    [Initialize.lean](proof/Initialize.lean) checks the PID-tagged startup
    monitor, including one retry for a different owner, not concurrent progress.
-3. [Running.lean](proof/Running.lean) and `Source.Hardware.{same_event,mu_euf,
-   deployment}` relate the fresh-message forgery event to `Blincs.Game.euf_bound`
+3. [ProfileTrial.lean](proof/ProfileTrial.lean) proves that key publication,
+   every adaptive signing reply, the entire log and the final response match
+   the byte experiment. One pair of reusable workspaces is threaded across
+   calls, including changes of user. [Running.lean](proof/Running.lean) (dev)
+   and [ProfileGame.lean](proof/ProfileGame.lean) (release) relate the
+   fresh-message forgery event for either verifier to `Blincs.Game.euf_bound`
    and `Review.Transfer.implementation_bound`, down to
    `SlincsV2Prob.Capped.slincs128_packed_capped_mu_suf_cma`. The exposed claim
    is **MU-EUF-CMA**, not strong unforgeability of the Rust API. The deployment
@@ -132,29 +158,73 @@ observations. No proof here of OS entropy, constant time, `CompactSignet`,
 streaming correctness, the Rust/LLVM toolchain or the native instructions.
 See [SECURITY.md](../../SECURITY.md) for operational requirements.
 
+## How the release proof works
+
+A proof for Rust with overflow checks enabled is not by itself a proof of
+`cargo build --release`. [Preserve.lean](proof/Preserve.lean) uses the relation
+`Keeps d r`: **if** the checked execution returns `ok v`, the wrapping one
+returns the same `ok v`. This covers returned Rust errors and negative verdicts.
+It says nothing about a checked overflow, panic or divergence. For the covered
+operations the dev total-correctness proofs supply the normal return, rather
+than asking users to assume one. The loop rule uses the Aeneas least fixed
+point, not a test bound or a fuel parameter.
+
+- Seven pairs have byte-identical raw function files. Five share the same
+  bindings too. `Issue` and `Intake` need release callees, so we compile
+  them separately. `QuickVerify` has its own two bodies for a checked vs
+  wrapping addition.
+- [release_profile.py](release_profile.py) pins **17** other changed raw
+  release files by SHA-256 and BLAKE3. They contain 497 `Std` wrapping sites
+  (one also present after a checked multiply on dev). These counts exclude
+  explicit `core.num` intrinsics common to the profiles. There is no textual
+  substitution of checked operators for wrapping ones. The Lean prelude
+  requires `U32` shift counts, even for mixed-width Rust shifts. We insert
+  only the explicit count conversion at 199 shifts, check a byte-for-byte
+  inverse, and prove in `Keeps.{unsigned_count,signed_count}` that it preserves
+  the effective count modulo every Rust unsigned word width.
+- All 19 fresh `Rel` modules come from real release translations. The only
+  other changes after the ordinary binder are scoping, qualification and
+  importing the [release adapters](proof/Rebind). Inspect the files under
+  `check/release/` and `check/generated/Rel/`. The host and standalone
+  WOTS-MT loops remain distinct. [ProfileLoans.lean](proof/ProfileLoans.lean)
+  and [ProfileCarry.lean](proof/ProfileCarry.lean) prove that removing just
+  the returned scratch fields recovers the public release calls; the
+  simulation includes those fields **before** removal.
+
 ## What CI checks
 
 - [extract_lib.py](extract_lib.py) runs pinned Charon 0.1.341 and Aeneas
-  `nightly-2026.12.12-b89ab1e` on 25 dev slices plus the 6 release repeats.
-  It checks the target, runtime checks, Cargo archives and source files, and
-  compares generated files after explicit binder, name-disambiguation and
-  whitespace edits. It also compares `--consts=values` with `--consts=bytes`
-  for `BINOM`, `C15_9`, `BYTE_POS`, and checks the AArch64 `ct::eq_32`
-  template against [DigestBlock.lean](proof/DigestBlock.lean).
-- [check.py](check.py) rebuilds 286 modules with Lean 4.36.0 and warnings as
-  errors. It audits the export of 42 theorem roots for standard axioms only
-  (`propext`, `Classical.choice`, `Quot.sound`), checks 36 required paths from
-  `deployment` and 78 additional safety paths, and replays the certificate
-  with `leanchecker` and `leanchecker-paranoid`. Retained evidence is in
-  `check/summary.json` and `check/kernel/proof.ndjson`.
-- [controls.py](controls.py) changes a domain, selector mask, selector byte,
-  two Merkle writes, verifier decision, cache sibling, final message tweak,
-  length check, release assertion, comparison accumulator, parent order and
-  owner tag in disposable copies. The new controls hash the salt instead
-  of the message, misroute exactly 64 bytes, drop core pinning, and set the
-  message counter to one. The last applies to **both** profiles so they still
-  agree but fail the dispatch theorem; other dual-profile faults use release.
-  Each must change the extracted function, build the prerequisites, then
-  fail with a proof diagnostic in the intended module. Timeouts, extraction
-  failures, crashes, lints alone and mixed unrelated errors do not count.
-  See `controls/controls_summary.json`.
+  `nightly-2026.12.12-b89ab1e` on 25 dev slices plus 25 release repeats.
+  It checks the target, runtime checks, Cargo archives and source files.
+  Both profiles must have identical local inputs, types and external
+  templates. The development modules must match the checked-in ones after
+  explicit binder, name-disambiguation and whitespace edits. The extractor
+  checks `--consts=values` against `--consts=bytes` for `BINOM`, `C15_9`,
+  `BYTE_POS` across both profiles and checks the AArch64 `ct::eq_32` template
+  against [DigestBlock.lean](proof/DigestBlock.lean). The known generator
+  notices concern unused `Step` methods and the `Iterator::zip` specialization
+  modeled in [Office/FunsExternal.lean](proof/Office/FunsExternal.lean).
+- [check.py](check.py) rebuilds 345 modules with Lean 4.36.0, treating Lean
+  warnings as errors. It audits 78 theorem roots in one export for standard
+  axioms only (`propext`, `Classical.choice`, `Quot.sound`), checks 36 required paths
+  from the dev deployment, 69 release paths from `Source.Profile.Game.deployment`
+  and 153 additional safety paths. The simulation proofs must refer to dev code;
+  the release executions must not call those functions. A separate traversal
+  from seven definitions checks 70 execution paths without following theorems
+  and rejects references to the 653 dev definitions of the separately bound
+  slices. Both `leanchecker` and `leanchecker-paranoid` replay the same export.
+  Retained evidence is in `check/summary.json` and `check/kernel/proof.ndjson`.
+- [controls.py](controls.py) changes only disposable copies. The first 17
+  controls exercise the original specifications and gates (10 dev, 6 release,
+  one in both). In the last of those, the two standalone message counters
+  still agree, but both are wrong. The 23 release-only transfer controls
+  hold dev fixed and cover every `Rel` module. Examples include overlapping
+  selector bytes, the wrong mask window, misrouted chain counters, an
+  undersized scratch vector, a repeated seed byte, swapped salt and challenge,
+  skipped capture, accepting a key prefix, and a third chunk on a two-chunk
+  path. These faults must preserve the types and templates, change the
+  translated functions and show the disputed terms in a single proof error.
+  All controls must build the prerequisites and fail in the intended proof.
+  Pin or extraction failures, timeouts, crashes, lints alone and mixed
+  unrelated errors do not count. See `controls/controls_summary.json` and
+  `controls/<fault>.log`.

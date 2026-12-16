@@ -2,7 +2,7 @@
 """One-command, hash-pinned runner for BLINCS's end-to-end Rust -> BLINCS -> SLINCS-128
 -> SlincsV2Capped MU-EUF-CMA Lean 4 verification suite (Rule #8).
 
-    python3 tools/verify/run.py                 # 25 slices, 6 release repeats, 286 Lean modules and kernel replay
+    python3 tools/verify/run.py                 # 25 dev + 25 release slices, 345 Lean modules and two kernel replays
     python3 tools/verify/run.py --controls      # also re-extract and reject planted semantic Rust faults
     python3 tools/verify/run.py --bootstrap-only
 
@@ -329,12 +329,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--out-dir', type=Path, help='keep artifacts in a NEW directory outside the repository')
     parser.add_argument('--jobs', type=int, default=min(4, max(1, (os.cpu_count() or 2) // 2)))
     parser.add_argument('--controls', action='store_true', help='also run the planted semantic Rust fault controls')
+    parser.add_argument('--compact', action='store_true', help='retain the proof and rejection logs, not successful control workspaces')
     parser.add_argument('--bootstrap-only', action='store_true')
     parser.add_argument('--use-env-tools', action='store_true', help='use already-provisioned AEB/LEANBIN/charon/aeneas/CARGO_HOME from env')
     args = parser.parse_args(argv)
 
     if args.jobs < 1:
         parser.error('--jobs must be positive')
+    if args.compact and (not args.controls or args.out_dir is None):
+        parser.error('--compact requires --controls and --out-dir')
     if args.out_dir is not None:
         outside_repo(args.out_dir)
     if args.use_env_tools:
@@ -369,7 +372,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.controls:
             subprocess.run(
                 [sys.executable, '-I', '-B', '-u', str(VER / 'controls.py'), str(chk_dir / 'lean_build'),
-                 str(out_dir / 'controls'), '--jobs', str(args.jobs)],
+                 str(out_dir / 'controls'), '--jobs', str(args.jobs),
+                 *(['--compact'] if args.compact or own_tmp else [])],
                 cwd=ROOT, env=env, check=True,
             )
         print(f'[blincs-verify] ALL DONE in {time.monotonic() - t0:.1f}s')

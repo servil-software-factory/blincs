@@ -22,9 +22,10 @@ ROOT = Path(__file__).resolve().parents[2]
 VER = ROOT / 'tools' / 'verify'
 sys.path.insert(0, str(VER))
 import extract_lib
+import release_profile
 from run import fresh_dir
 
-MODULES = 286
+MODULES = 345
 RUST = '739adecd444342128b4ef32cbbd8352856cb1651'
 CHARON = '0.1.341'
 AENEAS = 'nightly-2026.12.12-b89ab1e'
@@ -67,6 +68,16 @@ ROOTS = (
     'Source.SingleBlock.same_block Source.SingleBlock.candidate Source.SingleBlock.roundtrip'
 ).split()
 
+ROOTS.extend('Source.Profile.' + name for name in '''
+    Keeps.unsigned_count Keeps.signed_count Keeps.iterate Root.pair_host Root.pair_standalone
+    Standalone.decision Host.decision Intake.agreement Signing.hardened Memory.start
+    Top.build Forest.sign Trees.sign Work.project_make Work.project_forest Work.project_trees
+    Carry.erase_boot Carry.erase_generate Carry.erase_step Carry.erase_imprint Office.same
+    Startup.observed End.generate_error End.exchange Trial.transcript Game.same_event Game.mu_euf Game.deployment
+    Checks.framing Checks.lengths Checks.checked Offline.signing Offline.verification Offline.unavailable
+    Offline.candidate Offline.roundtrip
+'''.split())
+
 REQUIRED_CHAIN = (
     'rust_host.Signet.from_seed rust_host.Signet.imprint rust_host.Signet.id rust_host.SignetId.verify '
     'rust_host.SignetId.verify_bytes blincs_verify.SignetId.verify rust_farms.one_time.build_top_cache '
@@ -83,9 +94,142 @@ REQUIRED_CHAIN = (
     'Review.Transfer.implementation_bound SlincsV2Prob.Capped.slincs128_packed_capped_mu_suf_cma'
 ).split()
 
+# Follow the actual release deployment, including the way returned workspace
+# fields, caller-visible results and the source level reduction are related.
+RELEASE_CHAIN = tuple('''
+    Source.Profile.Game.mu_euf Source.Profile.Game.same_event Source.Profile.Trial.transcript
+    Source.Profile.End.boot Source.Profile.End.imprint Source.Profile.Carry.erase_boot
+    Source.Profile.Carry.erase_generate Source.Profile.Carry.erase_step Source.Profile.Carry.erase_imprint
+    Source.Profile.Work.project_make Source.Profile.Work.project_forest Source.Profile.Work.project_trees
+    Source.Profile.Memory.start Source.Profile.Signing.hardened Source.Profile.Keeps.iterate
+    Source.Profile.Keeps.signed_count Source.Profile.Keeps.unsigned_count
+    rust_storage.release.one_time.WotsTileScratch.new rust_storage.release.few_time.ForsTreeScratch.new_boxed
+    rust_issue.release.Signet.generate rust_host.release.Signet.from_seed
+    rust_host.release.Signet.id rust_host.release.Signet.imprint rust_host.release.Signet.sign_once
+    rust_host.release.one_time.verify_core rust_host.release.SignetId.verify_bytes
+    rust_intake.release.host rust_intake.release.standalone blincs_verify.release.SignetId.verify
+    blincs_verify.release.verify_slice_from_x selector.release.parse_selector
+    rust_wave.release.verify_wots_slice_with rust_active.release.wots_mt_unrank_active
+    blincs_masks.release.wots_mt_unrank_masks rust_bin.release.coding.wots_mt_unrank_active
+    rust_rapid.release.one_time.verify_wots_layer_with blincs.release.coding.parse_selector
+    rust_farms.release.one_time.build_top_cache rust_farms.release.one_time.sign_hypertree_host
+    rust_farms.release.few_time.fors_sign_host rust_farms.release.one_time.build_dyn_layer_256
+    rust_farms.release.one_time.wots_sign_host_layer rust_cache.release.one_time.TopCache.auth_verified
+    rust_lanes.release.one_time.gen_wots_leaves_tile rust_digits.release.coding.wots_mt_unrank
+    rust_proofmasks.release.coding.wots_mt_unrank_masks rust_office.release.throughput.TreeHasher.new
+    rust_office.release.throughput.TreeHasher.hash rust_office.release.throughput.TreeHasher.hash_long
+    rust_office.release.throughput.aarch64_parent_compress rust_office.release.hasher.le_bytes
+    rust_office.release.convenience.hash_with rust_startup.release.self_test.ensure
+    rust_startup.release.platform.Platform.detect rust_startup.release.platform.Platform.record
+    Source.Profile.Startup.ensure Source.Profile.Office.same Source.Profile.Office.long
+    Source.Const.active Source.Const.direct Source.Const.pascal Source.Digest.replacement
+    Blincs.keygen Blincs.sign Blincs.verify Blincs.Game.refines Blincs.Game.euf_bound
+    Review.Transfer.implementation_bound SlincsV2Prob.Capped.slincs128_packed_capped_mu_suf_cma
+'''.split())
+
+# These are definition paths, not paths through the simulation theorems.
+# The proofs are *supposed* to depend on dev. The release execution itself
+# must not accidentally resolve a cut to a dev function of the same name.
+EXECUTIONS = {
+    'Source.Profile.Game.fresh': tuple('''
+        Source.Profile.Memory.prepare Source.Profile.Trial.populate Source.Profile.Trial.play
+        Source.Profile.Trial.published Source.Profile.Trial.issued Source.Profile.Carry.generate
+        Source.Profile.Carry.imprint Source.Profile.Work.make Source.Profile.Work.forest Source.Profile.Work.trees
+        rust_storage.release.one_time.WotsTileScratch.new rust_storage.release.few_time.ForsTreeScratch.new_boxed
+        rust_issue.release.params.ensure_init rust_host.release.params.SecretKey.from_keypair_seed
+        rust_host.release.Signet.id rust_intake.release.blincs.SignetId.as_bytes rust_intake.release.blincs.Imprint.as_bytes
+        rust_host.release.content.derive_r_x_from_slice rust_host.release.one_time.verify_core
+        rust_intake.release.host rust_intake.release.standalone rust_host.release.SignetId.verify_bytes
+        blincs_verify.release.SignetId.verify blincs_verify.release.verify_slice_from_x
+        selector.release.parse_selector blincs.release.coding.parse_selector
+        rust_wave.release.verify_wots_slice_with rust_active.release.wots_mt_unrank_active
+        blincs_masks.release.wots_mt_unrank_masks rust_rapid.release.one_time.verify_wots_layer_with
+        rust_bin.release.coding.wots_mt_unrank_active rust_cache.release.one_time.TopCache.auth_verified
+        rust_farms.release.one_time.build_top_cache_loop rust_farms.release.one_time.build_dyn_layer_256
+        rust_farms.release.one_time.wots_sign_host_layer rust_farms.release.few_time.fold_fors_quad
+        rust_lanes.release.one_time.gen_wots_leaves_tile rust_digits.release.coding.wots_mt_unrank
+        rust_proofmasks.release.coding.wots_mt_unrank_masks
+    '''.split()),
+    'Source.Profile.Carry.workers': ('rust_farms.release.one_time.build_top_cache',
+        'rust_farms.release.few_time.fors_sign_host', 'rust_farms.release.one_time.sign_hypertree_host',
+        'rust_lanes.release.one_time.gen_wots_leaves_tile'),
+    'Source.Profile.Signing.gate': ('rust_host.release.content.derive_r_x_from_slice',
+        'rust_host.release.params.SecretKey.derive_k_salt', 'rust_host.release.content.hash_message_slice',
+        'rust_host.release.params.PublicKey.derive_k_msg', 'rust_host.release.params.PublicKey.finalize_h_msg',
+        'rust_host.release.Signet.sign_once', 'rust_host.release.one_time.verify_core'),
+    'Source.Profile.Intake.install': ('Source.Profile.Rapid.install', 'Source.Profile.Standalone.install',
+        'rust_rapid.release.one_time.verify_wots_layer_with', 'rust_wave.release.verify_wots_slice_with',
+        'rust_bin.release.coding.wots_mt_unrank_active', 'rust_active.release.wots_mt_unrank_active',
+        'blincs_masks.release.wots_mt_unrank_masks'),
+    'Source.Profile.Offline.scope': ('Source.Profile.Office.linked', 'Source.SingleBlock.onCore',
+        'rust_office.release.throughput.TreeHasher.hash', 'rust_office.release.throughput.TreeHasher.hash_long'),
+    'Source.Profile.Office.linked': ('rust_office.release.initialize', 'rust_office.release.throughput.TreeHasher.new',
+        'rust_office.release.throughput.TreeHasher.hash_long', 'rust_office.release.throughput.TreeHasher.compress_at',
+        'rust_office.release.throughput.aarch64_parent_compress', 'rust_office.release.Hash.as_bytes'),
+    'Source.Profile.Startup.boot': ('rust_startup.release.self_test.ensure',
+        'rust_startup.release.platform.Platform.detect', 'rust_startup.release.platform.Platform.record'),
+}
+
+
+def dev_bodies() -> set[str]:
+    """Exclude development function bodies, not the shared types and adapters."""
+    names = set()
+    for sl in release_profile.MODULES:
+        text = (extract_lib.proof_dir(sl) / 'Funs.lean').read_text()
+        (ns,) = re.findall(r'^namespace (\w+)$', text, re.M)
+        code = re.sub(r'/-.*?-/', '', text, flags=re.S)
+        local = re.findall(r'\b(?:impl_def|def)\s+([\w.«»]+)', code)
+        assert local, sl
+        names.update(ns + '.' + n.replace('«', '').replace('»', '') for n in local)
+    return names
+
+
 # Safety claims are separate from the capped experiment. Require paths
 # from their own exported roots, not just membership in the same export.
 SAFETY_CHAINS = {
+    'Source.Profile.Checks.lengths': (
+        'Source.Profile.Checks.framing', 'rust_intake.release.host', 'rust_intake.release.standalone',
+        'rust_intake.release.blincs.SignetId.Insts.CoreConvertTryFromShared0SliceU8TryFromSliceError.try_from',
+        'rust_intake.release.blincs_verify.SignetId.Insts.CoreConvertTryFromShared0SliceU8TryFromSliceError.try_from',
+        'rust_intake.release.blincs.Imprint.Insts.CoreConvertTryFromShared0SliceU8TryFromSliceError.try_from',
+    ),
+    'Source.Profile.Checks.checked': (
+        'Source.Profile.Signing.ordinary', 'Source.Guards.imprint_checked', 'rust_host.release.Signet.imprint',
+        'rust_host.release.Signet.sign_from_r_x', 'rust_host.release.Signet.sign_once',
+        'rust_host.release.content.derive_r_x_from_slice', 'rust_host.release.one_time.verify_core',
+    ),
+    'Source.Profile.Offline.signing': (
+        'Source.Profile.Office.same', 'Source.SingleBlock.message', 'Source.Profile.Carry.erase_imprint',
+        'Source.Profile.Signing.hardened', 'rust_host.release.Signet.imprint', 'rust_harden.Signet.imprint',
+        'Source.Profile.Work.forest', 'Source.Profile.Work.trees', 'rust_host.release.content.hash_message_slice',
+    ),
+    'Source.Profile.Offline.candidate': (
+        'Source.Profile.Offline.verification', 'Source.Profile.Intake.agreement', 'Source.SingleBlock.failures',
+        'rust_intake.release.host', 'rust_intake.release.standalone', 'rust_host.release.SignetId.verify_bytes',
+        'blincs_verify.release.SignetId.verify', 'Blincs.verify',
+    ),
+    'Source.Profile.Offline.roundtrip': (
+        'Source.Profile.End.exchange', 'Source.Profile.Offline.signing', 'Source.Profile.Offline.verification',
+        'Source.SingleBlock.failures', 'Source.Profile.Office.linked', 'Source.Profile.Carry.generate',
+        'Source.Profile.Carry.imprint', 'rust_host.release.Signet.imprint', 'rust_harden.Signet.imprint',
+        'rust_intake.release.host', 'rust_intake.release.standalone', 'Blincs.keygen', 'Blincs.sign',
+    ),
+    'Source.Profile.Intake.agreement': (
+        'rust_intake.release.host', 'rust_intake.release.standalone', 'Source.Profile.Host.result',
+        'Source.Profile.Standalone.result', 'Source.Profile.Rapid.wots', 'Source.Profile.Standalone.wots',
+        'rust_bin.release.coding.wots_mt_unrank_active', 'rust_active.release.wots_mt_unrank_active',
+        'rust_host.release.SignetId.verify_bytes', 'blincs_verify.release.SignetId.verify', 'Blincs.verify',
+    ),
+    'Source.Profile.End.exchange': (
+        'Source.Profile.End.boot', 'Source.Profile.End.imprint', 'Source.Profile.Intake.agreement',
+        'Source.Profile.Carry.issue', 'Source.Profile.Carry.load', 'Source.Profile.Signing.core',
+        'Source.Profile.Work.make_step', 'Source.Profile.Work.forest_step', 'Source.Profile.Work.trees_step',
+        'rust_host.release.Signet.from_seed', 'rust_host.release.Signet.imprint', 'rust_harden.Signet.imprint',
+        'rust_issue.release.Signet.generate', 'rust_host.release.SignetId.verify_bytes',
+        'rust_intake.release.host', 'rust_intake.release.standalone', 'Blincs.keygen', 'Blincs.sign',
+    ),
+    'Source.Profile.Startup.observed': ('rust_startup.release.self_test.ensure',
+        'rust_startup.release.platform.with_platform', 'Source.Startup.observed'),
     'Source.Guards.accepted_lengths': ('Source.Guards.wrong_length', 'rust_intake.host', 'rust_intake.standalone'),
     'Source.Guards.imprint_checked': ('rust_barrier.Signet.imprint', 'Source.Guards.checked_release',
                                      'rust_barrier.Signet.sign_once', 'rust_barrier.one_time.verify_core'),
@@ -158,9 +302,22 @@ def pinned(env: dict, aeb: Path, leanbin: Path) -> None:
     assert (aeb / '.lake' / 'build' / 'lib' / 'lean' / 'Aeneas.olean').is_file()
 
 
+GENERATED = 'generated'
+RELEASE_MODS = {'Rel/' + sl for sl in release_profile.MODULES}
+
+
+def imports(subdir: str, mod: str):
+    if subdir == GENERATED:
+        assert mod in RELEASE_MODS
+        return release_profile.imports(mod.split('/')[1])
+    return IMPORT_RE.findall((VER / subdir / (mod + '.lean')).read_text())
+
+
 def proof_topo_order() -> list[str]:
     root = VER / 'proof'
-    mods = {p.relative_to(root).with_suffix('').as_posix(): p for p in root.rglob('*.lean')}
+    mods = {p.relative_to(root).with_suffix('').as_posix() for p in root.rglob('*.lean')}
+    assert not mods & RELEASE_MODS
+    mods.update(RELEASE_MODS)
     emitted: set[str] = set()
     order: list[str] = []
 
@@ -168,7 +325,7 @@ def proof_topo_order() -> list[str]:
         if m in emitted:
             return
         assert m not in stack, (m, stack)
-        for n in IMPORT_RE.findall(mods[m].read_text()):
+        for n in imports(GENERATED if m in RELEASE_MODS else 'proof', m):
             s = n.replace('.', '/')
             if s in mods:
                 emit(s, stack + [m])
@@ -201,27 +358,39 @@ def tasks() -> list[tuple[str, str, str]]:
         out.append(('lean', 'reference/lean', 'Blincs/' + m))
     for m in proof_topo_order():
         if m not in early + ['CompareLaw']:
-            out.append(('mine', 'proof', m))
+            out.append(('mine', GENERATED if m in RELEASE_MODS else 'proof', m))
     return out
 
 
 def input_sha256() -> str:
     """Bind retained baselines to the Rust, extractor and Lean inputs they checked."""
     paths = [ROOT / 'Cargo.toml', ROOT / 'Cargo.lock', ROOT / 'crates/blincs-verify/Cargo.toml',
-             VER / 'extract_lib.py', VER / 'check.py']
-    paths += [VER / d / (m + '.lean') for _, d, m in tasks()]
+             VER / 'extract_lib.py', VER / 'check.py', VER / 'release_profile.py', VER / 'run.py',
+             ROOT / 'reference/blake3.py']
+    # Generated modules are a deterministic function of the translations
+    # and audited generator, not proof files supplied by the checkout.
+    paths += [VER / d / (m + '.lean') for _, d, m in tasks() if d != GENERATED]
     for directory in ('src', 'crates/blincs-verify/src'):
         paths.extend((ROOT / directory).rglob('*.rs'))
     files = {p.relative_to(ROOT).as_posix(): digest(p) for p in paths}
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
-def static_hygiene(job_list: list[tuple[str, str, str]]) -> None:
-    files = [VER / d / (m + '.lean') for _, d, m in job_list]
-    assert len(files) == len(set(files)) == MODULES, len(files)
+def static_hygiene(job_list: list[tuple[str, str, str]], work: Path | None = None) -> None:
+    assert {m for _, d, m in job_list if d == GENERATED} == RELEASE_MODS
+    assert len(job_list) == len({m for _, _, m in job_list}) == MODULES
+    files = [VER / d / (m + '.lean') for _, d, m in job_list if d != GENERATED]
+    if work is not None:
+        paths = {work / GENERATED / (m + '.lean') for m in RELEASE_MODS}
+        assert paths == set((work / GENERATED).rglob('*.lean'))
+        for p in paths:
+            assert tuple(IMPORT_RE.findall(p.read_text())) == release_profile.imports(p.stem)
+        files.extend(paths)
     assert len(ROOTS) == len(set(ROOTS)) and set(SAFETY_CHAINS) <= set(ROOTS)
     assert len(REQUIRED_CHAIN) == len(set(REQUIRED_CHAIN))
-    for root, path in SAFETY_CHAINS.items():
+    assert len(RELEASE_CHAIN) == len(set(RELEASE_CHAIN))
+    assert not set(EXECUTIONS) & set(ROOTS)
+    for root, path in (*SAFETY_CHAINS.items(), *EXECUTIONS.items()):
         assert path and root not in path and len(set(path)) == len(path), root
     for m in CORE_MODS:
         assert (VER / 'reference' / 'lean' / (m + '.lean')).read_bytes() == (VER / 'base' / 'src' / 'base' / 'lean' / (m + '.lean')).read_bytes()
@@ -242,12 +411,12 @@ def static_hygiene(job_list: list[tuple[str, str, str]]) -> None:
             raise AssertionError(f'disallowed token {m.group(0)!r} in {p}')
 
 
-def rebuild_lean(work_dir: Path, env: dict, aeb: Path, leanbin: Path) -> tuple[Path, dict]:
+def rebuild_lean(work_dir: Path, env: dict, aeb: Path, leanbin: Path, slices: dict) -> tuple[Path, dict]:
     out = work_dir / 'lean_build'
     for d in ('core', 'lean', 'mine', 'logs'):
         (out / d).mkdir(parents=True)
     job_list = tasks()
-    static_hygiene(job_list)
+    static_hygiene(job_list, work_dir)
     lib = [aeb / '.lake/build/lib/lean'] + [
         p / '.lake/build/lib/lean' for p in sorted((aeb / '.lake/packages').iterdir()) if (p / '.lake/build/lib/lean').is_dir()
     ]
@@ -261,7 +430,12 @@ def rebuild_lean(work_dir: Path, env: dict, aeb: Path, leanbin: Path) -> tuple[P
     found: set[str] = set()
     total_reports = 0
     for idx, (bucket, subdir, mod) in enumerate(job_list, 1):
-        src = VER / subdir / (mod + '.lean')
+        root = (work_dir if subdir == GENERATED else VER) / subdir
+        src = root / (mod + '.lean')
+        if subdir == GENERATED:
+            receipt = slices[src.stem]['release']
+            assert digest(src) == receipt['bound_sha256'], mod
+            assert release_profile.blake3.hash(src.read_bytes()).hex() == receipt['bound_blake3'], mod
         obj = out / bucket / (mod + '.olean')
         log = out / 'logs' / (mod.replace('/', '.') + '.log')
         obj.parent.mkdir(parents=True, exist_ok=True)
@@ -275,7 +449,7 @@ def rebuild_lean(work_dir: Path, env: dict, aeb: Path, leanbin: Path) -> tuple[P
             '-o', str(obj), mod + '.lean',
         ]
         with log.open('w') as fp:
-            res = sp.run(cmd, cwd=VER / subdir, env=m_env, stdout=fp, stderr=sp.STDOUT, timeout=310)
+            res = sp.run(cmd, cwd=root, env=m_env, stdout=fp, stderr=sp.STDOUT, timeout=310)
         output = log.read_text()
         if res.returncode != 0 or not obj.is_file() or re.search(r'(?:error|warning)[:(]|sorryAx', output):
             sys.stderr.write(f'[blincs-lean] FAILED {subdir}/{mod} (rc={res.returncode})\n{output[-1500:]}\n')
@@ -376,12 +550,13 @@ def inspect_export(ndjson: Path) -> dict:
             stack.extend((first[i], second[i], third[i]))
         return out_r
 
-    def require_paths(root: str, required) -> None:
+    def require_paths(root: str, required, exclude: set[str] | None = None) -> None:
+        assert defs[root] == ('def' if exclude is not None else 'thm'), root
         visited = {root}
         q = deque([root])
         while q:
             x = q.popleft()
-            if x not in rec:
+            if x not in rec or (exclude is not None and defs[x] == 'thm'):
                 continue
             for nxt in refs(*rec[x]):
                 if nxt not in visited:
@@ -389,16 +564,25 @@ def inspect_export(ndjson: Path) -> dict:
                     q.append(nxt)
         missing = set(required) - visited
         assert not missing, f'missing dependency paths from {root}: {missing}'
+        if exclude is not None:
+            assert not visited & exclude, f'{root}: unexpected dev functions: {visited & exclude}'
 
     require_paths('Source.Hardware.deployment', REQUIRED_CHAIN)
+    require_paths('Source.Profile.Game.deployment', RELEASE_CHAIN)
     for root, required in SAFETY_CHAINS.items():
         require_paths(root, required)
+    dev = dev_bodies()
+    for root, required in EXECUTIONS.items():
+        require_paths(root, required, dev)
     return {
         'declarations': len(defs),
         'expressions': len(first),
         'axioms': sorted(ALLOWED),
         'roots': len(ROOTS),
         'chain_verified': len(REQUIRED_CHAIN),
+        'release_chain_verified': len(RELEASE_CHAIN),
+        'release_code_paths': {root: len(chain) for root, chain in EXECUTIONS.items()},
+        'excluded_dev_bodies': len(dev),
         'safety_paths': {root: len(chain) for root, chain in SAFETY_CHAINS.items()},
     }
 
@@ -470,7 +654,7 @@ def main():
           f'+ const tables + ct::eq_32 (jobs={args.jobs})...', flush=True)
     ext_info, _ = extract_lib.extract_all(ROOT, out_dir, env, jobs=args.jobs)
     print(f'[blincs-verify] rebuilding all {MODULES} Lean 4 modules from source...', flush=True)
-    build_dir, build_info = rebuild_lean(out_dir, env, aeb, leanbin)
+    build_dir, build_info = rebuild_lean(out_dir, env, aeb, leanbin, ext_info['slices'])
     print('[blincs-verify] exporting proof certificate & replaying with leanchecker...', flush=True)
     kern_info = export_and_replay(build_dir, out_dir, env, aeb, leanbin)
     assert input_sha256() == inputs, 'verification inputs changed during run'
@@ -486,7 +670,7 @@ def main():
     print(
         f'[blincs-verify] PASS: {build_info["modules"]} modules, {kern_info["declarations"]} decls, '
         f'{kern_info["chain_verified"]} chain checkpoints replayed in {summary["elapsed_seconds"]}s '
-        f'(sha256={kern_info["export_sha256"][:16]}...)',
+        f'(+{kern_info["release_chain_verified"]} release checkpoints, sha256={kern_info["export_sha256"][:16]}...)',
         flush=True,
     )
 

@@ -62,11 +62,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Check the source before building
 
-Run `python3 tools/verify/run.py --controls` on your checkout. The [Lean 4 proofs](tools/verify/README.md) check that both in-memory clients reject wrong wire lengths, and that `Signet::imprint` cannot return bytes unless its self-check accepted those bytes. With `glitch-hardening`, a mismatch anywhere in the two 6,656-byte results prevents release. These checks cover dev and release Rust extractions targeting `aarch64-apple-darwin`.
+Run `python3 tools/verify/run.py --controls` on your checkout. The [Lean 4 proofs](tools/verify/README.md) cover the host slice API and both in-memory verification clients in **Cargo dev and release**, targeting `aarch64-apple-darwin`. Given the supplied seed and hedge and the stated lower-service contracts, the signer returns the exact specified 6,656 bytes. Both clients give the specified decision on **any** candidate, including invalid signatures. This includes release arithmetic and reuse of the host signing workspace.
+
+Even without assuming correct hashes, wrong wire lengths cannot pass, and `Signet::imprint` cannot return bytes unless its self-check accepted those bytes. With `glitch-hardening`, a mismatch anywhere in the two results prevents release. The proof checks the feature's gate with the default workers.
 
 For in-memory messages of **0–64 bytes**, the proofs also check how both signing passes and the standalone verifier hash the original message. In the model, with a supplied seed and hedge and the other services working, even failure of all long-message hash workers leaves the signature and verification decisions unchanged. This does not remove the need for startup, secure randomness or general hashing elsewhere in the product.
 
-The full signing, verification and security-reduction proofs use dev extraction and explicit contracts for lower-level services. They do not certify the compiled binary, OS entropy or physical fault resistance. For a streamed signature, **enforce the frame boundary yourself**: successful `verify_streaming` does not mean EOF.
+The security result is a conditional bound on fresh-message forgeries in a capped multi-user experiment, not an estimate of real-world attack cost. The proofs do not certify the compiled binary, native kernels, OS entropy or physical fault resistance. For a streamed signature, **enforce the frame boundary yourself**: successful `verify_streaming` does not mean EOF.
 
 ## Documentation
 

@@ -15,9 +15,11 @@
 
 ## Source-level verification
 
-[The Lean suite](tools/verify/README.md) re-extracts 25 Rust slices for `aarch64-apple-darwin` and repeats 6 in release: in-memory framing, the signing self-check, the `glitch-hardening` comparison, and three gates for message hashing. The standalone verifier has two separately compiled bodies. For 0–64 bytes, the signing and verification results do not depend on the long-message worker replies. The full chain to the executable specification and capped multi-user bound uses dev extraction, lower-service contracts and experiment assumptions. It does not certify machine code, entropy, timing, hardware faults, streaming or the compact signer.
+[The Lean suite](tools/verify/README.md) extracts 25 Rust slices for `aarch64-apple-darwin` in **both dev and release**. It checks the host signer, including reuse of its workspaces, and both in-memory verification clients against the executable specification. The release proof uses the real wrapping operations, not a build with overflow checks turned back on. For 0–64 bytes, the signing and verification results do not depend on replies from long-message hash workers. The `glitch-hardening` comparison is checked with default-feature workers.
 
-CI builds 286 Lean modules, exports 42 proof roots, checks dependency paths and replays with both Lean kernel checkers. Its **17 planted Rust faults** are separate from the 23 test controls above. A failed extraction, failed prerequisite, timeout, lint alone or mixed unrelated error is not a proof rejection.
+The capped multi-user bound applies to fresh-message forgeries under the stated lower-service contracts and experiment assumptions. This does not certify machine code, entropy, timing, physical fault resistance, streaming or the compact signer.
+
+CI builds 345 Lean modules, exports 78 theorem roots, checks that release execution paths do not call dev bodies in place of release functions, and replays the certificate with both Lean kernel checkers. Its **40 planted Rust faults** (including 23 testing release against clean dev) are separate from the 23 native test controls above. A failed extraction, failed prerequisite, timeout, lint alone or mixed unrelated error is not a proof rejection.
 
 ## Reproduction commands
 
