@@ -5,9 +5,38 @@ import ShortComplete
 import ProfileGame
 import ProfileChecks
 import ProfileOffline
+import StreamEnd
 
 /- One import must close over the complete signer and both verifiers. These
    names and the allowed axiom set are checked again outside Lean. -/
+#print axioms Source.Stream.total
+#print axioms Source.Stream.push
+#print axioms Source.Stream.refused
+#print axioms Source.Stream.fits
+#print axioms Source.Stream.ignored
+#print axioms Source.Stream.overflow
+#print axioms Source.Stream.arbitrary
+#print axioms Source.Stream.pass
+#print axioms Source.Stream.recheck
+#print axioms Source.Stream.derivation
+#print axioms Source.Stream.signing
+#print axioms Source.Stream.accepted
+#print axioms Source.Stream.replay
+#print axioms Source.Stream.collision
+#print axioms Source.Stream.drawFailure
+#print axioms Source.Stream.firstError
+#print axioms Source.Stream.secondError
+#print axioms Source.Stream.changed
+#print axioms Source.Stream.verify
+#print axioms Source.Stream.profiles
+#print axioms Source.Stream.stable
+#print axioms Source.Stream.sameVerdict
+#print axioms Source.Stream.possibleDigest
+#print axioms Source.Stream.exchange
+#print axioms Source.Stream.decision
+#print axioms Source.Stream.everyReply
+#print axioms Source.Stream.secondBytes
+#print axioms Source.Stream.changedBytes
 #print axioms rust_host.Signet.from_seed
 #print axioms rust_host.Signet.id
 #print axioms rust_host.Signet.imprint

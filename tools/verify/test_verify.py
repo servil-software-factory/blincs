@@ -39,11 +39,11 @@ class TestBlincsVerify(unittest.TestCase):
 
     def test_module_dag_and_static_hygiene(self):
         job_list = check.tasks()
-        self.assertEqual(len(job_list), 345)
+        self.assertEqual(len(job_list), 360)
         check.static_hygiene(job_list)
         generated = {m for _, d, m in job_list if d == check.GENERATED}
         self.assertEqual(generated, {'Rel/' + sl for sl in release_profile.MODULES})
-        self.assertEqual(len(generated), 19)
+        self.assertEqual(len(generated), 20)
         self.assertEqual(len(release_profile.CALLBACKS), 11)
         self.assertEqual({p.stem for p in (VER / 'proof/Rebind').glob('*.lean')}, release_profile.CALLBACKS)
         self.assertEqual(set(release_profile.MODULES), set(release_profile.WRAPPING) | {'Intake', 'Issue'})
@@ -58,19 +58,28 @@ class TestBlincsVerify(unittest.TestCase):
             self.assertFalse(set((VER / d).rglob('*.lean')) - built)
         slices = {p.parent.name for p in built if p.name == 'Funs.lean'}
         self.assertEqual(slices, set(extract_lib.ALL))
-        self.assertEqual(len(slices), 25)
+        self.assertEqual(len(slices), 26)
         self.assertEqual(extract_lib.DUAL, extract_lib.ALL)
-        self.assertEqual(set(extract_lib.GATES), {'Intake', 'Barrier', 'Harden', 'ShortHost', 'QuickVerify', 'Blockgate'})
+        self.assertEqual(set(extract_lib.GATES), {'Intake', 'Barrier', 'Harden', 'ShortHost', 'QuickVerify', 'Blockgate', 'Streams'})
         self.assertEqual(slices - set(release_profile.MODULES), {'QuickVerify', 'Barrier', 'Harden', 'ShortHost', 'Blockgate', 'Compare'})
         self.assertEqual({p.parent.name for p in built if p.name == 'Release.lean'}, {'QuickVerify'})
         self.assertEqual(set(extract_lib.BIND_PLAN) | extract_lib.BASIC, slices)
         self.assertEqual(len(check.REQUIRED_CHAIN), 36)
         self.assertEqual(len(check.RELEASE_CHAIN), 69)
-        self.assertEqual(len(check.ROOTS), 78)
-        self.assertEqual(sum(map(len, check.SAFETY_CHAINS.values())), 153)
-        self.assertEqual(sum(map(len, check.EXECUTIONS.values())), 70)
+        self.assertEqual(len(check.ROOTS), 106)
+        self.assertEqual(sum(map(len, check.SAFETY_CHAINS.values())), 214)
+        self.assertEqual(sum(map(len, check.EXECUTIONS.values())), 101)
         dev = check.dev_bodies()
-        self.assertEqual(len(dev), 653)
+        self.assertEqual(len(dev), 681)
+        self.assertIn('rust_streams.Signet.imprint_with', dev)
+        self.assertIn('rust_streams.SignetId.verify_with', dev)
+        self.assertIn('rust_streams.release.content.Sink.push_loop.body', check.EXECUTIONS['Source.Stream.model'])
+        self.assertIn('rust_host.release.Signet.sign_from_r_x', check.EXECUTIONS['Source.Stream.issue'])
+        self.assertIn('rust_host.release.one_time.verify_core', check.EXECUTIONS['Source.Stream.inspect'])
+        self.assertIn('Source.Digest.compared', check.SAFETY_CHAINS['Source.Stream.accepted'])
+        self.assertIn('Blake3.keyed_hash', check.SAFETY_CHAINS['Source.Stream.changedBytes'])
+        self.assertIn('Blincs.verify', check.SAFETY_CHAINS['Source.Stream.everyReply'])
+        self.assertIn('Blincs.sign', check.SAFETY_CHAINS['Source.Stream.exchange'])
         self.assertIn('rust_farms.one_time.sign_hypertree_host', dev)
         self.assertIn('blincs_verify.SignetId.verify', dev)
         self.assertIn('rust_host.Signet.sign_once', dev)
@@ -175,8 +184,8 @@ class TestBlincsVerify(unittest.TestCase):
 
     def test_wrapping_inventory_and_pin(self):
         pins = release_profile.WRAPPING
-        self.assertEqual(len(pins), 17)
-        self.assertEqual(sum(ops for _, _, ops, _ in pins.values()), 497)
+        self.assertEqual(len(pins), 18)
+        self.assertEqual(sum(ops for _, _, ops, _ in pins.values()), 498)
         self.assertEqual(sum(shifts for _, _, _, shifts in pins.values()), 199)
         for sha, b3, ops, shifts in pins.values():
             self.assertRegex(sha, '^[0-9a-f]{64}$')
@@ -210,6 +219,55 @@ class TestBlincsVerify(unittest.TestCase):
                     release_profile.audit('Selector', d, r)
             with self.assertRaisesRegex(AssertionError, 'unexpected wrapping'):
                 release_profile.inventory(b'Std.U64.wrapping_new')
+
+    def test_stream_bindings_preserve_feed_sites_and_real_release_arithmetic(self):
+        folder = extract_lib.proof_dir('Streams')
+        bound = (folder / 'Funs.lean').read_bytes()
+        typed = 'let (primary1, recheck1) := show State × State from'.encode()
+        raw = bound.replace(typed, b'let (primary1, recheck1) :=')
+        raw = raw.replace(b'FeedMut', b'core.ops.function.FnMut').replace(b'FeedFn', b'core.ops.function.Fn')
+        raw = raw.replace(b'variable [svc : Calls]\n', b'').replace(b'response', b'randomness')
+        self.assertEqual(extract_lib.bind_slice_bytes('Streams', 'Funs.lean', raw), bound)
+        edited = extract_lib.bind_feeders(raw)
+        self.assertEqual(edited.count(b'FeedMut'), 3)
+        self.assertEqual(edited.count(b'FeedFn'), 7)
+        self.assertEqual(edited.count(b'core.ops.function.FnOnce'), raw.count(b'core.ops.function.FnOnce'))
+        self.assertEqual(edited.count(typed), 1)
+        for wrong in (edited, raw.replace(b'.call produce sink', b'.call produce other'),
+                      raw.replace(b'_, sink1, call_mut_back', b'_, sink1, _'),
+                      raw.replace(b'res, sink1, call_back', b'res, _, call_back'),
+                      raw.replace(b'core.ops.function.FnMut', b'core.ops.function.Fn', 1),
+                      raw.replace(b'let (primary1, recheck1)', b'let (recheck1, primary1)'),
+                      raw + b'core.ops.function.Fn T', raw + b'FeedMut'):
+            with self.assertRaises(AssertionError):
+                extract_lib.bind_feeders(wrong)
+        # Test the delta checker, not a replacement used to build the proof.
+        rel = raw.replace(b'params.WIRE_SALT_OFF + params.SALT_LEN',
+                          b'lift (Std.Usize.wrapping_add params.WIRE_SALT_OFF params.SALT_LEN)')
+        release_profile.audit('Streams', raw, rel)
+        for old in (b'.call produce sink', b'params.SALT_LEN', b'len1 != recheck.total_bytes'):
+            self.assertIn(old, raw)
+            with self.assertRaises(AssertionError):
+                release_profile.audit('Streams', raw.replace(old, b'bad'), rel)
+
+    def test_stream_template_changes_are_not_silent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pins = {}
+            for name in extract_lib.STREAM_TEMPLATES:
+                (root / name).write_bytes(name.encode())
+                pins[name] = (extract_lib.sha(name.encode()), release_profile.blake3.hash(name.encode()).hex())
+            self.assertEqual(set(pins), {'TypesExternal_Template.lean', 'FunsExternal_Template.lean'})
+            with patch.dict(extract_lib.STREAM_TEMPLATES, pins):
+                extract_lib.stream_signatures(root)
+                for name in pins:
+                    (root / name).write_bytes(b'changed')
+                    with self.assertRaises(AssertionError):
+                        extract_lib.stream_signatures(root)
+                    (root / name).write_bytes(name.encode())
+                (root / 'Other_Template.lean').touch()
+                with self.assertRaises(AssertionError):
+                    extract_lib.stream_signatures(root)
 
     def test_only_shift_counts_get_converted(self):
         raw = (b'lift (Std.U64.wrapping_shl 1#u64 54#i32)\n'
@@ -333,10 +391,11 @@ class TestBlincsVerify(unittest.TestCase):
             if sl == 'QuickVerify':
                 self.assertTrue({'QuickVerify/Release', 'QuickVerify/Funs'} <= {m for _, _, m in cone})
             slices.add(sl)
-        self.assertEqual(len(names), 40)
+        self.assertEqual(len(names), 54)
         self.assertEqual(slices, set(extract_lib.ALL) - {'Compare'})
         self.assertEqual({c[4] for c in controls.RELEASE_CONTROLS}, set(release_profile.MODULES))
-        self.assertEqual(len(controls.RELEASE_CONTROLS), 23)
+        self.assertEqual(len(controls.RELEASE_CONTROLS), 37)
+        self.assertEqual(len(controls.STREAM_CONTROLS), 14)
         self.assertEqual(Counter(controls.control_profile(sl, mod) for *_, sl, mod in controls.BASE_CONTROLS),
                          {'dev': 10, 'release': 6, 'dev+release': 1})
 
@@ -345,8 +404,9 @@ class TestBlincsVerify(unittest.TestCase):
             self.assertEqual(controls.control_profile(sl, mod), 'release')
             path = controls.cone_to_target(sl, mod)
             self.assertEqual(path[0], ('mine', check.GENERATED, 'Rel/' + sl))
-            self.assertTrue(mod.startswith('Profile'))
-            self.assertTrue(all(m.startswith(('Profile', 'Rel/', 'Rebind/')) for _, _, m in path))
+            prefix = 'Stream' if sl == 'Streams' else 'Profile'
+            self.assertTrue(mod.startswith(prefix))
+            self.assertTrue(all(m.startswith((prefix, 'Rel/', 'Rebind/')) for _, _, m in path))
         with self.assertRaises(AssertionError):
             controls.cone_to_target('Farms', 'ProfileSelector')
         self.assertIn('Rebind/Digits', [m for _, _, m in controls.cone_to_target('Proofmasks', 'ProfileDigits')])
@@ -409,6 +469,26 @@ class TestBlincsVerify(unittest.TestCase):
         for no in (yes + '\n⊢ True', '⊢ True\n\ncase next\n⊢ ' + yes, '⊢ 28#i32 = 28#i32'):
             with self.assertRaises(AssertionError):
                 controls.require_goal('wrong_rank_window', goal, goal + '\n' + no)
+
+    def test_stream_controls_require_a_disagreement_in_the_intended_goal(self):
+        for name, _, _, _, sl, target in controls.STREAM_CONTROLS:
+            self.assertEqual(sl, 'Streams')
+            self.assertEqual(controls.control_profile(sl, target), 'release')
+            self.assertTrue(target.startswith('Stream'))
+            snippets = controls.GOALS[name]
+            self.assertTrue(snippets)
+            err = target + '.lean:1:2: error: unsolved goals'
+            message = ' … '.join(snippets)
+            controls.require_goal(name, err, f'{err}\n⊢ {message}')
+            for bad in (f'{message}\n⊢ True', f'⊢ True\n\nHint: {message}', f'⊢ {message}\n{err}\n⊢ unrelated'):
+                with self.assertRaises(AssertionError):
+                    controls.require_goal(name, err, f'{err}\n{bad}')
+        line = 'StreamHistory.lean:27:11: error: Application type mismatch: The argument'
+        goal = 'x { «end» := 0#usize }\n  release.content.Sink.push s s_1 = ok (t, f)'
+        marker = 'but is expected to have type'
+        controls.require_goal('drop_update', line, f'{line}\nrfl\n{marker}\n{goal}')
+        with self.assertRaises(AssertionError):
+            controls.require_goal('drop_update', line, f'{line}\n{goal}\n{marker}\n  True')
 
     def test_partial_or_unexpected_translation_notices(self):
         with tempfile.TemporaryDirectory() as temp:

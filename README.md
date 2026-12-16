@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Runtime Profile & Platforms
 
 - **Memory:** Host `Signet` keeps a `512 KiB` rebuildable layer-2 Merkle cache (`TopCache`, `h = 0..=14`) plus reusable thread-local scratch. `SignetId::verify` and `crates/blincs-verify` are stack-only (`0 B` heap, `0 B` lookup tables). `#![no_std]` `CompactSignet` uses `0 B` heap and a `4 KiB` external Flash cache.
-- **Streaming & `#![no_std]`:** `Signet::imprint_with` calls the message closure twice and returns `Err(ImprintError::StreamChanged)` if the stream changes between passes; `SignetId::verify_with` and `crates/blincs-verify` (`#![forbid(unsafe_code)]`) verify in one forward pass (`SignetId::verify_streaming` needs `0 B` signature buffer).
+- **Streaming & `#![no_std]`:** `Signet::imprint_with` checks the byte count and the keyed salt digest on its second pass. A mismatch gives `ImprintError::StreamChanged`. Feed the same bytes both times; the chunk boundaries may differ. `SignetId::verify_with` reads the message once. The separate `blincs-verify` crate can read a signature in one forward pass without storing the entire signature.
 - **Platforms:** Host (`std`): Linux (`x86_64`, `aarch64`, `riscv64`), macOS (`aarch64`), Windows (`x86_64`). `#![no_std]`: bare-metal `x86_64`, `aarch64`, `riscv64`, and Arm Cortex-M33/M55 (`thumbv8m.main-none-eabi{,hf}`).
 - **Signing budget & fault hardening:** Rotate each key within **10^9 (one billion) signatures** across all replicas, and see [`SECURITY.md`](SECURITY.md) for randomness, `glitch-hardening`, and crash-only rules.
 
@@ -65,6 +65,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Run `python3 tools/verify/run.py --controls` on your checkout. The [Lean 4 proofs](tools/verify/README.md) cover the host slice API and both in-memory verification clients in **Cargo dev and release**, targeting `aarch64-apple-darwin`. Given the supplied seed and hedge and the stated lower-service contracts, the signer returns the exact specified 6,656 bytes. Both clients give the specified decision on **any** candidate, including invalid signatures. This includes release arithmetic and reuse of the host signing workspace.
 
 Even without assuming correct hashes, wrong wire lengths cannot pass, and `Signet::imprint` cannot return bytes unless its self-check accepted those bytes. With `glitch-hardening`, a mismatch anywhere in the two results prevents release. The proof checks the feature's gate with the default workers.
+
+For [streamed messages](tools/verify/README.md#streamed-messages), the host `imprint_with` proof checks what happens even when a source changes. Under the incremental hash and worker contracts, **the bytes signed are those of the second pass**. Different bytes could pass the check only with equal lengths and a keyed BLAKE3 collision. This is not a guarantee that a file stayed unchanged. An overflow past `u64::MAX` sticks even if the producer ignores it. The host `verify_with` proof distinguishes an overlong message, a producer error and an invalid signature.
 
 For in-memory messages of **0–64 bytes**, the proofs also check how both signing passes and the standalone verifier hash the original message. In the model, with a supplied seed and hedge and the other services working, even failure of all long-message hash workers leaves the signature and verification decisions unchanged. This does not remove the need for startup, secure randomness or general hashing elsewhere in the product.
 

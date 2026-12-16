@@ -89,14 +89,14 @@ jobs:
           cargo test --workspace --doc --locked
 
   verify_lean:
-    name: Lean 4 verification (dev + release Rust -> BLINCS -> SLINCS-128 -> MU-EUF-CMA + 40 controls)
+    name: Lean 4 verification (dev + release Rust -> BLINCS -> SLINCS-128 -> MU-EUF-CMA + 54 controls)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
 
-      - name: Run completeness tests, 25 dev and 25 release slices, 345 Lean modules, kernel replays and 40 controls
+      - name: Run completeness tests, 26 dev and 26 release slices, 360 Lean modules, kernel replays and 54 controls
         run: |
           python3 tools/verify/test_verify.py
           python3 tools/verify/run.py --jobs 3 --controls

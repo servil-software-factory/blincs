@@ -2,7 +2,7 @@
 """One-command, hash-pinned runner for BLINCS's end-to-end Rust -> BLINCS -> SLINCS-128
 -> SlincsV2Capped MU-EUF-CMA Lean 4 verification suite (Rule #8).
 
-    python3 tools/verify/run.py                 # 25 dev + 25 release slices, 345 Lean modules and two kernel replays
+    python3 tools/verify/run.py                 # 26 dev + 26 release slices, 360 Lean modules and two kernel replays
     python3 tools/verify/run.py --controls      # also re-extract and reject planted semantic Rust faults
     python3 tools/verify/run.py --bootstrap-only
 

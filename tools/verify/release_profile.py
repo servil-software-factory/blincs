@@ -21,6 +21,8 @@ assert Path(blake3.__file__).resolve() == REFERENCE / 'blake3.py'
 # release, of which shifts. The explicit core.num.*.wrapping_* intrinsics
 # are common to both profiles, not part of these counts.
 WRAPPING = {
+    'Streams': ('3900f4c6bc2a40a46939d5c3999a3a92cdece8a50c6b010a046c4ad8d16fb90b',
+                'b36962f79838640b48f861cf6339ddbb9a20075102eaa5ec4a5a570bcb358db2', 1, 0),
     'Selector': ('8561e1dfbeed92d77f355b831796ed4336d28a3587a3ab37642d9d1fe31624ea',
                  '2abd82826c6654ceae8c421400bc0e9e65e39585f02aa9b89cc39b7732c07402', 7, 4),
     'BlincsVerify': ('ee2ff0eb8c815c80fa3b466537f3c863e9ac4fc4125366871283a8e6ac7e953b',
@@ -78,6 +80,12 @@ _ARG = rb'([.\w#]+)'
 def audit(sl: str, dev: bytes, rel: bytes) -> None:
     sha, b3, ops, shifts = WRAPPING[sl]
     assert (sha256(rel).hexdigest(), blake3.hash(rel).hex()) == (sha, b3), f'{sl}: unreviewed release translation'
+    if sl == 'Streams':
+        # Only the addition at the start of verification differs. Both
+        # real files compile; no replaced expression is a proof input.
+        checked = 'let i ← params.WIRE_SALT_OFF + params.SALT_LEN'.encode()
+        wrapped = 'let i ← lift (Std.Usize.wrapping_add params.WIRE_SALT_OFF params.SALT_LEN)'.encode()
+        assert dev.count(checked) == rel.count(wrapped) == 1 and dev.replace(checked, wrapped) == rel
     if sl == 'Farms':
         # The dev length assertion checks the product before recomputing it.
         twice = 'let _ ← 8#usize * params.N\n  let i2 ← lift (Std.Usize.wrapping_mul 8#usize params.N)'.encode()

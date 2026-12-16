@@ -40,8 +40,13 @@ _ADDR = ' '.join(
 # These small slices treat the callee results as arbitrary. Keep the
 # pre-output checks themselves transparent, including the hardened loop.
 _GATE_CUTS = 'randomness::_ content::derive_r_x_from_slice one_time::verify_core _::sign_once'
-GATES = ('Intake', 'Barrier', 'Harden', 'ShortHost', 'Blockgate', 'QuickVerify')
+GATES = ('Intake', 'Barrier', 'Harden', 'ShortHost', 'Blockgate', 'QuickVerify', 'Streams')
 PLAN = {
+    'Streams': (
+        'root', 'streams', 'rust_streams', 'Signet::imprint_with content::Sink::update SignetId::verify_with',
+        'randomness::_ _::sign_from_r_x params::_::derive_k_salt params::_::derive_k_msg params::_::finalize_h_msg '
+        '_::split one_time::verify_core params::t_k_msg params::t_h_msg_fin',
+    ),
     'ShortHost': ('root', 'short_host', 'rust_short_host', 'content::derive_r_x_from_slice',
                   'params::_::derive_k_salt params::_::derive_k_msg params::_::finalize_h_msg'),
     'QuickVerify': ('verify', 'quick_verify', 'rust_quick', 'SignetId::verify',
@@ -114,6 +119,7 @@ ALL = tuple(PLAN) + tuple(LOWER_PLANS)
 DUAL = ALL
 
 BIND_PLAN = {
+    'Streams': ('rust_streams', '[svc : Calls]'),
     'Blockgate': ('rust_blockgate', '[gate : Routes]'),
     'ShortHost': ('rust_short_host', '[ops : Calls]'),
     'QuickVerify': ('rust_quick', '[ops : Calls]'),
@@ -236,6 +242,53 @@ def stage_consumer(src_root: Path, work_dir: Path, env: dict) -> Path:
     return cdir
 
 
+# Pin the complete external interface of the mutable producer slice, not
+# just its call sites. The identical templates in both profiles describe
+# the generic callback fields *before* binding their mutable arguments.
+STREAM_TEMPLATES = {
+    'TypesExternal_Template.lean': ('c5decfeacc1eddad23cc406e080b87ab494d55a7f4b39e2dca692e95355f86eb',
+                                    '3006d2da5e59b4f41bfb6ce01b8bc4704fcfe79b78d7dffb9026e17eaecf7a4e'),
+    'FunsExternal_Template.lean': ('b3cff3e93264d6a7ca76d3501068855d161e123495a4275e2bde16221412c84b',
+                                   'c3a26c90fc4d28d76c8738eb320951c2871cff89ea09c9a153f37a90a02c334a'),
+}
+
+
+def stream_signatures(folder: Path) -> None:
+    assert {f.name for f in folder.glob('*_Template.lean')} == STREAM_TEMPLATES.keys()
+    for name, expected in STREAM_TEMPLATES.items():
+        raw = (folder / name).read_bytes()
+        assert (sha(raw), release_profile.blake3.hash(raw).hex()) == expected, f'review Streams/{name}'
+
+
+def bind_feeders(source: bytes) -> bytes:
+    """Bind only the Fn/FnMut descriptors, including their shared adapters.
+
+    Aeneas emits a returned Sink and a loan writeback in both calls. The
+    built-in trait types lack those fields. FnOnce (including map_err and
+    checked_add) is unchanged. No expression or callback argument is edited.
+    """
+    original = source
+    for pattern, method in (('res, _, sink1, call_mut_back', 'call_mut'), ('res, sink1, call_back', 'call')):
+        header = f'let ({pattern}) ←'.encode()
+        use = f'.{method} produce sink'.encode()
+        assert source.count(header) == source.count(use) == 1
+        assert source.partition(header)[2].splitlines()[1].endswith(use)
+    for name, new, count in ((b'FnMut', b'FeedMut', 3), (b'Fn', b'FeedFn', 7)):
+        old = b'core.ops.function.' + name
+        assert new not in original
+        source, n = re.subn(rb'\b' + re.escape(old) + rb'\b', new, source)
+        assert n == count, (name, n)
+    # The two reconstructed references share one match expression. Lean's
+    # do elaborator needs its product type before it can split this pattern.
+    pair = b'let (primary1, recheck1) :='
+    typed = pair + ' show State × State from'.encode()
+    assert source.count(pair) == 1 and typed not in source
+    source = source.replace(pair, typed)
+    recovered = source.replace(b'FeedMut', b'core.ops.function.FnMut').replace(b'FeedFn', b'core.ops.function.Fn')
+    assert recovered.replace(typed, pair) == original
+    return source
+
+
 def bind_slice_bytes(sl: str, filename: str, source: bytes) -> bytes:
     """Apply the audited binder/disambiguation transform from raw Aeneas output to proof/<sl>/<file>."""
     assert not re.search(rb'\b(?:admit|sorry|sorryAx|axiom|unsafe|native_decide|extern)\b', source)
@@ -268,7 +321,9 @@ def bind_slice_bytes(sl: str, filename: str, source: bytes) -> bytes:
     assert source.count(tag) == 1, (sl, filename)
     if filename == 'Funs.lean' and bind:
         source = source.replace(tag, tag + f'variable {bind}\n'.encode(), 1)
-    if sl in ('Host', 'Issue', 'Barrier', 'Harden') and filename == 'Funs.lean':
+    if sl == 'Streams' and filename == 'Funs.lean':
+        source = bind_feeders(source)
+    if sl in ('Host', 'Issue', 'Barrier', 'Harden', 'Streams') and filename == 'Funs.lean':
         draw = b'randomness.Randomness.' + (b'draw_for_keygen_64' if sl == 'Issue' else b'draw')
         before = [b'(randomness : randomness.Randomness)', draw + b' randomness\n']
         after = [b'(response : randomness.Randomness)', draw + b' response\n']
@@ -664,6 +719,9 @@ def extract_all(src_root: Path, work_dir: Path, env: dict, jobs: int = 4) -> tup
             other = extract_lower_slice(sl, src_root, consumer_dir, core_src, rel, env, release=True)
         raw = (rel / 'Funs.lean').read_bytes()
         check_dual(sl, meta, other, bodies=((d / 'Funs.lean').read_bytes(), raw))
+        if sl == 'Streams':
+            stream_signatures(d)
+            stream_signatures(rel)
         other['wrapping_sites'], other['wrapping_shifts'] = release_profile.inventory(raw)
         other['functions_blake3'] = release_profile.blake3.hash(raw).hex()
         if sl == 'QuickVerify':

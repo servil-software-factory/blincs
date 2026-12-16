@@ -11,7 +11,7 @@ of the machine running the checker. A successful run is not a certificate
 for a compiled binary or every build configuration.
 
 ```sh
-python3 tools/verify/run.py --controls    # fresh proofs, kernel replays, then 40 planted Rust faults
+python3 tools/verify/run.py --controls    # fresh proofs, kernel replays, then 54 planted Rust faults
 python3 tools/verify/test_verify.py       # fast completeness, pin and failure-path tests
 ```
 
@@ -54,6 +54,67 @@ no premise about the hash or signing workers.
   is the one in the extracted signer. `black_box` has identity value semantics.
   This is not a timing or physical fault-resistance result. See
   [HardenProof.lean](proof/HardenProof.lean).
+
+## Streamed messages
+
+`Signet::imprint_with` takes a producer, not a file handle. The producer may
+return different bytes on its two calls. We represent each observation by a
+finite list of actual `Sink::update` arguments (empty writes included) and a
+producer result. We do **not** assume equal contents or chunk boundaries.
+
+- [StreamSink](proof/StreamSink.lean) and [StreamHistory](proof/StreamHistory.lean)
+  check the extracted count conversion, checked addition, single-hasher path
+  and paired 16 KiB update loop. The limit is **2^64−1 bytes**. An update that
+  would exceed it is rejected as a whole: neither hasher takes any part of
+  it, the previous count is unchanged and subsequent updates are ignored.
+- [StreamPass](proof/StreamPass.lean) follows the returned mutable loans
+  through finalization. The first digest is of the first bytes. On pass two
+  both hashers receive exactly the second bytes. Overflow wins even if the
+  producer also returns an error. Without overflow, a producer error returns
+  the original error value. [StreamErrors](proof/StreamErrors.lean) checks
+  both failure paths and `StreamChanged` on a length or salt mismatch.
+- [StreamAccept](proof/StreamAccept.lean) gives an **iff** for returning a
+  particular signature, with arbitrary draw, digest and signer replies.
+  Both producers must succeed, both lengths must fit and be equal, and
+  the full salt digest under the original derived key must match. The
+  signer gets that salt and the challenge from the second message digest.
+- [StreamEnd](proof/StreamEnd.lean) connects these calls to the release
+  workers below. `exchange` starts at seed construction and signs and verifies
+  one message split three potentially different ways. `secondBytes` shows
+  that **even if different messages pass**, the signature is the specified
+  6,656 bytes for the second message and the signature self-check accepted
+  those bytes. `changedBytes` exhibits an equal-length collision in C2SP
+  keyed BLAKE3 under the salt key. This does not prove collisions impossible,
+  file stability, or which external file supplied the bytes.
+- `everyReply` covers `SignetId::verify_with` for any typed key and imprint,
+  including a bad imprint. It gives the specification's verdict on a complete
+  feed and distinguishes `StreamTooLong`, `Producer(e)` and `InvalidImprint`.
+  This is the host's **message** stream, not `blincs-verify`'s separate
+  `verify_streaming` which consumes a **signature**. Where a mathematical
+  slice represents an arbitrary legal byte count we assume 64-bit sizes.
+
+**Boundary.** [StreamFeed](proof/StreamFeed.lean) specifies the producer
+observations, including the final loan projections. `arbitrary` gives a
+joint witness for any two traces in the reply model. It is not a proof of
+callback implementations, interior mutability, the `Write` trait, I/O or
+borrow safety. [The value model](proof/Streams/FunsExternal.lean) represents
+keyed incremental hashers by their key and absorbed bytes, not a claim that
+runtime hashers buffer the input. It assumes a valid update appends once.
+`Keyed` separately specifies the incremental finalization service; it is
+**not** a proof of `blake3-servil-core`'s incremental implementation.
+[StreamBridge](proof/StreamBridge.lean) installs the existing release key,
+signing and verification workers; `profiles` proves the dev and release
+stream callers agree under the same replies, including failures. These
+results concern the default host feature set. They do not change the slice
+security experiment or extend it to adaptive streams.
+
+The pinned prelude's generic `Fn` and `FnMut` types omit the updated mutable
+argument and nested loan writeback. The generated calls require both fields.
+[The binder](extract_lib.py) specializes only the producer descriptors and
+shared-reference adapters, preserving the calls. It annotates the inferred
+pair of returned hashers so Lean can split the pattern, checks a byte-for-byte
+inverse and pins both external templates. The release `verify_with` addition
+at the end of the salt slice is the only differing operation.
 
 ## What changes if long-message hashing is unavailable?
 
@@ -105,7 +166,7 @@ This neither adds a short-only protocol nor removes the general hash from
 the product. In particular the OS randomness path is **not** replaced by a
 single compression: the key-generation ratchet uses 72 bytes. Startup,
 allocation, the supplied seed/hedge and the lower services still matter. No
-claim about the compact signer, `no_std` host or streaming paths.
+claim that the compact signer, `no_std` host or streaming paths have this locality property.
 
 ## Connecting successful operations to the specification
 
@@ -155,7 +216,7 @@ workers for the corresponding profile, not a second independent implementation.
 The model assumes the extraction and external adapters, successful allocation
 and scoped borrows, and the specified randomness replies and platform
 observations. No proof here of OS entropy, constant time, `CompactSignet`,
-streaming correctness, the Rust/LLVM toolchain or the native instructions.
+external I/O, the Rust/LLVM toolchain or the native instructions.
 See [SECURITY.md](../../SECURITY.md) for operational requirements.
 
 ## How the release proof works
@@ -173,8 +234,8 @@ point, not a test bound or a fuel parameter.
   bindings too. `Issue` and `Intake` need release callees, so we compile
   them separately. `QuickVerify` has its own two bodies for a checked vs
   wrapping addition.
-- [release_profile.py](release_profile.py) pins **17** other changed raw
-  release files by SHA-256 and BLAKE3. They contain 497 `Std` wrapping sites
+- [release_profile.py](release_profile.py) pins **18** other changed raw
+  release files by SHA-256 and BLAKE3. They contain 498 `Std` wrapping sites
   (one also present after a checked multiply on dev). These counts exclude
   explicit `core.num` intrinsics common to the profiles. There is no textual
   substitution of checked operators for wrapping ones. The Lean prelude
@@ -182,7 +243,7 @@ point, not a test bound or a fuel parameter.
   only the explicit count conversion at 199 shifts, check a byte-for-byte
   inverse, and prove in `Keeps.{unsigned_count,signed_count}` that it preserves
   the effective count modulo every Rust unsigned word width.
-- All 19 fresh `Rel` modules come from real release translations. The only
+- All 20 fresh `Rel` modules come from real release translations. The only
   other changes after the ordinary binder are scoping, qualification and
   importing the [release adapters](proof/Rebind). Inspect the files under
   `check/release/` and `check/generated/Rel/`. The host and standalone
@@ -194,7 +255,7 @@ point, not a test bound or a fuel parameter.
 ## What CI checks
 
 - [extract_lib.py](extract_lib.py) runs pinned Charon 0.1.341 and Aeneas
-  `nightly-2026.12.12-b89ab1e` on 25 dev slices plus 25 release repeats.
+  `nightly-2026.12.12-b89ab1e` on 26 dev slices plus 26 release repeats.
   It checks the target, runtime checks, Cargo archives and source files.
   Both profiles must have identical local inputs, types and external
   templates. The development modules must match the checked-in ones after
@@ -204,21 +265,24 @@ point, not a test bound or a fuel parameter.
   against [DigestBlock.lean](proof/DigestBlock.lean). The known generator
   notices concern unused `Step` methods and the `Iterator::zip` specialization
   modeled in [Office/FunsExternal.lean](proof/Office/FunsExternal.lean).
-- [check.py](check.py) rebuilds 345 modules with Lean 4.36.0, treating Lean
-  warnings as errors. It audits 78 theorem roots in one export for standard
+- [check.py](check.py) rebuilds 360 modules with Lean 4.36.0, treating Lean
+  warnings as errors. It audits 106 theorem roots in one export for standard
   axioms only (`propext`, `Classical.choice`, `Quot.sound`), checks 36 required paths
   from the dev deployment, 69 release paths from `Source.Profile.Game.deployment`
-  and 153 additional safety paths. The simulation proofs must refer to dev code;
+  and 214 additional safety paths. The simulation proofs must refer to dev code;
   the release executions must not call those functions. A separate traversal
-  from seven definitions checks 70 execution paths without following theorems
-  and rejects references to the 653 dev definitions of the separately bound
+  from ten definitions checks 101 execution paths without following theorems
+  and rejects references to the 681 dev definitions of the separately bound
   slices. Both `leanchecker` and `leanchecker-paranoid` replay the same export.
   Retained evidence is in `check/summary.json` and `check/kernel/proof.ndjson`.
 - [controls.py](controls.py) changes only disposable copies. The first 17
   controls exercise the original specifications and gates (10 dev, 6 release,
   one in both). In the last of those, the two standalone message counters
-  still agree, but both are wrong. The 23 release-only transfer controls
-  hold dev fixed and cover every `Rel` module. Examples include overlapping
+  still agree, but both are wrong. The 37 release-only controls hold dev
+  fixed and cover every `Rel` module. Fourteen change the stream calls,
+  including sticky overflow, which bytes reach each hasher, the two lengths,
+  digest and key order, comparison, error tags, signing arguments and verifier
+  verdict. Other examples include overlapping
   selector bytes, the wrong mask window, misrouted chain counters, an
   undersized scratch vector, a repeated seed byte, swapped salt and challenge,
   skipped capture, accepting a key prefix, and a third chunk on a two-chunk

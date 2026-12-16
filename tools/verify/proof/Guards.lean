@@ -8,7 +8,7 @@ import Barrier.Funs
 open Aeneas Aeneas.Std Result
 namespace Source.Guards
 
-private theorem finishes {α β : Type} {a : Result α} {f : α → Result β} {y : β} :
+theorem finishes {α : Type u} {β : Type v} {a : Result α} {f : α → Result β} {y : β} :
     Std.bind a f = ok y ↔ ∃ x, a = ok x ∧ f x = ok y := by
   cases a <;> simp only [bind_ok,bind_vis,bind_div,vis_not_ok,div_not_ok,ok.injEq,
     exists_eq_left',false_and,exists_false]

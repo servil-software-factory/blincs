@@ -15,11 +15,13 @@
 
 ## Source-level verification
 
-[The Lean suite](tools/verify/README.md) extracts 25 Rust slices for `aarch64-apple-darwin` in **both dev and release**. It checks the host signer, including reuse of its workspaces, and both in-memory verification clients against the executable specification. The release proof uses the real wrapping operations, not a build with overflow checks turned back on. For 0–64 bytes, the signing and verification results do not depend on replies from long-message hash workers. The `glitch-hardening` comparison is checked with default-feature workers.
+[The Lean suite](tools/verify/README.md) extracts 26 Rust slices for `aarch64-apple-darwin` in **both dev and release**. It checks the host signer, including reuse of its workspaces, and both in-memory verification clients against the executable specification. The release proof uses the real wrapping operations, not a build with overflow checks turned back on. For 0–64 bytes, the signing and verification results do not depend on replies from long-message hash workers. The `glitch-hardening` comparison is checked with default-feature workers.
 
-The capped multi-user bound applies to fresh-message forgeries under the stated lower-service contracts and experiment assumptions. This does not certify machine code, entropy, timing, physical fault resistance, streaming or the compact signer.
+The [message stream proofs](tools/verify/README.md#streamed-messages) check `Sink::update`, both passes of `Signet::imprint_with`, and `SignetId::verify_with` on finite update histories. A successful signature matches the specification on the second observation. A change that passes the check would give an equal-length keyed BLAKE3 collision. This assumes the incremental hash contract and producer writebacks. It is not a proof of an I/O implementation, file identity, or `blincs-verify`'s streamed-signature API.
 
-CI builds 345 Lean modules, exports 78 theorem roots, checks that release execution paths do not call dev bodies in place of release functions, and replays the certificate with both Lean kernel checkers. Its **40 planted Rust faults** (including 23 testing release against clean dev) are separate from the 23 native test controls above. A failed extraction, failed prerequisite, timeout, lint alone or mixed unrelated error is not a proof rejection.
+The capped multi-user bound applies to fresh-message forgeries in the slice experiment under its stated assumptions. It does not extend that experiment to changing streams or certify machine code, entropy, timing, physical fault resistance or the compact signer.
+
+CI builds 360 Lean modules, exports 106 theorem roots, checks that release execution paths do not call dev bodies in place of release functions, and replays the certificate with both Lean kernel checkers. Its **54 planted Rust faults** (including 37 testing release against clean dev) are separate from the 23 native test controls above. A failed extraction, failed prerequisite, timeout, lint alone or mixed unrelated error is not a proof rejection.
 
 ## Reproduction commands
 

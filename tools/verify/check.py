@@ -25,7 +25,7 @@ import extract_lib
 import release_profile
 from run import fresh_dir
 
-MODULES = 345
+MODULES = 360
 RUST = '739adecd444342128b4ef32cbbd8352856cb1651'
 CHARON = '0.1.341'
 AENEAS = 'nightly-2026.12.12-b89ab1e'
@@ -76,6 +76,12 @@ ROOTS.extend('Source.Profile.' + name for name in '''
     Startup.observed End.generate_error End.exchange Trial.transcript Game.same_event Game.mu_euf Game.deployment
     Checks.framing Checks.lengths Checks.checked Offline.signing Offline.verification Offline.unavailable
     Offline.candidate Offline.roundtrip
+'''.split())
+
+ROOTS.extend('Source.Stream.' + name for name in '''
+    total push refused fits ignored overflow arbitrary pass recheck derivation signing
+    accepted replay collision drawFailure firstError secondError changed verify profiles
+    stable sameVerdict possibleDigest exchange decision everyReply secondBytes changedBytes
 '''.split())
 
 REQUIRED_CHAIN = (
@@ -131,6 +137,26 @@ RELEASE_CHAIN = tuple('''
 # The proofs are *supposed* to depend on dev. The release execution itself
 # must not accidentally resolve a cut to a dev function of the same name.
 EXECUTIONS = {
+    'Source.Stream.issue': tuple('''
+        rust_streams.release.Signet.imprint_with rust_streams.release.content.derive_r_x_from_stream
+        rust_streams.release.content.hash_message_with rust_streams.release.content.hash_message_with_recheck
+        rust_streams.release.content.Sink.new rust_streams.release.params.ct_eq_32
+        Source.Stream.services Source.Stream.link Source.Profile.Carry.workers
+        rust_host.release.params.SecretKey.derive_k_salt rust_host.release.params.PublicKey.derive_k_msg
+        rust_host.release.params.PublicKey.finalize_h_msg rust_host.release.Signet.sign_from_r_x
+        rust_host.release.Signet.sign_once rust_host.release.one_time.verify_core
+    '''.split()),
+    'Source.Stream.inspect': tuple('''
+        rust_streams.release.SignetId.verify_with rust_streams.release.content.hash_message_with
+        rust_streams.release.engine.HashEngine.compress_at Source.Stream.services Source.Stream.link
+        rust_host.release.SignetId.split rust_host.release.params.t_k_msg rust_host.release.params.t_h_msg_fin
+        rust_host.release.one_time.verify_core
+    '''.split()),
+    'Source.Stream.model': tuple('''
+        Source.Stream.Trace.run Source.Stream.updates rust_streams.release.content.Sink.update
+        rust_streams.release.content.Sink.push rust_streams.release.content.Sink.push_loop
+        rust_streams.release.content.Sink.push_loop.body rust_streams.blake3_servil_core.incremental.Hasher.update
+    '''.split()),
     'Source.Profile.Game.fresh': tuple('''
         Source.Profile.Memory.prepare Source.Profile.Trial.populate Source.Profile.Trial.play
         Source.Profile.Trial.published Source.Profile.Trial.issued Source.Profile.Carry.generate
@@ -187,6 +213,42 @@ def dev_bodies() -> set[str]:
 # Safety claims are separate from the capped experiment. Require paths
 # from their own exported roots, not just membership in the same export.
 SAFETY_CHAINS = {
+    'Source.Stream.profiles': (
+        'rust_streams.Signet.imprint_with', 'rust_streams.release.Signet.imprint_with',
+        'rust_streams.SignetId.verify_with', 'rust_streams.release.SignetId.verify_with',
+        'rust_streams.content.Sink.update', 'rust_streams.release.content.Sink.update', 'Source.Stream.wrapped',
+    ),
+    'Source.Stream.overflow': (
+        'Source.Stream.ignored', 'Source.Stream.refused', 'Source.Stream.push', 'Source.Stream.total',
+        'rust_streams.release.content.Sink.update', 'rust_streams.release.content.Sink.push_loop.body',
+    ),
+    'Source.Stream.accepted': (
+        'Source.Stream.signing', 'Source.Stream.derivation', 'Source.Stream.pass', 'Source.Stream.recheck',
+        'Source.Stream.written', 'Source.Stream.fits', 'Source.Stream.tooLong', 'Source.Stream.overflow',
+        'rust_streams.release.content.derive_r_x_from_stream', 'rust_streams.release.params.ct_eq_32',
+        'Source.Digest.compared', 'rust_streams.release.content.hash_message_with_recheck',
+    ),
+    'Source.Stream.changedBytes': (
+        'Source.Stream.accepted', 'Source.Stream.issue', 'Source.Stream.Keyed', 'Blincs.Spec.hash',
+        'rust_host.release.params.SecretKey.derive_k_salt', 'Blake3.keyed_hash',
+    ),
+    'Source.Stream.secondBytes': (
+        'Source.Stream.replay', 'Source.Stream.arbitrary', 'Source.Stream.stable', 'Source.Stream.accepted',
+        'Source.Profile.End.imprint', 'Source.Profile.Checks.checked', 'rust_host.release.Signet.sign_once',
+        'rust_host.release.one_time.verify_core', 'Blincs.Spec.sig',
+    ),
+    'Source.Stream.everyReply': (
+        'Source.Stream.decision', 'Source.Stream.sameVerdict', 'Source.Stream.verify', 'Source.Stream.pass',
+        'Source.Profile.Host.decision', 'rust_streams.release.SignetId.verify_with',
+        'rust_host.release.SignetId.verify_bytes', 'Blincs.verify',
+    ),
+    'Source.Stream.exchange': (
+        'Source.Stream.issue', 'Source.Stream.inspect', 'Source.Stream.stable', 'Source.Stream.sameVerdict',
+        'Source.Profile.End.exchange', 'Source.Profile.Office.linked', 'Source.Profile.Carry.generate',
+        'rust_streams.release.Signet.imprint_with', 'rust_streams.release.SignetId.verify_with',
+        'rust_host.release.Signet.from_seed', 'rust_host.release.Signet.sign_from_r_x',
+        'rust_host.release.one_time.verify_core', 'Blincs.sign',
+    ),
     'Source.Profile.Checks.lengths': (
         'Source.Profile.Checks.framing', 'rust_intake.release.host', 'rust_intake.release.standalone',
         'rust_intake.release.blincs.SignetId.Insts.CoreConvertTryFromShared0SliceU8TryFromSliceError.try_from',

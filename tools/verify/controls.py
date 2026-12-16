@@ -176,7 +176,37 @@ BASE_CONTROLS: tuple[Control, ...] = (
 # Modify *only* Cargo release and keep the checked dev side fixed. These
 # controls exercise the transfer proofs, not the positive translation pins.
 STANDALONE = 'crates/blincs-verify/src/lib.rs'
-RELEASE_CONTROLS: tuple[Control, ...] = (
+STREAM_CONTROLS: tuple[Control, ...] = (
+    ('overflow_not_sticky', 'src/content.rs', 'self.overflowed = true;', 'self.overflowed = false;',
+     'Streams', 'StreamSink'),
+    ('empty_recheck_update', 'src/content.rs', 'recheck.update(chunk);', 'recheck.update(&chunk[..0]);',
+     'Streams', 'StreamSink'),
+    ('drop_update', 'src/content.rs', 'let _ = self.push(bytes);', 'let _ = self.push(&bytes[..0]);',
+     'Streams', 'StreamHistory'),
+    ('first_length', 'src/content.rs', 'Ok(Some((*primary.finalize().as_bytes(), total_bytes)))',
+     'Ok(Some((*primary.finalize().as_bytes(), total_bytes ^ 1)))', 'Streams', 'StreamPass'),
+    ('second_length', 'src/content.rs', 'StreamRecheck { digest, recheck_salt, total_bytes }',
+     'StreamRecheck { digest, recheck_salt, total_bytes: total_bytes ^ 1 }', 'Streams', 'StreamPass'),
+    ('swap_recheck_outputs', 'src/content.rs', 'StreamRecheck { digest, recheck_salt, total_bytes }',
+     'StreamRecheck { digest: recheck_salt, recheck_salt: digest, total_bytes }', 'Streams', 'StreamPass'),
+    ('swap_recheck_keys', 'src/content.rs', 'hash_message_with_recheck(&k_msg, &k_salt, &feed)',
+     'hash_message_with_recheck(&k_salt, &k_msg, &feed)', 'Streams', 'StreamGate'),
+    ('allow_shorter_second', 'src/content.rs', 'len1 != recheck.total_bytes ||', 'len1 < recheck.total_bytes ||',
+     'Streams', 'StreamGate'),
+    ('invert_salt_check', 'src/content.rs', '!ct_eq_32(&r, &recheck.recheck_salt)',
+     'ct_eq_32(&r, &recheck.recheck_salt)', 'Streams', 'StreamGate'),
+    ('challenge_repeats_first_byte', 'src/content.rs', 'pk.finalize_h_msg(&recheck.digest)',
+     'pk.finalize_h_msg(&[recheck.digest[0]; 32])', 'Streams', 'StreamGate'),
+    ('sign_stream_reversed', 'src/lib.rs', 'Ok(self.sign_from_r_x(&r, &x))',
+     'Ok(self.sign_from_r_x(&x, &r))', 'Streams', 'StreamGate'),
+    ('changed_as_too_long', 'src/content.rs', 'return Err(ImprintError::StreamChanged);',
+     'return Err(ImprintError::StreamTooLong);', 'Streams', 'StreamGate'),
+    ('invert_stream_verdict', 'src/lib.rs', 'if verify_core(&pub_eng, &root, &x, &imprint.0)',
+     'if !verify_core(&pub_eng, &root, &x, &imprint.0)', 'Streams', 'StreamVerify'),
+    ('too_long_as_invalid', 'src/lib.rs', 'return Err(VerifyError::StreamTooLong);',
+     'return Err(VerifyError::InvalidImprint);', 'Streams', 'StreamVerify'),
+)
+RELEASE_CONTROLS: tuple[Control, ...] = STREAM_CONTROLS + (
     ('mask_wrong_direction', STANDALONE,
      'c.wrapping_mul(u64::from(fac)) >> tz', 'c.wrapping_mul(u64::from(fac)) << tz',
      'Masks', 'ProfileMasks'),
@@ -279,6 +309,23 @@ def proof_error(rc: int, output: str, module: str) -> str | None:
 # Pin the operands of the disagreement, not file positions or generated
 # binder names. A diagnostic about another subgoal is not evidence.
 GOALS = {
+    'overflow_not_sticky': ('ok (false, s,', 'overflowed := false', 'overflowed := true'),
+    'empty_recheck_update': ('(front x 16384) { «end» := 0#usize }', 'seen := xs ++ ↑x'),
+    'drop_update': ('x { «end» := 0#usize }', 'release.content.Sink.push s s_1', 'ok (t, f)'),
+    'first_length': ('word (data t.pieces).length ^^^ 1#u64', 'some (x, word (data t.pieces).length)'),
+    'second_length': ('word (data b.pieces).length ^^^ 1#u64', 'total_bytes := word (data b.pieces).length'),
+    'swap_recheck_outputs': ('digest := h1, recheck_salt := h', 'digest := x, recheck_salt := x_1'),
+    'swap_recheck_keys': ('second Calls.digest salt k b', 'second Calls.digest k salt b'),
+    'allow_shorter_second': ('↑w.total_bytes ≤ ↑n', 'r = w.recheck_salt', 'Calls.final', 'ImprintError.StreamChanged'),
+    'invert_salt_check': ('if r = w.recheck_salt then ok (core.result.Result.Err ImprintError.StreamChanged)',
+                          'if r = w.recheck_salt then do'),
+    'challenge_repeats_first_byte': ('w.digest.index_usize 0#usize', 'Array.repeat 32#usize i', 's.pk.root } w.digest'),
+    'sign_stream_reversed': ('Calls.sign (toHost s) x r', 'Calls.sign (toHost s) r x'),
+    'changed_as_too_long': ('else ok (core.result.Result.Err ImprintError.StreamTooLong)',
+                            'else ok (core.result.Result.Err ImprintError.StreamChanged)'),
+    'invert_stream_verdict': ('Calls.check', 'then ok (core.result.Result.Err VerifyError.InvalidImprint)',
+                              'then ok (core.result.Result.Ok ())'),
+    'too_long_as_invalid': ('VerifyError.InvalidImprint) = ok (core.result.Result.Err VerifyError.StreamTooLong)',),
     'mask_wrong_direction': ('>>> tz)', 'wrapping_shl (UScalar.cast UScalarTy.U32 tz)'),
     'forest_wrong_sibling': ('^^^ 1#usize', '^^^ 2#usize'),
     'wrong_rank_window': ('27#i32 = 28#i32',),
@@ -315,7 +362,8 @@ def require_goal(name: str, line: str, output: str) -> None:
     assert errors == [line], f'{name}: unexpected additional diagnostics: {errors}'
     detail = output.split(line, 1)[1]
     first = re.split(r"(?m)^(?:.+\.lean:\d+:\d+: error|'.+' (?:depends|does not depend))", detail, maxsplit=1)[0]
-    marker = 'but is expected to have type' if line.endswith('Type mismatch') else '⊢'
+    mismatch = line.endswith(('Type mismatch', 'Application type mismatch: The argument'))
+    marker = 'but is expected to have type' if mismatch else '⊢'
     goal = first.partition(marker)[2].partition('\n\n')[0]
     text = ' '.join(goal.split())
     assert all(part in text for part in GOALS[name]), f'{name}: wrong failed goal: {text[:1200]}'
@@ -331,8 +379,12 @@ def copy_workspace(dst: Path) -> None:
             shutil.copy2(src, dst / name)
 
 
+def release_body(target: str) -> bool:
+    return target.startswith(('Profile', 'Stream'))
+
+
 def control_profile(sl: str, target: str) -> str:
-    if target.startswith('Profile'):
+    if release_body(target):
         assert sl in release_profile.MODULES, (sl, target)
         return 'release'
     if sl == 'QuickVerify':
@@ -364,7 +416,7 @@ def cone_to_target(slice_name: str, target_mod: str) -> list[tuple[str, str, str
 
     # The dev types and functions are the clean reference in a profile
     # control. Force the changed function itself to be a target ancestor.
-    if target_mod.startswith('Profile'):
+    if release_body(target_mod):
         dirty = {'Rel/' + slice_name}
     else:
         dirty = {f'{slice_name}/Types', f'{slice_name}/Funs'}
@@ -471,7 +523,7 @@ def run_control(
     overlay_src = cdir / 'overlay_src'
     overlay_obj = cdir / 'overlay_obj'
     overlay_obj.mkdir()
-    if expected_mod.startswith('Profile'):
+    if release_body(expected_mod):
         assert release and ctrl in RELEASE_CONTROLS
         dirty = {'Rel/' + sl: bind_release_control(sl, lean_build, sdir, overlay_src)}
     else:
