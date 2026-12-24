@@ -10,9 +10,9 @@ use crate::one_time::{wots_pk_single, wots_sign_capture_single};
 use crate::params::{
     BASE_HEADER_LEN, COMPACT_CACHE_MIN_H, COMPACT_CACHE_SUB_LEAVES, FORS_SECTION_LEN, N, SALT_LEN, SEED_LEN, SIGNET_ID_LEN, SecretKey, Shape, TOP_CACHE_LEN,
     TOP_CACHE_SLOTS, VOL_H0, VOL_H1, VOL_H2, VOL_L2_LEAVES, VOLATILE_SIG_LEN, WOTS_LAYER_LEN, compute_vk, ct_eq_16, ct_eq_24, ensure_init, heap_slot,
-    parse_selector, t_ht_node,
+    parse_selector, t_ht_node, wipe_bytes,
 };
-use crate::{ImprintError, SignetId, verify_signed_slice};
+use crate::{ImprintError, SignetId, check_signed_slice};
 use core::fmt;
 
 /// Streaming height-`H` binary Merkle accumulator (`16 * (H + 1)` B stack, zero heap).
@@ -147,12 +147,20 @@ impl CompactSignet {
 
     /// Sign `(ctx, message)` into caller-owned `out` (`5,972` B, `0 B` heap), enforcing C1, C2,
     /// C3, and mandatory pre-release `VerifyCore` (plus double execution under `glitch-hardening`).
+    ///
+    /// Note: `out` is populated in place before final pre-release `VerifyCore` verification (which
+    /// verifies signature reconstruction and `H_VK` commitment from `x`). If pre-release
+    /// verification or glitch-hardening comparison detects a fault, `out` is wiped to zeros before
+    /// panicking so unverified signature bytes are not left in the caller buffer.
     pub fn sign_into(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8], out: &mut [u8; VOLATILE_SIG_LEN]) {
         let (r, _d_msg, x) = prepare_sign_slice(&self.sk, &self.vk, opt_rand, ctx, message);
         self.assemble_and_verify(&r, &x, out);
     }
 
     /// Two-pass streaming sign into caller-owned `out` (`5,972` B, `0 B` heap).
+    ///
+    /// Same in-place buffer semantics as [`Self::sign_into`]: `out` is wiped before panicking on
+    /// any pre-release `VerifyCore` or `glitch-hardening` failure.
     pub fn sign_with_into<E>(
         &self,
         opt_rand: &[u8; SALT_LEN],
@@ -175,9 +183,16 @@ impl CompactSignet {
             for i in 0..VOLATILE_SIG_LEN {
                 diff |= out[i] ^ second[i];
             }
-            assert_eq!(core::hint::black_box(diff), 0, "BLINCS glitch-hardening double-sign mismatch");
+            if core::hint::black_box(diff) != 0 {
+                wipe_bytes(out);
+                wipe_bytes(&mut second);
+                panic!("BLINCS glitch-hardening double-sign mismatch");
+            }
         }
-        verify_signed_slice(&self.sk, &self.vk, x, out);
+        if !check_signed_slice(&self.sk, &self.vk, x, out) {
+            wipe_bytes(out);
+            panic!("BLINCS pre-release VerifyCore check failed");
+        }
     }
 
     fn assemble_once(&self, r: &[u8; SALT_LEN], x: &[u8; 32], out: &mut [u8; VOLATILE_SIG_LEN]) {

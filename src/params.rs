@@ -21,6 +21,74 @@ pub(crate) use blincs_verify::{
 /// Byte length of a BLINCS Option 3 master secret seed (`32` bytes).
 pub const SEED_LEN: usize = 32;
 
+/// Maximum per-layer hypertree height accepted by the host volatile-RAM [`crate::Signet`]
+/// (`h_l <= 20`, capping the volatile `TopCache` at `2 * 2^20 * 16 = 32 MiB` and avoiding shift
+/// overflow on 32-bit targets). Note: [`blincs_verify`] continues to verify all wire-valid
+/// Option 3 + Design X shapes (`1 <= h_l <= 40`, `8 <= H <= 46`).
+pub const MAX_HOST_LAYER_HEIGHT: u8 = 20;
+
+/// Error returned when constructing a Volatile host [`crate::Signet`] with an unsupported shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidHostShape {
+    /// Non-Volatile shape (`has_e_hi == true`) rejected by the strictly Volatile signer.
+    RequiresVolatile,
+    /// A hypertree layer height exceeds [`MAX_HOST_LAYER_HEIGHT`] (`20`).
+    LayerHeightExceedsHostLimit {
+        /// Zero-based hypertree layer index.
+        layer: usize,
+        /// Requested layer height.
+        height: u8,
+    },
+}
+
+impl core::fmt::Display for InvalidHostShape {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::RequiresVolatile => f.write_str("Volatile Signet requires has_e_hi == false"),
+            Self::LayerHeightExceedsHostLimit { layer, height } => {
+                write!(f, "host Signet layer {layer} height {height} exceeds MAX_HOST_LAYER_HEIGHT ({MAX_HOST_LAYER_HEIGHT})")
+            }
+        }
+    }
+}
+
+impl core::error::Error for InvalidHostShape {}
+
+/// Validate that `shape` is acceptable for the strictly Volatile host signer.
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) const fn validate_host_shape(shape: Shape) -> Result<(), InvalidHostShape> {
+    if shape.has_e_hi() {
+        return Err(InvalidHostShape::RequiresVolatile);
+    }
+    let mut l = 0usize;
+    while l < shape.layers() {
+        let hl = shape.height(l);
+        if hl > MAX_HOST_LAYER_HEIGHT {
+            return Err(InvalidHostShape::LayerHeightExceedsHostLimit { layer: l, height: hl });
+        }
+        l += 1;
+    }
+    Ok(())
+}
+
+/// Best-effort in-memory secret byte wipe without `unsafe` or external crates.
+///
+/// Overwrites `buf` with zeros and passes the mutable slice through `core::hint::black_box` to
+/// discourage dead-store elimination on heap/TLS buffers. Note: without `unsafe` volatile writes
+/// or hardware memory encryption, compiler register/stack spills are not guaranteed to be erased.
+#[inline]
+pub(crate) fn wipe_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    core::hint::black_box(buf);
+}
+
+/// Best-effort wipe of a slice of 16-byte secret nodes.
+#[inline]
+pub(crate) fn wipe_nodes(nodes: &mut [[u8; N]]) {
+    wipe_bytes(nodes.as_flattened_mut());
+}
+
 /// Canonical Volatile `[10, 10, 14]` layer heights (`h_0 = 10, h_1 = 10, h_2 = 14`, `H = 34`).
 pub(crate) const VOL_H0: usize = 10;
 pub(crate) const VOL_H1: usize = 10;
@@ -43,6 +111,8 @@ pub(crate) const fn heap_slot(hl: usize, h: usize, u: usize) -> usize {
 }
 
 /// Shape-bound working keys derived deterministically from `(master_seed, shape4)` via `0xE:4/1/0`.
+///
+/// Clears `master_seed`, `sk_tree`, and `sk_prf` on drop via best-effort [`wipe_bytes`].
 #[derive(Clone)]
 pub(crate) struct SecretKey {
     master_seed: [u8; SEED_LEN],
@@ -50,6 +120,14 @@ pub(crate) struct SecretKey {
     p: [u8; KEY_LEN],
     sk_tree: [u8; KEY_LEN],
     sk_prf: [u8; KEY_LEN],
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.master_seed);
+        wipe_bytes(&mut self.sk_tree);
+        wipe_bytes(&mut self.sk_prf);
+    }
 }
 
 impl SecretKey {

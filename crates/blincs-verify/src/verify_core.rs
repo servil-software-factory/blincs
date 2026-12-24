@@ -213,7 +213,7 @@ pub fn quadfold64(pub_th: &TreeHasher, layer: u8, pos: u64, endpoints: &[[u8; N]
     compress_at_16(pub_th, mid4.as_flattened(), base | 20)
 }
 
-/// Reusable stack scratch (~1.5 KiB) for zero-alloc SIMD `verify_core`.
+/// Reusable stack scratch (`2,304 B` / `~2.25 KiB`) for zero-alloc SIMD `verify_core`.
 struct VerifyScratch {
     w_a: [[u8; N]; 32],
     w_b: [[u8; N]; 32],
@@ -492,7 +492,12 @@ pub fn reconstruct_root_from_x(pub_th: &TreeHasher, hdr: &ParsedHeader, x: &[u8;
     cur
 }
 
-/// Full `VerifyCore(VK, hdr, X, sig) -> bool`: reconstructs root and compares `H_VK` in constant time.
+/// Full `VerifyCore(VK, hdr, X, sig) -> bool`: reconstructs the candidate top-layer Merkle root
+/// from pre-derived selector digest `x` and checks the 24-byte `H_VK` commitment in constant time.
+///
+/// Note: callers (such as `SignetId::verify` or `SignetId::verify_stream`) are responsible for
+/// deriving `x` from `(P, VK, R, shape4, e_hi, ctxFrame(ctx, M))`; this function checks signature
+/// reconstruction and verifying-key commitment from `x` rather than re-hashing the raw message.
 #[inline]
 pub fn verify_core_from_x(pub_th: &TreeHasher, vk: &[u8; SIGNET_ID_LEN], hdr: &ParsedHeader, x: &[u8; 32], sig: &[u8]) -> bool {
     let root = reconstruct_root_from_x(pub_th, hdr, x, sig);

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Exact-commit landing gate for BLINCS (SLINCS-128[BLAKE3]).
+"""Exact-commit landing gate for BLINCS (Option 3 + SME2-Contiguous Design X).
 
 Runs every check required before pushing or merging:
   - clean working tree (unless --skip-clean-check)
   - Python BLAKE3 official 35-vector check
-  - BLINCS (SLINCS-128[BLAKE3]) canonical KAT digests (SHA-256 + BLAKE3) and Python oracle (3 vectors + 87 negative cases)
+  - BLINCS Option 3 + Design X canonical KAT digests and Python oracle (6 vectors + negative tamper controls)
   - static domain separation & SecretKey boundary check (tools/domain_sep.py)
   - cargo fetch --locked + Cargo.lock BLAKE3 & SHA-256 hashsets
   - cargo check --locked for the separate bench workspace (no timing)

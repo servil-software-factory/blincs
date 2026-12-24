@@ -9,6 +9,21 @@
 //!   `[10, 10, 14]` at `5,972 B` / `515` Verify calls and `has_e_hi = 1` / `H <= 46` shapes),
 //!   with staged upfront header validation before hashing the message.
 //! - **Context framing:** explicit `0..=255`-byte `ctx` framed as `0x00 || u8(|ctx|) || ctx || M`.
+//!
+//! ```rust
+//! use blincs_verify::crosslink::{QuorumRule, ValidatorKey, ValidatorSig, verify_quorum_no_alloc};
+//! use blincs_verify::SignetId;
+//!
+//! let id = SignetId::from_base32("uohv3ofcqfx4iv6yytddnopk3xnsgi5b7v6ppra").unwrap();
+//! assert_eq!(&id.to_base32_bytes(), b"uohv3ofcqfx4iv6yytddnopk3xnsgi5b7v6ppra");
+//! assert!(id.verify(b"ctx", b"msg", &[0u8; 16]).is_err());
+//!
+//! let vals = [ValidatorKey::new(id, 100)];
+//! let subs = [ValidatorSig { validator_index: 0, sig: &[0u8; 16] }];
+//! let mut seen = [false; 1];
+//! let out = verify_quorum_no_alloc(&vals, &subs, b"ctx", b"msg", QuorumRule::StrictTwoThirds, &mut seen);
+//! assert!(!out.accepted);
+//! ```
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]

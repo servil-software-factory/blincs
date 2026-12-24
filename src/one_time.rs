@@ -3,7 +3,7 @@
 //! volatile-RAM `TopCache` (`C1` root binding + `C3` authentication-path check).
 
 use crate::engine::{Dispatch, HashEngine};
-use crate::params::{N, SecretKey, WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, quadfold64, t_wots_chain, wots_mt_unrank};
+use crate::params::{N, SecretKey, WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, quadfold64, t_wots_chain, wipe_nodes, wots_mt_unrank};
 #[cfg(feature = "std")]
 use crate::params::{SIGNET_ID_LEN, Shape, compute_vk, ct_eq_16, ct_eq_24, heap_slot, t_ht_node, t_wots_fold};
 #[cfg(feature = "std")]
@@ -43,7 +43,11 @@ impl WotsTileScratch {
         WOTS_SCRATCH.with(|cell| {
             let mut slot = cell.borrow_mut();
             let s = slot.get_or_insert_with(Self::new);
-            f(s)
+            let res = f(s);
+            // Best-effort wipe of secret WOTS chain preimages and intermediate chain nodes.
+            wipe_nodes(&mut s.raw);
+            wipe_nodes(&mut s.cur);
+            res
         })
     }
 }
@@ -346,6 +350,9 @@ pub(crate) fn wots_sign_only(sk: &SecretKey, pub_oc: &HashEngine, layer: u8, pos
             }
         }
     }
+    wipe_nodes(&mut cur);
+    wipe_nodes(&mut step_in);
+    wipe_nodes(&mut step_out);
 }
 
 /// Zero-alloc single-leaf `WOTS_PK` (`309` calls) for `#![no_std]` `CompactSignet`.
@@ -354,6 +361,7 @@ pub(crate) fn wots_pk_single(sk: &SecretKey, pub_oc: &HashEngine, layer: u8, pos
     let mut ends = [[0u8; N]; WOTS_LEN];
     sk.wots_prf_range(Dispatch::OnCore, layer, pos, 0, &mut raw);
     pub_oc.compress_chains_16_strided(&raw, t_wots_chain(layer, pos, 0, 0), 4, u32::from(WOTS_STEPS), &mut ends);
+    wipe_nodes(&mut raw);
     quadfold64(pub_oc.hasher(), layer, pos, &ends)
 }
 
@@ -379,5 +387,8 @@ pub(crate) fn wots_sign_capture_single(sk: &SecretKey, pub_oc: &HashEngine, laye
             }
         }
     }
-    quadfold64(pub_oc.hasher(), layer, pos, &cur)
+    let pk = quadfold64(pub_oc.hasher(), layer, pos, &cur);
+    wipe_nodes(&mut cur);
+    wipe_nodes(&mut tmp);
+    pk
 }

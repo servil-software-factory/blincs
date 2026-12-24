@@ -127,11 +127,36 @@ fn crosslink_quorum_rules_exact_u128_and_dual_short_circuit() {
     assert!(!QuorumRule::StrictTwoThirds.meets(200, 300));
     assert!(QuorumRule::AtLeastTwoThirds.meets(200, 300));
     assert!(!QuorumRule::AtLeastTwoThirds.meets(199, 300));
-    // Extreme u64::MAX weights across 3 validators (no u128 overflow!)
+    // Extreme u64::MAX weights across 3 validators & full u128::MAX overflow immunity!
     let w = u128::from(u64::MAX);
     assert!(!QuorumRule::StrictTwoThirds.meets(2 * w, 3 * w));
     assert!(QuorumRule::AtLeastTwoThirds.meets(2 * w, 3 * w));
     assert!(QuorumRule::StrictTwoThirds.meets(2 * w + 1, 3 * w));
+
+    // Exact u128::MAX boundary tests (u128::MAX = 3 * q with r = 0).
+    let q_max = u128::MAX / 3;
+    assert!(!QuorumRule::AtLeastTwoThirds.meets(q_max + 1, u128::MAX), "33.4% stake must NOT meet 2/3");
+    assert!(!QuorumRule::StrictTwoThirds.meets(q_max + 1, u128::MAX));
+    assert!(QuorumRule::AtLeastTwoThirds.meets(2 * q_max, u128::MAX));
+    assert!(!QuorumRule::StrictTwoThirds.meets(2 * q_max, u128::MAX));
+    assert!(QuorumRule::StrictTwoThirds.meets(2 * q_max + 1, u128::MAX));
+    assert!(QuorumRule::StrictTwoThirds.meets(u128::MAX, u128::MAX), "100% stake at u128::MAX must pass");
+    assert!(QuorumRule::AtLeastTwoThirds.meets(u128::MAX, u128::MAX));
+    // Neighbors u128::MAX - 1 (r = 2) and u128::MAX - 2 (r = 1).
+    let t_r2 = u128::MAX - 1;
+    let q_r2 = t_r2 / 3;
+    assert!(!QuorumRule::AtLeastTwoThirds.meets(2 * q_r2 + 1, t_r2));
+    assert!(QuorumRule::AtLeastTwoThirds.meets(2 * q_r2 + 2, t_r2));
+    assert!(QuorumRule::StrictTwoThirds.meets(2 * q_r2 + 2, t_r2));
+    let t_r1 = u128::MAX - 2;
+    let q_r1 = t_r1 / 3;
+    assert!(!QuorumRule::AtLeastTwoThirds.meets(2 * q_r1, t_r1));
+    assert!(QuorumRule::AtLeastTwoThirds.meets(2 * q_r1 + 1, t_r1));
+    assert!(QuorumRule::StrictTwoThirds.meets(2 * q_r1 + 1, t_r1));
+    // Shape::height out-of-range layer index returns 0 without panicking.
+    assert_eq!(Shape::VOLATILE_10_10_14.height(3), 0);
+    assert_eq!(Shape::VOLATILE_10_10_14.height(4), 0);
+    assert_eq!(Shape::VOLATILE_10_10_14.height(99), 0);
 
     // 2. Real signature quorum tests with dual-direction short-circuit proofs
     let kats = load_kats();
@@ -241,6 +266,25 @@ fn crosslink_quorum_rules_exact_u128_and_dual_short_circuit() {
     {
         assert!(!verify_quorum(&v3, &s2, &kv.ctx, &kv.msg, QuorumRule::StrictTwoThirds).accepted);
         assert!(verify_quorum(&v3, &s2, &kv.ctx, &kv.msg, QuorumRule::AtLeastTwoThirds).accepted);
+    }
+
+    // 2f. Uniform first-encounter duplicate-validator semantics: a malformed-header first
+    //     submission marks validator 0 as seen so a later genuine submission for validator 0 is
+    //     dropped consistently in both `verify_quorum` and `verify_quorum_no_alloc`.
+    let dup_malformed_first = [
+        ValidatorSig { validator_index: 0, sig: &[0u8; 4] },
+        ValidatorSig { validator_index: 0, sig: &kv.sig },
+        ValidatorSig { validator_index: 1, sig: &kv.sig },
+    ];
+    let mut seen3 = [false; 3];
+    let out_na = verify_quorum_no_alloc(&v3, &dup_malformed_first, &kv.ctx, &kv.msg, QuorumRule::AtLeastTwoThirds, &mut seen3);
+    assert!(!out_na.accepted);
+    assert_eq!(out_na.rejected_prescreen, 2, "both malformed first entry and duplicate second entry rejected");
+    #[cfg(feature = "std")]
+    {
+        let out_std = verify_quorum(&v3, &dup_malformed_first, &kv.ctx, &kv.msg, QuorumRule::AtLeastTwoThirds);
+        assert!(!out_std.accepted);
+        assert_eq!(out_std.rejected_prescreen, 2);
     }
 
     // 2e. verify_batch across 20 valid sigs + 1 tampered sig

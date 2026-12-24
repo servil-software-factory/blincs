@@ -22,19 +22,21 @@ pub enum QuorumRule {
 }
 
 impl QuorumRule {
-    /// Returns `true` iff `valid_weight` satisfies this quorum rule against `total_weight`.
+    /// Returns `true` iff `valid_weight` satisfies this quorum rule against `total_weight`,
+    /// computed in exact overflow-free arithmetic across all `0..=u128::MAX`.
     /// Always returns `false` when `total_weight == 0` (fail closed).
     #[inline]
     pub const fn meets(self, valid_weight: u128, total_weight: u128) -> bool {
         if total_weight == 0 {
             return false;
         }
-        let lhs = valid_weight.saturating_mul(3);
-        let rhs = total_weight.saturating_mul(2);
-        match self {
-            Self::StrictTwoThirds => lhs > rhs,
-            Self::AtLeastTwoThirds => lhs >= rhs,
-        }
+        let q = total_weight / 3;
+        let r = total_weight % 3;
+        let required = match self {
+            Self::StrictTwoThirds => 2 * q + (2 * r) / 3 + 1,
+            Self::AtLeastTwoThirds => 2 * q + (2 * r + 2) / 3,
+        };
+        valid_weight >= required
     }
 
     /// Returns `true` iff `max_possible_weight = valid_weight + remaining_weight` can still reach quorum.
@@ -148,6 +150,11 @@ fn adaptive_batch_size(candidates: &[Candidate<'_>], valid_weight: u128, remaini
 /// pre-screening of duplicate/out-of-range validators and malformed headers, exact `u128`
 /// arithmetic, adaptive micro-batching, and dual-direction short-circuiting.
 ///
+/// **Caller deduplication contract:** `submissions` must be deduplicated per `validator_index`
+/// by the caller (e.g., consensus layer). If duplicate `validator_index` entries are present,
+/// only the first encounter is considered (regardless of header syntax) and any subsequent
+/// duplicate for that validator is ignored.
+///
 /// Requires `std` for sorting/dedup scratch; see [`verify_quorum_no_alloc`] for `#![no_std]`.
 #[cfg(feature = "std")]
 pub fn verify_quorum(validators: &[ValidatorKey], submissions: &[ValidatorSig<'_>], ctx: &[u8], msg: &[u8], rule: QuorumRule) -> QuorumOutcome {
@@ -165,7 +172,10 @@ pub fn verify_quorum(validators: &[ValidatorKey], submissions: &[ValidatorSig<'_
         };
     }
 
-    // 1. O(1) per-submission upfront pre-screen BEFORE hashing a single byte!
+    // 1. O(1) per-submission upfront pre-screen BEFORE hashing a single byte.
+    //    Caller contract: `submissions` must be deduplicated per `validator_index` by the caller
+    //    (e.g., consensus layer); if duplicates appear, `seen[idx]` is marked uniformly on the
+    //    first encounter regardless of header syntax so later duplicates are always dropped.
     let mut seen = std::vec![false; validators.len()];
     let mut candidates = std::vec::Vec::with_capacity(submissions.len());
     let mut rejected_prescreen = 0usize;
@@ -180,16 +190,16 @@ pub fn verify_quorum(validators: &[ValidatorKey], submissions: &[ValidatorSig<'_
             rejected_prescreen += 1;
             continue;
         }
-        let Some(hdr) = parse_and_validate_header(ctx, sub.sig) else {
-            rejected_prescreen += 1;
-            continue;
-        };
         seen[sub.validator_index] = true;
         let v = &validators[sub.validator_index];
         if v.weight == 0 {
             rejected_prescreen += 1;
             continue;
         }
+        let Some(hdr) = parse_and_validate_header(ctx, sub.sig) else {
+            rejected_prescreen += 1;
+            continue;
+        };
         remaining_weight += u128::from(v.weight);
         candidates.push(Candidate { weight: v.weight, vk: *v.id.as_bytes(), hdr, sig: sub.sig });
     }
@@ -268,8 +278,11 @@ pub fn verify_quorum(validators: &[ValidatorKey], submissions: &[ValidatorSig<'_
 /// Zero-allocation `#![no_std]` weighted PoS quorum verification.
 ///
 /// Caller provides a mutable `seen: &mut [bool]` scratch slice of length `validators.len()`
-/// (cleared internally before use). Submissions are verified in caller order (pass descending
-/// weight order for optimal short-circuiting) with dual-direction short-circuit accept/reject.
+/// (cleared internally before use). Submissions must be caller-deduplicated per `validator_index`:
+/// only the first encounter of each `validator_index` is considered (regardless of header syntax)
+/// and any subsequent duplicate for the same validator is ignored. Submissions are verified in
+/// caller order (pass descending weight order for optimal short-circuiting) with dual-direction
+/// short-circuit accept/reject.
 pub fn verify_quorum_no_alloc(
     validators: &[ValidatorKey],
     submissions: &[ValidatorSig<'_>],
@@ -294,7 +307,7 @@ pub fn verify_quorum_no_alloc(
         };
     }
 
-    // Pass 1: count valid-header unique weight upfront (zero hashing).
+    // Pass 1: count valid-header unique weight upfront (zero hashing), marking `seen` uniformly on first encounter.
     let mut remaining_weight = 0u128;
     let mut valid_candidates = 0usize;
     let mut rejected_prescreen = 0usize;
@@ -303,11 +316,11 @@ pub fn verify_quorum_no_alloc(
             rejected_prescreen += 1;
             continue;
         }
+        seen[sub.validator_index] = true;
         if validators[sub.validator_index].weight == 0 || parse_and_validate_header(ctx, sub.sig).is_none() {
             rejected_prescreen += 1;
             continue;
         }
-        seen[sub.validator_index] = true;
         remaining_weight += u128::from(validators[sub.validator_index].weight);
         valid_candidates += 1;
     }
@@ -334,6 +347,7 @@ pub fn verify_quorum_no_alloc(
         if sub.validator_index >= validators.len() || seen[sub.validator_index] {
             continue;
         }
+        seen[sub.validator_index] = true;
         let v = &validators[sub.validator_index];
         if v.weight == 0 {
             continue;
@@ -341,7 +355,6 @@ pub fn verify_quorum_no_alloc(
         let Some(hdr) = parse_and_validate_header(ctx, sub.sig) else {
             continue;
         };
-        seen[sub.validator_index] = true;
         processed += 1;
         let w = u128::from(v.weight);
         remaining_weight -= w;

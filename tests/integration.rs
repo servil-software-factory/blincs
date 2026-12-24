@@ -166,6 +166,21 @@ fn host_randomness_sign_streaming_and_crosslink_end_to_end() {
     let batch: Vec<(SignetId, &[u8])> = signers.iter().zip(sigs.iter()).map(|(s, g)| (s.id(), g.as_bytes())).collect();
     assert!(verify_batch(&batch, ctx, msg));
 
+    // Verify host Signet layer-height cap (`MAX_HOST_LAYER_HEIGHT = 20`) and Volatile-only guard
+    // while keeping `Shape::new(&[40], false)` valid for `blincs-verify`.
+    let h40_shape = Shape::new(&[40], false).unwrap();
+    assert_eq!(
+        Signet::try_from_seed_with_shape(&[0x55u8; 32], h40_shape).err(),
+        Some(blincs::InvalidHostShape::LayerHeightExceedsHostLimit { layer: 0, height: 40 })
+    );
+    let h21_shape = Shape::new(&[21], false).unwrap();
+    assert_eq!(
+        Signet::try_from_seed_with_shape(&[0x55u8; 32], h21_shape).err(),
+        Some(blincs::InvalidHostShape::LayerHeightExceedsHostLimit { layer: 0, height: 21 })
+    );
+    let pers_shape = Shape::new(&[18, 8, 14], true).unwrap();
+    assert_eq!(Signet::try_from_seed_with_shape(&[0x55u8; 32], pers_shape).err(), Some(blincs::InvalidHostShape::RequiresVolatile));
+
     // Verify Crosslink weighted PoS quorum with distinct real validator keys!
     let validators = [
         ValidatorKey::new(signers[0].id(), 40),

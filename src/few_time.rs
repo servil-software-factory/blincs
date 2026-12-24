@@ -3,7 +3,7 @@
 
 use crate::compact::MerkleStack;
 use crate::engine::{Dispatch, HashEngine};
-use crate::params::{FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, N, SecretKey, fold11, t_fors_leaf, t_fors_node};
+use crate::params::{FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, N, SecretKey, fold11, t_fors_leaf, t_fors_node, wipe_nodes};
 #[cfg(feature = "std")]
 use std::cell::RefCell;
 
@@ -42,7 +42,10 @@ impl ForsTreeScratch {
         FORS_SCRATCH.with(|cell| {
             let mut slot = cell.borrow_mut();
             let s = slot.get_or_insert_with(Self::new);
-            f(s)
+            let res = f(s);
+            // Best-effort wipe of secret FORS leaf preimages before releasing TLS scratch.
+            wipe_nodes(&mut s.raw);
+            res
         })
     }
 }
@@ -169,6 +172,7 @@ pub(crate) fn fors_sign_compact(sk: &SecretKey, pub_eng: &HashEngine, j: u64, fo
         }
         roots[i] = stack.root();
     }
+    wipe_nodes(&mut raw4);
 
     fold11(pub_eng.hasher(), j, &roots)
 }

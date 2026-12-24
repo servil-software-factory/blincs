@@ -15,28 +15,28 @@ CONTROLS = [
         "crates/blincs-verify/src/verify_core.rs",
         "    ct_eq_24(&candidate_vk, vk)",
         "    let _ = (&candidate_vk, vk);\n    true",
-        ["-p", "blincs-verify", "--test", "opt3_kats_and_crosslink"],
+        ["--test", "opt3_kats_and_crosslink"],
     ),
     (
         "Header validation rejects non-canonical e_hi >= 2^(H - h_0 - 13)",
         "crates/blincs-verify/src/verify_core.rs",
         "        if e >= shape.e_hi_limit() {\n            return None;\n        }",
         "        let _ = (e, shape.e_hi_limit());",
-        ["-p", "blincs-verify", "--test", "opt3_kats_and_crosslink"],
+        ["--test", "opt3_kats_and_crosslink"],
     ),
     (
         "Crosslink StrictTwoThirds enforces strict > (not >=) at exact 2/3 boundary",
         "crates/blincs-verify/src/crosslink.rs",
-        "            Self::StrictTwoThirds => lhs > rhs,",
-        "            Self::StrictTwoThirds => lhs >= rhs,",
-        ["-p", "blincs-verify", "--features", "std", "--test", "opt3_kats_and_crosslink"],
+        "            Self::StrictTwoThirds => 2 * q + (2 * r) / 3 + 1,",
+        "            Self::StrictTwoThirds => 2 * q + (2 * r + 2) / 3,",
+        ["--test", "opt3_kats_and_crosslink"],
     ),
     (
         "Crosslink verify_quorum rejects duplicate validator submissions upfront",
         "crates/blincs-verify/src/crosslink.rs",
         "        if seen[sub.validator_index] {\n            rejected_prescreen += 1;\n            continue;\n        }",
         "        if false && seen[sub.validator_index] {\n            rejected_prescreen += 1;\n            continue;\n        }",
-        ["-p", "blincs-verify", "--features", "std", "--test", "opt3_kats_and_crosslink"],
+        ["--test", "opt3_kats_and_crosslink"],
     ),
     (
         "Streaming signing rejects message mutation between pass 1 and pass 2",
@@ -54,18 +54,51 @@ def main():
         shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns(".git", "target"))
         env = os.environ.copy()
         env["CARGO_TARGET_DIR"] = os.path.join(ROOT, "target")
+
+        # 1. Verify unmodified baseline compiles and passes before planting faults.
+        base = subprocess.run(
+            ["cargo", "test", "--release", "--test", "opt3_kats_and_crosslink", "--test", "integration"],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if base.returncode != 0:
+            sys.exit(f"CONTROL BASELINE FAIL:\n{base.stdout}\n{base.stderr}")
+
+        # 2. Plant each fault, verify it compiles (--no-run), then verify tests catch it.
         for name, rel, old, new, extra in CONTROLS:
             fpath = os.path.join(work, rel)
             orig = open(fpath, encoding="utf-8").read()
             if old not in orig:
                 sys.exit(f"CONTROL SETUP FAIL ({name}): snippet not found in {rel}")
-            open(fpath, "w", encoding="utf-8").write(orig.replace(old, new, 1))
-            res = subprocess.run(["cargo", "test", "--release"] + extra, cwd=work, env=env, capture_output=True)
-            open(fpath, "w", encoding="utf-8").write(orig)
-            if res.returncode == 0:
-                sys.exit(f"CONTROL FAILED TO CATCH FAULT: {name}")
-            print(f"  CAUGHT planted fault: {name}")
-    print(f"All {len(CONTROLS)}/{len(CONTROLS)} planted-fault controls PASSED!")
+            try:
+                open(fpath, "w", encoding="utf-8").write(orig.replace(old, new, 1))
+                comp = subprocess.run(
+                    ["cargo", "test", "--release", "--no-run"] + extra,
+                    cwd=work,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                if comp.returncode != 0:
+                    sys.exit(
+                        f"CONTROL COMPILE FAIL ({name}): mutant did not compile:\n{comp.stdout}\n{comp.stderr}"
+                    )
+                res = subprocess.run(
+                    ["cargo", "test", "--release"] + extra,
+                    cwd=work,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0:
+                    sys.exit(f"CONTROL MISSED ({name}): tests passed with fault planted!")
+            finally:
+                open(fpath, "w", encoding="utf-8").write(orig)
+            print(f"  [CAUGHT] {name}")
+
+    print(f"controls: all {len(CONTROLS)}/{len(CONTROLS)} planted faults compiled and were caught!")
 
 
 if __name__ == "__main__":

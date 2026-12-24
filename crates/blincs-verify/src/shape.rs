@@ -266,7 +266,7 @@ impl Shape {
     /// Height of layer `l` (`0` for `l >= d`).
     #[inline(always)]
     pub const fn height(self, layer: usize) -> u8 {
-        self.heights[layer]
+        if layer < self.d as usize { self.heights[layer] } else { 0 }
     }
 
     /// All 4 height slots (trailing inactive slots are `0`).

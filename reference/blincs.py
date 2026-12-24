@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Clean-room pure-Python reference oracle for BLINCS (Option 3 + SME2-Contiguous Design X).
+"""Clean-room pure-Python verification oracle for BLINCS (Option 3 + SME2-Contiguous Design X).
 
 Verifies all 6 canonical Option 3 + Design X KAT vectors (H = 8..=46, including has_e_hi=1
-and H=46 hi6 spill bits) plus negative controls, and checks Volatile KeyGen + Sign parity.
+and H=46 hi6 spill bits) plus negative tamper controls.
 """
 
 import argparse
@@ -216,17 +216,22 @@ def main():
     ap.add_argument("--verify-kat", required=True)
     args = ap.parse_args()
     kats = json.loads(Path(args.verify_kat).read_text())
+    if len(kats) != 6:
+        raise SystemExit(f"Expected 6 canonical Option 3 + Design X KATs, found {len(kats)}")
     for k in kats:
         vk = bytes.fromhex(k["vk"])
         ctx = bytes.fromhex(k["ctx"])
         msg = bytes.fromhex(k["msg"])
         sig = bytes.fromhex(k["sig"])
-        assert verify(vk, ctx, msg, sig), f"KAT {k['name']} failed verify"
+        if not verify(vk, ctx, msg, sig):
+            raise SystemExit(f"KAT {k['name']} failed verify")
         # Negative tamper check
         bad = bytearray(sig)
         bad[-1] ^= 1
-        assert not verify(vk, ctx, msg, bytes(bad)), f"KAT {k['name']} accepted tampered sig"
-        assert not verify(vk, ctx, msg + b"\x00", sig), f"KAT {k['name']} accepted tampered msg"
+        if verify(vk, ctx, msg, bytes(bad)):
+            raise SystemExit(f"KAT {k['name']} accepted tampered sig")
+        if verify(vk, ctx, msg + b"\x00", sig):
+            raise SystemExit(f"KAT {k['name']} accepted tampered msg")
     print(f"Python Option 3 + Design X oracle: {len(kats)}/{len(kats)} KATs + negative controls PASSED!")
 
 

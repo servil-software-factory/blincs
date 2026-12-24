@@ -1,4 +1,4 @@
-use crate::params::{N, ensure_init};
+use crate::params::{N, ensure_init, wipe_bytes};
 use blake3_servil_core::{Mode, convenience};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -313,6 +313,13 @@ struct RatchetState {
     count: u64,
 }
 
+impl Drop for RatchetState {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.run_key);
+        wipe_bytes(&mut self.keygen_key);
+    }
+}
+
 /// Thread-safe (`Send + Sync`) per-process signer randomness handle backed by a private 32-byte
 /// state file (`0600` on Unix).
 ///
@@ -427,9 +434,9 @@ impl Randomness {
         out
     }
 
-    /// Draw an indivisible 64-byte keypair seed (`sk_seed(32) || P(32)`) for
-    /// [`crate::Signet::generate`], mixing 64 fresh OS bytes into the ratcheting `keygen_key`.
-    /// Panics fail-closed if the OS RNG fails.
+    /// Draw 64 fresh key-generation entropy bytes (ratcheting `keygen_key` with 64 fresh OS
+    /// bytes); callers such as [`Self::draw_for_keygen_32`] take the 32-byte Option 3 `master_seed`
+    /// prefix. Panics fail-closed if the OS RNG fails.
     pub(crate) fn draw_for_keygen_64(&self) -> [u8; 64] {
         let os_a = read_os_randomness().expect("BLINCS: OS cryptographic randomness failed");
         let os_b = read_os_randomness().expect("BLINCS: OS cryptographic randomness failed");

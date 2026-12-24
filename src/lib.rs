@@ -17,11 +17,19 @@
 //! ```rust
 //! # #[cfg(feature = "std")]
 //! # {
-//! use blincs::{Shape, Signet};
+//! use blincs::{CompactSignet, Shape, Signet, VOLATILE_SIG_LEN};
+//!
+//! // Fast host signer on a compact Volatile shape:
 //! let shape = Shape::pack_const(&[4, 4], false);
 //! let signet = Signet::from_seed_with_shape(&[0x42u8; 32], shape);
 //! let sig = signet.sign_deterministic_kat(&[0x11u8; 32], b"demo", b"hello BLINCS Option 3");
 //! assert!(signet.id().verify(b"demo", b"hello BLINCS Option 3", sig.as_bytes()).is_ok());
+//!
+//! // Zero-allocation `#![no_std]` CompactSignet (canonical Volatile `[10, 10, 14]`):
+//! let compact = CompactSignet::from_seed(&[0x77u8; 32]);
+//! let mut out = [0u8; VOLATILE_SIG_LEN];
+//! compact.sign_into(&[0x22u8; 32], b"demo", b"compact", &mut out);
+//! assert!(compact.id().verify(b"demo", b"compact", &out).is_ok());
 //! # }
 //! ```
 
@@ -42,7 +50,7 @@ pub use blincs_verify::{
     VOLATILE_SIG_LEN, VerifyError, crosslink,
 };
 pub use compact::CompactSignet;
-pub use params::{SEED_LEN, TOP_CACHE_LEN, TOP_CACHE_SLOTS};
+pub use params::{InvalidHostShape, MAX_HOST_LAYER_HEIGHT, SEED_LEN, TOP_CACHE_LEN, TOP_CACHE_SLOTS};
 #[cfg(feature = "std")]
 pub use randomness::Randomness;
 
@@ -86,11 +94,21 @@ impl<E: Error + 'static> Error for ImprintError<E> {
     }
 }
 
-/// Mandatory pre-release `VerifyCore` check shared by both `Signet` and `CompactSignet`.
-pub(crate) fn verify_signed_slice(sk: &SecretKey, vk: &[u8; VK_LEN], x: &[u8; 32], sig: &[u8]) {
-    let hdr = parse_and_validate_header(&[], sig).expect("assembled BLINCS header must be valid");
+/// Return `true` iff `sig` passes header validation and `verify_core_from_x` against `(vk, x)`.
+/// Note: checks signature reconstruction and `H_VK` commitment from pre-derived `x` rather than
+/// re-hashing the raw message stream.
+pub(crate) fn check_signed_slice(sk: &SecretKey, vk: &[u8; VK_LEN], x: &[u8; 32], sig: &[u8]) -> bool {
+    let Some(hdr) = parse_and_validate_header(&[], sig) else {
+        return false;
+    };
     let pub_oc = sk.pub_engine(Dispatch::OnCore);
-    assert!(verify_core_from_x(pub_oc.hasher(), vk, &hdr, x, sig), "BLINCS pre-release VerifyCore check failed");
+    verify_core_from_x(pub_oc.hasher(), vk, &hdr, x, sig)
+}
+
+/// Mandatory pre-release `VerifyCore` check for host `Signet`.
+#[cfg(feature = "std")]
+pub(crate) fn verify_signed_slice(sk: &SecretKey, vk: &[u8; VK_LEN], x: &[u8; 32], sig: &[u8]) {
+    assert!(check_signed_slice(sk, vk, x, sig), "BLINCS pre-release VerifyCore check failed");
 }
 
 /// A heap-owned BLINCS Option 3 + Design X wire signature (`5,972` B for canonical Volatile `[10, 10, 14]`).
@@ -152,11 +170,20 @@ impl Signet {
         Self::generate_with_shape(randomness, Shape::VOLATILE_10_10_14)
     }
 
-    /// Generate a fresh Volatile signing key for any valid Volatile `shape` (`has_e_hi == false`).
-    pub fn generate_with_shape(randomness: &Randomness, shape: Shape) -> Self {
-        assert!(!shape.has_e_hi(), "Volatile Signet requires has_e_hi == false");
+    /// Fallibly generate a fresh Volatile signing key for any host-supported Volatile `shape`
+    /// (`has_e_hi == false` and every layer height `h_l <= MAX_HOST_LAYER_HEIGHT`).
+    pub fn try_generate_with_shape(randomness: &Randomness, shape: Shape) -> Result<Self, InvalidHostShape> {
+        params::validate_host_shape(shape)?;
         let seed = randomness.draw_for_keygen_32();
-        Self::from_seed_with_shape(&seed, shape)
+        Self::try_from_seed_with_shape(&seed, shape)
+    }
+
+    /// Generate a fresh Volatile signing key for any host-supported Volatile `shape`.
+    ///
+    /// # Panics
+    /// Panics if `shape.has_e_hi()` is true or any layer height exceeds [`MAX_HOST_LAYER_HEIGHT`].
+    pub fn generate_with_shape(randomness: &Randomness, shape: Shape) -> Self {
+        Self::try_generate_with_shape(randomness, shape).expect("invalid host Volatile Signet shape")
     }
 
     /// Deterministically derive a canonical Volatile `[10, 10, 14]` keypair from `master_seed`.
@@ -164,15 +191,24 @@ impl Signet {
         Self::from_seed_with_shape(master_seed, Shape::VOLATILE_10_10_14)
     }
 
-    /// Deterministically derive a Volatile keypair for any valid Volatile `shape` (`has_e_hi == false`).
-    pub fn from_seed_with_shape(master_seed: &[u8; SEED_LEN], shape: Shape) -> Self {
-        assert!(!shape.has_e_hi(), "Volatile Signet requires has_e_hi == false");
+    /// Fallibly derive a Volatile keypair for any host-supported Volatile `shape`
+    /// (`has_e_hi == false` and every layer height `h_l <= MAX_HOST_LAYER_HEIGHT`).
+    pub fn try_from_seed_with_shape(master_seed: &[u8; SEED_LEN], shape: Shape) -> Result<Self, InvalidHostShape> {
+        params::validate_host_shape(shape)?;
         ensure_init();
         let sk = SecretKey::derive(*master_seed, shape);
         let top_cache = build_top_cache(&sk);
         let root = top_cache.root();
         let vk = compute_vk(sk.public_seed(), &root, shape.to_bytes());
-        Self { sk, vk, top_cache }
+        Ok(Self { sk, vk, top_cache })
+    }
+
+    /// Deterministically derive a Volatile keypair for any host-supported Volatile `shape`.
+    ///
+    /// # Panics
+    /// Panics if `shape.has_e_hi()` is true or any layer height exceeds [`MAX_HOST_LAYER_HEIGHT`].
+    pub fn from_seed_with_shape(master_seed: &[u8; SEED_LEN], shape: Shape) -> Self {
+        Self::try_from_seed_with_shape(master_seed, shape).expect("invalid host Volatile Signet shape")
     }
 
     /// Borrow the 32-byte `master_seed`.
