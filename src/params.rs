@@ -21,13 +21,13 @@ pub(crate) use blincs_verify::{
 /// Byte length of a BLINCS Option 3 master secret seed (`32` bytes).
 pub const SEED_LEN: usize = 32;
 
-/// Maximum per-layer hypertree height accepted by the host volatile-RAM [`crate::Signet`]
+/// Maximum per-layer hypertree height accepted by the host volatile-RAM `Signet`
 /// (`h_l <= 20`, capping the volatile `TopCache` at `2 * 2^20 * 16 = 32 MiB` and avoiding shift
 /// overflow on 32-bit targets). Note: [`blincs_verify`] continues to verify all wire-valid
 /// Option 3 + Design X shapes (`1 <= h_l <= 40`, `8 <= H <= 46`).
 pub const MAX_HOST_LAYER_HEIGHT: u8 = 20;
 
-/// Error returned when constructing a Volatile host [`crate::Signet`] with an unsupported shape.
+/// Error returned when constructing a Volatile host `Signet` with an unsupported shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvalidHostShape {
     /// Non-Volatile shape (`has_e_hi == true`) rejected by the strictly Volatile signer.
