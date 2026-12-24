@@ -13,6 +13,17 @@
 //! - **Crosslink Weighted PoS Multisig ([`crosslink`]):** Exact `u128` quorum verification
 //!   (`StrictTwoThirds` & `AtLeastTwoThirds`) with upfront O(1) pre-screening, descending-weight
 //!   scheduling, batched `H_VK`, and dual-direction short-circuiting.
+//!
+//! ```rust
+//! # #[cfg(feature = "std")]
+//! # {
+//! use blincs::{Shape, Signet};
+//! let shape = Shape::pack_const(&[4, 4], false);
+//! let signet = Signet::from_seed_with_shape(&[0x42u8; 32], shape);
+//! let sig = signet.sign_deterministic_kat(&[0x11u8; 32], b"demo", b"hello BLINCS Option 3");
+//! assert!(signet.id().verify(b"demo", b"hello BLINCS Option 3", sig.as_bytes()).is_ok());
+//! # }
+//! ```
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(unsafe_code)]
