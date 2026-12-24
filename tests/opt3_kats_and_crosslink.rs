@@ -19,7 +19,7 @@ struct Kat {
 }
 
 fn load_kats() -> Vec<Kat> {
-    let raw = include_str!("../../../test_vectors/blincs_opt3_designx_kat.json");
+    let raw = include_str!("../test_vectors/blincs_opt3_designx_kat.json");
     let mut out = Vec::new();
     for line in raw.lines() {
         let t = line.trim();
