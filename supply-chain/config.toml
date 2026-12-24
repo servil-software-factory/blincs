@@ -6,6 +6,8 @@ version = "0.10"
 
 [policy.blincs]
 criteria = "agent-safe-to-deploy"
+dev-criteria = "agent-safe-to-run"
 
 [policy.blincs-verify]
 criteria = "agent-safe-to-deploy"
+dev-criteria = "agent-safe-to-run"

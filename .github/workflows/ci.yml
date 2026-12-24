@@ -25,12 +25,7 @@ jobs:
           targets: thumbv8m.main-none-eabihf
 
       - name: Install CI tools (SHA-256 + BLAKE3 verified)
-        run: sh tools/ci-tools.sh nextest cargo-deny cargo-vet
-
-      - name: Supply-chain policy (cargo-deny + zero-exemption cargo-vet)
-        run: |
-          cargo deny check
-          cargo vet --locked
+        run: sh tools/ci-tools.sh nextest
 
       - name: Run full landing gate (tools/land.py)
         run: python3 tools/land.py --skip-clean-check
@@ -39,7 +34,7 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           CARGO_CAUSAL_REPO: https://github.com/servil-software-factory/cargo-causal.git
-          CARGO_CAUSAL_SHA: 64e0bccce3ed4e5269c8dbfeeb66a769e15eb3b9
+          CARGO_CAUSAL_SHA: 2136e999c7e2f3c2e725a951f14642c75540752e
           CARGO_CAUSAL_PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
@@ -87,3 +82,8 @@ jobs:
           cargo nextest run --workspace --features glitch-hardening --locked
           RUSTFLAGS="-D warnings" cargo test --no-default-features --test no_std_compact --locked
           cargo test --workspace --doc --locked
+
+  dependency-policy:
+    uses: servil-software-factory/.github/.github/workflows/dependency-policy.yml@06500e53f5a8551b08ea6438ddd9fc15439ac1fa
+    with:
+      run-controls: true
