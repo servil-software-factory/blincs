@@ -213,11 +213,9 @@ impl CompactSigningKey {
     fn assemble_and_verify(&self, r: &[u8; SALT_LEN], x: &[u8; 32], out: &mut [u8; VOLATILE_SIG_LEN]) {
         self.assemble_once(r, x, out);
         #[cfg(feature = "glitch-hardening")]
-        let mut second = {
-            let mut buf = [0u8; VOLATILE_SIG_LEN];
-            self.assemble_once(r, x, &mut buf);
-            buf
-        };
+        let mut second = [0u8; VOLATILE_SIG_LEN];
+        #[cfg(feature = "glitch-hardening")]
+        self.assemble_once(r, x, &mut second);
         #[cfg(feature = "glitch-hardening")]
         let second_ref: Option<&mut [u8]> = Some(&mut second);
         #[cfg(not(feature = "glitch-hardening"))]

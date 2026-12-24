@@ -96,9 +96,10 @@ impl<E: Error + 'static> Error for SignError<E> {
 pub(crate) fn finalize_and_verify_sig(sk: &SecretKey, vk: &[u8; VK_LEN], x: &[u8; 32], sig: &mut [u8], second: Option<&mut [u8]>) {
     #[cfg(feature = "glitch-hardening")]
     if let Some(other) = second {
-        if !ct_eq_slice(sig, other) {
+        let equal = ct_eq_slice(sig, other);
+        wipe_bytes(other);
+        if !equal {
             wipe_bytes(sig);
-            wipe_bytes(other);
             panic!("BLINCS glitch-hardening double-sign mismatch");
         }
     }

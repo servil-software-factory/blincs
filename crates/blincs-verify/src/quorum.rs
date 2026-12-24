@@ -264,7 +264,7 @@ pub fn verify_quorum(keys: &[WeightedKey], signatures: &[IndexedSignature<'_>], 
     }
 
     let mut seen = std::vec![false; keys.len()];
-    let mut candidates = std::vec::Vec::with_capacity(signatures.len());
+    let mut candidates = std::vec::Vec::with_capacity(signatures.len().min(keys.len()));
     for item in signatures {
         let Some((weight, vk, hdr)) = prescreen_one(keys, &mut seen, item) else {
             tally.rejected_prescreen += 1;
@@ -372,6 +372,9 @@ pub fn verify_batch(items: &[(VerifyingKey, &[u8])], ctx: &[u8], msg: &[u8]) -> 
     let mut vk_blocks = [[0u8; 64]; 16];
     let mut vk_digests = [[0u8; 32]; 16];
     for chunk in items.chunks(16) {
+        if chunk.iter().any(|&(_, sig)| parse_and_validate_header(sig).is_none()) {
+            return false;
+        }
         let n = chunk.len();
         for (i, &(vk, sig)) in chunk.iter().enumerate() {
             let Some(hdr) = parse_and_validate_header(sig) else {
