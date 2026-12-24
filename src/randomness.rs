@@ -218,6 +218,7 @@ fn open_private_regular_file(path: &Path) -> io::Result<(File, u32)> {
 }
 
 #[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn windows_file_attrs_reject_reparse(attrs: u32) -> io::Result<()> {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -377,6 +378,7 @@ impl Randomness {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn from_keys_at(run_key: [u8; 32], keygen_key: [u8; 32], start: u64) -> Self {
         Self { state: Mutex::new(RatchetState { run_key, keygen_key, count: start }) }
     }
@@ -434,6 +436,15 @@ impl Randomness {
         self.draw_for_keygen_64_with_os(os_a, os_b)
     }
 
+    /// Draw a 32-byte Option 3 `master_seed` for [`crate::Signet::generate`], mixing fresh OS
+    /// entropy into the ratcheting `keygen_key` (fail-closed if OS RNG fails).
+    pub(crate) fn draw_for_keygen_32(&self) -> [u8; 32] {
+        let full = self.draw_for_keygen_64();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&full[..32]);
+        out
+    }
+
     /// Mix a 32-byte message-derived digest (e.g., `D_msg` from a signing call) into both
     /// fast-key-erasure ratchet keys (`run_key` and `keygen_key`). Under the keyed-BLAKE3 PRF
     /// assumption, public or predictable messages are not relied upon as an entropy source, while
@@ -454,11 +465,13 @@ impl Randomness {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn run_key_snapshot(&self) -> [u8; 32] {
         self.state.lock().unwrap().run_key
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn keygen_key_snapshot(&self) -> [u8; 32] {
         self.state.lock().unwrap().keygen_key
     }

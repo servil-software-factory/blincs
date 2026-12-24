@@ -1,7 +1,7 @@
-//! BLINCS (`SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`) benchmark using bench-hashes' `clocks` crate: wall time and
-//! core cycles together, with background-load detection (`clocks::load`).
-//! All summaries are integer arithmetic over the run's totals (`sum(wall_ns) / sum(calls)`).
+//! BLINCS (Option 3 + SME2-Contiguous Design X, Volatile `[10, 10, 14]`) + Crosslink weighted PoS
+//! multisig benchmark using bench-hashes' `clocks` crate: wall time and core cycles together.
 
+use blincs::crosslink::{QuorumRule, ValidatorKey, ValidatorSig, verify_batch, verify_quorum};
 use blincs::{Randomness, SEED_LEN, Signet};
 use std::hint::black_box;
 use std::io::{self, Cursor};
@@ -93,70 +93,67 @@ fn main() {
     let seed = [0x42u8; SEED_LEN];
     let sk = Signet::from_seed(&seed);
     let vk = sk.id();
+    let ctx = b"crosslink-bench";
 
     // Warm up the CPU / SME2 unit.
-    for _ in 0..8 {
-        let s = sk.imprint(&rng, b"warmup");
-        vk.verify(b"warmup", &s).unwrap();
+    for _ in 0..4 {
+        let s = sk.sign(&rng, ctx, b"warmup");
+        vk.verify(ctx, b"warmup", s.as_bytes()).unwrap();
     }
 
     let b = clocks::measure(10, 100_000_000, || {
         black_box(Signet::from_seed(black_box(&seed)));
     });
-    report("from_seed (keygen/load)", &b, 0);
+    report("Volatile from_seed", &b, 0);
 
     for &(label, len) in &[
-        ("64 B", 64usize),
+        ("32 B", 32usize),
+        ("64 B", 64),
         ("1 KiB", 1024),
         ("64 KiB", 65536),
-        ("256 KiB", 262144),
         ("1 MiB", 1024 * 1024),
-        ("16 MiB", 16 * 1024 * 1024),
-        ("100 MiB", 100 * 1024 * 1024),
     ] {
         let msg: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
-        let sig = sk.imprint(&rng, &msg);
-        vk.verify(&msg, &sig).unwrap();
+        let sig = sk.sign(&rng, ctx, &msg);
+        vk.verify(ctx, &msg, sig.as_bytes()).unwrap();
 
-        let sign_batches = clocks::measure(12, 150_000_000, || {
-            black_box(sk.imprint(&rng, black_box(&msg)));
+        let sign_batches = clocks::measure(10, 150_000_000, || {
+            black_box(sk.sign(&rng, ctx, black_box(&msg)));
         });
         report(&format!("sign slice {label}"), &sign_batches, if len >= 65536 { len as u64 } else { 0 });
 
         let ver_batches = clocks::measure(12, 100_000_000, || {
-            assert!(black_box(vk.verify(black_box(&msg), black_box(&sig))).is_ok());
+            assert!(black_box(vk.verify(ctx, black_box(&msg), black_box(sig.as_bytes()))).is_ok());
         });
         report(&format!("verify slice {label}"), &ver_batches, if len >= 65536 { len as u64 } else { 0 });
 
-        if len == 64 || len == 262144 || len == 1024 * 1024 || len == 100 * 1024 * 1024 {
-            let sr = clocks::measure(10, 150_000_000, || {
-                black_box(
-                    sk.imprint_with(&rng, |sink| {
-                        io::copy(&mut Cursor::new(black_box(&msg)), sink)?;
-                        Ok::<(), io::Error>(())
-                    })
-                    .unwrap(),
-                );
-            });
-            report(&format!("imprint_with {label}"), &sr, if len >= 65536 { len as u64 } else { 0 });
-
+        if len == 64 || len == 1024 * 1024 {
             let vr = clocks::measure(10, 100_000_000, || {
-                assert!(
-                    black_box(vk.verify_with(black_box(&sig), |sink| {
-                        io::copy(&mut Cursor::new(black_box(&msg)), sink)?;
-                        Ok::<(), io::Error>(())
-                    }))
-                    .is_ok()
-                );
+                let mut sink = vk.verifier(ctx, black_box(sig.as_bytes())).unwrap();
+                io::copy(&mut Cursor::new(black_box(&msg)), &mut sink).unwrap();
+                assert!(black_box(sink.verify()).is_ok());
             });
-            report(&format!("verify_with {label}"), &vr, if len >= 65536 { len as u64 } else { 0 });
+            report(&format!("verify stream {label}"), &vr, if len >= 65536 { len as u64 } else { 0 });
         }
     }
 
-    let init_batches = clocks::measure(10, 50_000_000, || {
-        black_box(Randomness::initialize(&state).unwrap());
+    // Crosslink weighted PoS quorum (32 validators, Pareto stake distribution, 32 B block hash).
+    let vote = [0xABu8; 32];
+    let sig_vote = sk.sign(&rng, ctx, &vote);
+    let validators: Vec<ValidatorKey> = (0..32).map(|i| ValidatorKey::new(vk, (32 - i) as u64 * 10)).collect();
+    let subs: Vec<ValidatorSig<'_>> = (0..32).map(|i| ValidatorSig { validator_index: i, sig: sig_vote.as_bytes() }).collect();
+    let batch32: Vec<_> = (0..32).map(|_| (vk, sig_vote.as_bytes())).collect();
+
+    let qb = clocks::measure(10, 100_000_000, || {
+        let out = verify_quorum(&validators, &subs, ctx, &vote, QuorumRule::StrictTwoThirds);
+        assert!(black_box(out.accepted));
     });
-    report("Randomness::initialize", &init_batches, 0);
+    report("crosslink quorum 32v (SC)", &qb, 0);
+
+    let bb = clocks::measure(10, 100_000_000, || {
+        assert!(black_box(verify_batch(&batch32, ctx, &vote)));
+    });
+    report("crosslink batch 32 sigs", &bb, 0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
