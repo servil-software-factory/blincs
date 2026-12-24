@@ -5,7 +5,7 @@
 use crate::engine::{Dispatch, HashEngine};
 use crate::params::{N, SecretKey, WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, quadfold64, t_wots_chain, wipe_nodes, wots_mt_unrank};
 #[cfg(feature = "std")]
-use crate::params::{SIGNET_ID_LEN, Shape, compute_vk, ct_eq_16, ct_eq_24, heap_slot, t_ht_node, t_wots_fold};
+use crate::params::{SIGNET_ID_LEN, Shape, compute_vk, ct_eq, heap_slot, t_ht_node, t_wots_fold};
 #[cfg(feature = "std")]
 use std::cell::RefCell;
 
@@ -87,7 +87,7 @@ impl TopCache {
     ) {
         assert_eq!(auth_out.len(), self.hl * N);
         let root = self.nodes[1];
-        assert!(ct_eq_24(&compute_vk(p, &root, shape.to_bytes()), expected_vk), "BLINCS top cache C1 root binding mismatch");
+        assert!(ct_eq(&compute_vk(p, &root, shape.to_bytes()), expected_vk), "BLINCS top cache C1 root binding mismatch");
         let mut auth = vec![[0u8; N]; self.hl];
         let mut idx = leaf_idx;
         for (h, slot) in auth.iter_mut().enumerate() {
@@ -97,7 +97,7 @@ impl TopCache {
         }
         let leaf = self.node(0, leaf_idx);
         let recomputed = pub_oc.walk_ht_path(&leaf, &auth, layer, 0, leaf_idx as u64);
-        assert!(ct_eq_16(&recomputed, &root), "BLINCS top cache C3 path integrity mismatch");
+        assert!(ct_eq(&recomputed, &root), "BLINCS top cache C3 path integrity mismatch");
     }
 }
 

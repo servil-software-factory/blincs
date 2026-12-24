@@ -4,11 +4,8 @@
 
 use crate::SignetId;
 use crate::shape::{MAX_CTX_LEN, SIGNET_ID_LEN};
-use crate::verify_core::{
-    ParsedHeader, build_vk_block, ct_eq_24, derive_k_msg, derive_x, ensure_init, hash_d_msg_slice, parse_and_validate_header, reconstruct_root_from_x,
-};
-use blake3_servil_core::Mode;
-use blake3_servil_core::throughput::{self, TreeHasher};
+use crate::verify_core::{ParsedHeader, build_vk_block, ct_eq, ensure_init, parse_and_validate_header, reconstruct_root_parsed, verify_parsed};
+use blake3_servil_core::{Mode, throughput};
 
 /// Weighted PoS quorum rule evaluated in exact overflow-free `u128` arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +43,7 @@ impl QuorumRule {
     }
 }
 
-/// 64-byte cache-line aligned validator verifying key and stake weight (`BatchVerifyingKey`).
+/// 64-byte cache-line aligned validator verifying key and stake weight.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ValidatorKey {
@@ -93,8 +90,71 @@ pub struct QuorumOutcome {
 }
 
 #[derive(Clone, Copy)]
+struct QuorumTally {
+    total_weight: u128,
+    valid_weight: u128,
+    remaining_weight: u128,
+    verified_valid: usize,
+    verified_invalid: usize,
+    rejected_prescreen: usize,
+}
+
+impl QuorumTally {
+    #[inline]
+    const fn new(total_weight: u128) -> Self {
+        Self { total_weight, valid_weight: 0, remaining_weight: 0, verified_valid: 0, verified_invalid: 0, rejected_prescreen: 0 }
+    }
+
+    #[inline]
+    fn record(&mut self, weight: u64, ok: bool) {
+        let w = u128::from(weight);
+        self.remaining_weight -= w;
+        if ok {
+            self.valid_weight += w;
+            self.verified_valid += 1;
+        } else {
+            self.verified_invalid += 1;
+        }
+    }
+
+    #[inline]
+    const fn finish(self, accepted: bool, skipped_short_circuit: usize) -> QuorumOutcome {
+        QuorumOutcome {
+            accepted,
+            valid_weight: self.valid_weight,
+            total_weight: self.total_weight,
+            verified_valid: self.verified_valid,
+            verified_invalid: self.verified_invalid,
+            rejected_prescreen: self.rejected_prescreen,
+            skipped_short_circuit,
+        }
+    }
+}
+
+/// Single-owner upfront submission pre-screen shared by both `std` and `no_alloc` quorum paths.
+///
+/// Marks `seen[sub.validator_index]` uniformly on the first in-range encounter regardless of header
+/// syntax so later duplicates for that validator are always dropped consistently.
+#[inline]
+fn prescreen_one(validators: &[ValidatorKey], seen: &mut [bool], sub: &ValidatorSig<'_>) -> Option<(u64, [u8; SIGNET_ID_LEN], ParsedHeader)> {
+    if sub.validator_index >= validators.len() {
+        return None;
+    }
+    if seen[sub.validator_index] {
+        return None;
+    }
+    seen[sub.validator_index] = true;
+    let v = &validators[sub.validator_index];
+    if v.weight == 0 {
+        return None;
+    }
+    let hdr = parse_and_validate_header(sub.sig)?;
+    Some((v.weight, *v.id.as_bytes(), hdr))
+}
+
+#[cfg(feature = "std")]
+#[derive(Clone, Copy)]
 struct Candidate<'a> {
-    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     weight: u64,
     vk: [u8; SIGNET_ID_LEN],
     hdr: ParsedHeader,
@@ -102,16 +162,13 @@ struct Candidate<'a> {
 }
 
 /// Evaluate one micro-batch of up to `16` candidates using batched `H_VK` (`throughput::hash_many`).
+#[cfg(feature = "std")]
 fn eval_micro_batch(batch: &[Candidate<'_>], ctx: &[u8], msg: &[u8], results: &mut [bool]) {
     debug_assert!(batch.len() <= 16 && results.len() == batch.len());
     let mut vk_blocks = [[0u8; 64]; 16];
     let mut vk_digests = [[0u8; 32]; 16];
     for (i, cand) in batch.iter().enumerate() {
-        let pub_th = TreeHasher::new(Mode::Keyed(&cand.hdr.p)).on_this_core();
-        let k_msg = derive_k_msg(&pub_th, &cand.vk, &cand.hdr.r, cand.hdr.shape, cand.hdr.e_hi);
-        let d_msg = hash_d_msg_slice(&k_msg, ctx, msg);
-        let x = derive_x(&pub_th, &d_msg, &cand.hdr.r);
-        let root = reconstruct_root_from_x(&pub_th, &cand.hdr, &x, cand.sig);
+        let root = reconstruct_root_parsed(&cand.vk, &cand.hdr, ctx, msg, cand.sig);
         vk_blocks[i] = build_vk_block(&cand.hdr.p, &root, cand.hdr.shape.to_bytes());
     }
     let n = batch.len();
@@ -119,27 +176,26 @@ fn eval_micro_batch(batch: &[Candidate<'_>], ctx: &[u8], msg: &[u8], results: &m
     for i in 0..n {
         let mut got = [0u8; SIGNET_ID_LEN];
         got.copy_from_slice(&vk_digests[i][..SIGNET_ID_LEN]);
-        results[i] = ct_eq_24(&got, &batch[i].vk);
+        results[i] = ct_eq(&got, &batch[i].vk);
     }
 }
 
-/// Choose the largest safe micro-batch size (`1..=16`) such that even if every signature in the
-/// batch turns out valid (or invalid), we avoid unnecessary work past an earlier threshold crossing.
+/// Choose the largest safe micro-batch size (`1..=16`) such that we avoid unnecessary work past
+/// the earliest threshold crossing (accept or reject).
 #[cfg(feature = "std")]
 #[inline]
-fn adaptive_batch_size(candidates: &[Candidate<'_>], valid_weight: u128, remaining_weight: u128, total_weight: u128, rule: QuorumRule) -> usize {
+fn adaptive_batch_size(candidates: &[Candidate<'_>], tally: &QuorumTally, rule: QuorumRule) -> usize {
     let cap = candidates.len().min(16);
     if cap <= 1 {
         return cap;
     }
-    let mut acc_ok = valid_weight;
-    let mut acc_rem = remaining_weight;
+    let mut acc_ok = tally.valid_weight;
+    let mut acc_rem = tally.remaining_weight;
     for (i, c) in candidates[..cap].iter().enumerate() {
         let w = u128::from(c.weight);
         acc_ok += w;
         acc_rem -= w;
-        // Stop the batch right at the earliest index that could trigger short-circuit accept or reject!
-        if rule.meets(acc_ok, total_weight) || !rule.can_reach(valid_weight + acc_rem, total_weight) {
+        if rule.meets(acc_ok, tally.total_weight) || !rule.can_reach(tally.valid_weight + acc_rem, tally.total_weight) {
             return i + 1;
         }
     }
@@ -160,119 +216,47 @@ fn adaptive_batch_size(candidates: &[Candidate<'_>], valid_weight: u128, remaini
 pub fn verify_quorum(validators: &[ValidatorKey], submissions: &[ValidatorSig<'_>], ctx: &[u8], msg: &[u8], rule: QuorumRule) -> QuorumOutcome {
     ensure_init();
     let total_weight: u128 = validators.iter().map(|v| u128::from(v.weight)).sum();
+    let mut tally = QuorumTally::new(total_weight);
     if total_weight == 0 || ctx.len() > MAX_CTX_LEN {
-        return QuorumOutcome {
-            accepted: false,
-            valid_weight: 0,
-            total_weight,
-            verified_valid: 0,
-            verified_invalid: 0,
-            rejected_prescreen: submissions.len(),
-            skipped_short_circuit: 0,
-        };
+        tally.rejected_prescreen = submissions.len();
+        return tally.finish(false, 0);
     }
 
-    // 1. O(1) per-submission upfront pre-screen BEFORE hashing a single byte.
-    //    Caller contract: `submissions` must be deduplicated per `validator_index` by the caller
-    //    (e.g., consensus layer); if duplicates appear, `seen[idx]` is marked uniformly on the
-    //    first encounter regardless of header syntax so later duplicates are always dropped.
     let mut seen = std::vec![false; validators.len()];
     let mut candidates = std::vec::Vec::with_capacity(submissions.len());
-    let mut rejected_prescreen = 0usize;
-    let mut remaining_weight = 0u128;
-
     for sub in submissions {
-        if sub.validator_index >= validators.len() {
-            rejected_prescreen += 1;
-            continue;
-        }
-        if seen[sub.validator_index] {
-            rejected_prescreen += 1;
-            continue;
-        }
-        seen[sub.validator_index] = true;
-        let v = &validators[sub.validator_index];
-        if v.weight == 0 {
-            rejected_prescreen += 1;
-            continue;
-        }
-        let Some(hdr) = parse_and_validate_header(sub.sig) else {
-            rejected_prescreen += 1;
+        let Some((weight, vk, hdr)) = prescreen_one(validators, &mut seen, sub) else {
+            tally.rejected_prescreen += 1;
             continue;
         };
-        remaining_weight += u128::from(v.weight);
-        candidates.push(Candidate { weight: v.weight, vk: *v.id.as_bytes(), hdr, sig: sub.sig });
+        tally.remaining_weight += u128::from(weight);
+        candidates.push(Candidate { weight, vk, hdr, sig: sub.sig });
     }
 
-    // 2. Immediate short-circuit reject BEFORE any cryptographic work if remaining weight is insufficient!
-    if !rule.can_reach(remaining_weight, total_weight) {
-        return QuorumOutcome {
-            accepted: false,
-            valid_weight: 0,
-            total_weight,
-            verified_valid: 0,
-            verified_invalid: 0,
-            rejected_prescreen,
-            skipped_short_circuit: candidates.len(),
-        };
+    if !rule.can_reach(tally.remaining_weight, total_weight) {
+        return tally.finish(false, candidates.len());
     }
 
-    // 3. Descending-weight schedule: verify highest-stake validators first to minimize work.
     candidates.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
 
-    let mut valid_weight = 0u128;
-    let mut verified_valid = 0usize;
-    let mut verified_invalid = 0usize;
     let mut pos = 0usize;
     let mut flags = [false; 16];
-
     while pos < candidates.len() {
-        let take = adaptive_batch_size(&candidates[pos..], valid_weight, remaining_weight, total_weight, rule);
+        let take = adaptive_batch_size(&candidates[pos..], &tally, rule);
         eval_micro_batch(&candidates[pos..pos + take], ctx, msg, &mut flags[..take]);
         for i in 0..take {
-            let w = u128::from(candidates[pos + i].weight);
-            remaining_weight -= w;
-            if flags[i] {
-                valid_weight += w;
-                verified_valid += 1;
-            } else {
-                verified_invalid += 1;
-            }
+            tally.record(candidates[pos + i].weight, flags[i]);
         }
         pos += take;
-        if rule.meets(valid_weight, total_weight) {
-            return QuorumOutcome {
-                accepted: true,
-                valid_weight,
-                total_weight,
-                verified_valid,
-                verified_invalid,
-                rejected_prescreen,
-                skipped_short_circuit: candidates.len() - pos,
-            };
+        if rule.meets(tally.valid_weight, total_weight) {
+            return tally.finish(true, candidates.len() - pos);
         }
-        if !rule.can_reach(valid_weight + remaining_weight, total_weight) {
-            return QuorumOutcome {
-                accepted: false,
-                valid_weight,
-                total_weight,
-                verified_valid,
-                verified_invalid,
-                rejected_prescreen,
-                skipped_short_circuit: candidates.len() - pos,
-            };
+        if !rule.can_reach(tally.valid_weight + tally.remaining_weight, total_weight) {
+            return tally.finish(false, candidates.len() - pos);
         }
     }
 
-    QuorumOutcome {
-        accepted: rule.meets(valid_weight, total_weight),
-        valid_weight,
-        total_weight,
-        verified_valid,
-        verified_invalid,
-        rejected_prescreen,
-        skipped_short_circuit: 0,
-    }
+    tally.finish(rule.meets(tally.valid_weight, total_weight), 0)
 }
 
 /// Zero-allocation `#![no_std]` weighted PoS quorum verification.
@@ -295,111 +279,47 @@ pub fn verify_quorum_no_alloc(
     ensure_init();
     seen.fill(false);
     let total_weight: u128 = validators.iter().map(|v| u128::from(v.weight)).sum();
+    let mut tally = QuorumTally::new(total_weight);
     if total_weight == 0 || ctx.len() > MAX_CTX_LEN {
-        return QuorumOutcome {
-            accepted: false,
-            valid_weight: 0,
-            total_weight,
-            verified_valid: 0,
-            verified_invalid: 0,
-            rejected_prescreen: submissions.len(),
-            skipped_short_circuit: 0,
-        };
+        tally.rejected_prescreen = submissions.len();
+        return tally.finish(false, 0);
     }
 
-    // Pass 1: count valid-header unique weight upfront (zero hashing), marking `seen` uniformly on first encounter.
-    let mut remaining_weight = 0u128;
+    // Pass 1: count valid-header unique weight upfront (zero hashing), marking `seen` uniformly.
     let mut valid_candidates = 0usize;
-    let mut rejected_prescreen = 0usize;
     for sub in submissions {
-        if sub.validator_index >= validators.len() || seen[sub.validator_index] {
-            rejected_prescreen += 1;
+        let Some((weight, _, _)) = prescreen_one(validators, seen, sub) else {
+            tally.rejected_prescreen += 1;
             continue;
-        }
-        seen[sub.validator_index] = true;
-        if validators[sub.validator_index].weight == 0 || parse_and_validate_header(sub.sig).is_none() {
-            rejected_prescreen += 1;
-            continue;
-        }
-        remaining_weight += u128::from(validators[sub.validator_index].weight);
+        };
+        tally.remaining_weight += u128::from(weight);
         valid_candidates += 1;
     }
 
-    if !rule.can_reach(remaining_weight, total_weight) {
-        return QuorumOutcome {
-            accepted: false,
-            valid_weight: 0,
-            total_weight,
-            verified_valid: 0,
-            verified_invalid: 0,
-            rejected_prescreen,
-            skipped_short_circuit: valid_candidates,
-        };
+    if !rule.can_reach(tally.remaining_weight, total_weight) {
+        return tally.finish(false, valid_candidates);
     }
 
-    // Pass 2: verify unique valid-header submissions with dual-direction short-circuiting.
+    // Pass 2: verify unique valid-header submissions directly on the stack with dual-direction
+    // short-circuiting (avoids allocating 16-slot batch arrays on `#![no_std]` stacks).
     seen.fill(false);
-    let mut valid_weight = 0u128;
-    let mut verified_valid = 0usize;
-    let mut verified_invalid = 0usize;
     let mut processed = 0usize;
     for sub in submissions {
-        if sub.validator_index >= validators.len() || seen[sub.validator_index] {
-            continue;
-        }
-        seen[sub.validator_index] = true;
-        let v = &validators[sub.validator_index];
-        if v.weight == 0 {
-            continue;
-        }
-        let Some(hdr) = parse_and_validate_header(sub.sig) else {
+        let Some((weight, vk, hdr)) = prescreen_one(validators, seen, sub) else {
             continue;
         };
         processed += 1;
-        let w = u128::from(v.weight);
-        remaining_weight -= w;
-        let cand = [Candidate { weight: v.weight, vk: *v.id.as_bytes(), hdr, sig: sub.sig }];
-        let mut ok = [false; 1];
-        eval_micro_batch(&cand, ctx, msg, &mut ok);
-        if ok[0] {
-            valid_weight += w;
-            verified_valid += 1;
-        } else {
-            verified_invalid += 1;
+        let ok = verify_parsed(&vk, &hdr, ctx, msg, sub.sig);
+        tally.record(weight, ok);
+        if rule.meets(tally.valid_weight, total_weight) {
+            return tally.finish(true, valid_candidates - processed);
         }
-        if rule.meets(valid_weight, total_weight) {
-            return QuorumOutcome {
-                accepted: true,
-                valid_weight,
-                total_weight,
-                verified_valid,
-                verified_invalid,
-                rejected_prescreen,
-                skipped_short_circuit: valid_candidates - processed,
-            };
-        }
-        if !rule.can_reach(valid_weight + remaining_weight, total_weight) {
-            return QuorumOutcome {
-                accepted: false,
-                valid_weight,
-                total_weight,
-                verified_valid,
-                verified_invalid,
-                rejected_prescreen,
-                skipped_short_circuit: valid_candidates - processed,
-            };
+        if !rule.can_reach(tally.valid_weight + tally.remaining_weight, total_weight) {
+            return tally.finish(false, valid_candidates - processed);
         }
     }
 
-    QuorumOutcome {
-        accepted: rule.meets(valid_weight, total_weight),
-        valid_weight,
-        total_weight,
-        verified_valid,
-        verified_invalid,
-        rejected_prescreen,
-        skipped_short_circuit: 0,
-    }
+    tally.finish(rule.meets(tally.valid_weight, total_weight), 0)
 }
 
 /// Batch-verify a slice of `(SignetId, signature_bytes)` pairs against one `(ctx, msg)`,
@@ -410,30 +330,25 @@ pub fn verify_batch(items: &[(SignetId, &[u8])], ctx: &[u8], msg: &[u8]) -> bool
     if ctx.len() > MAX_CTX_LEN {
         return false;
     }
-    let mut idx = 0usize;
-    let mut flags = [false; 16];
-    while idx < items.len() {
-        let take = (items.len() - idx).min(16);
-        let mut cands_arr = [Candidate {
-            weight: 1,
-            vk: [0u8; SIGNET_ID_LEN],
-            hdr: ParsedHeader { shape: crate::Shape::VOLATILE_10_10_14, e_hi: 0, p: [0u8; 32], r: [0u8; 32] },
-            sig: &[],
-        }; 16];
-        for i in 0..take {
-            let (id, sig) = items[idx + i];
+    let mut vk_blocks = [[0u8; 64]; 16];
+    let mut vk_digests = [[0u8; 32]; 16];
+    for chunk in items.chunks(16) {
+        let n = chunk.len();
+        for (i, &(id, sig)) in chunk.iter().enumerate() {
             let Some(hdr) = parse_and_validate_header(sig) else {
                 return false;
             };
-            cands_arr[i] = Candidate { weight: 1, vk: *id.as_bytes(), hdr, sig };
+            let root = reconstruct_root_parsed(id.as_bytes(), &hdr, ctx, msg, sig);
+            vk_blocks[i] = build_vk_block(&hdr.p, &root, hdr.shape.to_bytes());
         }
-        eval_micro_batch(&cands_arr[..take], ctx, msg, &mut flags[..take]);
-        for &ok in &flags[..take] {
-            if !ok {
+        throughput::hash_many(Mode::Plain, &vk_blocks[..n], &mut vk_digests[..n]);
+        for (i, &(id, _)) in chunk.iter().enumerate() {
+            let mut got = [0u8; SIGNET_ID_LEN];
+            got.copy_from_slice(&vk_digests[i][..SIGNET_ID_LEN]);
+            if !ct_eq(&got, id.as_bytes()) {
                 return false;
             }
         }
-        idx += take;
     }
     true
 }

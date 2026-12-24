@@ -9,8 +9,8 @@ use crate::few_time::fors_sign_compact;
 use crate::one_time::{wots_pk_single, wots_sign_capture_single};
 use crate::params::{
     BASE_HEADER_LEN, COMPACT_CACHE_MIN_H, COMPACT_CACHE_SUB_LEAVES, FORS_SECTION_LEN, N, SALT_LEN, SEED_LEN, SIGNET_ID_LEN, SecretKey, Shape, TOP_CACHE_LEN,
-    TOP_CACHE_SLOTS, VOL_H0, VOL_H1, VOL_H2, VOL_L2_LEAVES, VOLATILE_SIG_LEN, WOTS_LAYER_LEN, compute_vk, ct_eq_16, ct_eq_24, ensure_init, heap_slot,
-    parse_selector, t_ht_node, wipe_bytes,
+    TOP_CACHE_SLOTS, VOL_H0, VOL_H1, VOL_H2, VOL_L2_LEAVES, VOLATILE_SIG_LEN, WOTS_LAYER_LEN, compute_vk, ct_eq, ensure_init, heap_slot, parse_selector,
+    t_ht_node, wipe_bytes,
 };
 use crate::{ImprintError, SignetId, check_signed_slice};
 use core::fmt;
@@ -118,7 +118,7 @@ impl CompactSignet {
         }
         let root = cache[1];
         let derived_vk = compute_vk(sk.public_seed(), &root, shape.to_bytes());
-        if !ct_eq_24(&derived_vk, id.as_bytes()) {
+        if !ct_eq(&derived_vk, id.as_bytes()) {
             return None;
         }
         Some(Self { sk, vk: derived_vk, cache })
@@ -250,7 +250,7 @@ impl CompactSignet {
         }
         // C2: pruned subtree root at h = 7 must match cached node!
         let cached_sub = self.cache[heap_slot(VOL_H2, COMPACT_CACHE_MIN_H, sub_idx)];
-        assert!(ct_eq_16(&sub_stack.root(), &cached_sub), "BLINCS CompactSignet C2 pruned-subtree mismatch");
+        assert!(ct_eq(&sub_stack.root(), &cached_sub), "BLINCS CompactSignet C2 pruned-subtree mismatch");
         // Emit upper auth siblings h = 7..14 from Flash cache & verify C1 + C3!
         let mut idx_up = sub_idx;
         for h in COMPACT_CACHE_MIN_H..VOL_H2 {
@@ -258,7 +258,7 @@ impl CompactSignet {
             auth2[h * N..(h + 1) * N].copy_from_slice(&sib);
             idx_up >>= 1;
         }
-        assert!(ct_eq_24(&compute_vk(self.sk.public_seed(), &self.cache[1], shape.to_bytes()), &self.vk), "BLINCS CompactSignet C1 root binding mismatch");
+        assert!(ct_eq(&compute_vk(self.sk.public_seed(), &self.cache[1], shape.to_bytes()), &self.vk), "BLINCS CompactSignet C1 root binding mismatch");
     }
 
     fn sign_subtree_compact<const HL: usize>(

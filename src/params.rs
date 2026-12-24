@@ -3,14 +3,13 @@
 
 use crate::engine::{Dispatch, HashEngine};
 use blake3_servil_core::Mode;
-use blake3_servil_core::convenience::Hasher;
 use blake3_servil_core::throughput::TreeHasher;
 
 #[cfg(feature = "std")]
 pub(crate) use blincs_verify::__internal::t_wots_fold;
 pub(crate) use blincs_verify::__internal::{
-    T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE, compute_vk, ct_eq_16, ct_eq_24, ct_eq_32, derive_k_msg, derive_x, ensure_init, fold11,
-    hash_d_msg_slice, parse_and_validate_header, parse_selector, quadfold64, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_prf,
+    T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE, compute_vk, ct_eq, derive_k_msg, derive_x, ensure_init, fold11, framed_hasher,
+    hash_framed_slice, parse_and_validate_header, parse_selector, quadfold64, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_prf,
     verify_core_from_x, wots_mt_unrank,
 };
 pub(crate) use blincs_verify::{
@@ -175,22 +174,7 @@ impl SecretKey {
         assert!(ctx.len() <= MAX_CTX_LEN, "BLINCS context exceeds 255 bytes");
         let prf_th = TreeHasher::new(Mode::Keyed(&self.sk_prf)).on_this_core();
         let k_in = *prf_th.compress_at(opt_rand, T_H_SALT_IN).as_bytes();
-        let framed_len = 10 + ctx.len() + message.len();
-        let d_salt = if framed_len <= 64 {
-            let mut blk = [0u8; 64];
-            blk[8] = 0x00;
-            blk[9] = ctx.len() as u8;
-            blk[10..10 + ctx.len()].copy_from_slice(ctx);
-            blk[10 + ctx.len()..framed_len].copy_from_slice(message);
-            *TreeHasher::new(Mode::Keyed(&k_in)).on_this_core().compress_at(&blk[..framed_len], 0).as_bytes()
-        } else {
-            let mut h = Hasher::new(Mode::Keyed(&k_in), Some(framed_len as u64));
-            h.update(&[0u8; 8]);
-            h.update(&[0x00, ctx.len() as u8]);
-            h.update(ctx);
-            h.update(message);
-            *h.finalize().as_bytes()
-        };
+        let d_salt = hash_framed_slice::<8>(&k_in, ctx, message);
         self.finalize_salt_from_d_salt(&prf_th, &d_salt, opt_rand)
     }
 

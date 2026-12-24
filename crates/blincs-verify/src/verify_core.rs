@@ -12,38 +12,27 @@ use crate::shape::{
 use blake3_servil_core::throughput::TreeHasher;
 use blake3_servil_core::{Mode, convenience, initialize};
 
-/// Constant-time 16-byte equality check.
+/// Constant-time fixed-length byte-array equality check.
 #[inline]
-pub fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
+pub fn ct_eq<const LEN: usize>(a: &[u8; LEN], b: &[u8; LEN]) -> bool {
     let mut diff = 0u8;
     let mut i = 0usize;
-    while i < 16 {
+    while i < LEN {
         diff |= a[i] ^ b[i];
         i += 1;
     }
     core::hint::black_box(diff) == 0
 }
 
-/// Constant-time 24-byte equality check (verifying-key commitment comparison).
+/// Constant-time slice equality check (returns `false` immediately on length mismatch).
 #[inline]
-pub fn ct_eq_24(a: &[u8; SIGNET_ID_LEN], b: &[u8; SIGNET_ID_LEN]) -> bool {
-    let mut diff = 0u8;
-    let mut i = 0usize;
-    while i < SIGNET_ID_LEN {
-        diff |= a[i] ^ b[i];
-        i += 1;
+pub fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
-    core::hint::black_box(diff) == 0
-}
-
-/// Constant-time 32-byte equality check.
-#[inline]
-pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
-    let mut i = 0usize;
-    while i < 32 {
-        diff |= a[i] ^ b[i];
-        i += 1;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
     }
     core::hint::black_box(diff) == 0
 }
@@ -147,25 +136,62 @@ pub fn derive_x(pub_th: &TreeHasher, d_msg: &[u8; 32], r: &[u8; SALT_LEN]) -> [u
     *pub_th.compress_at(&blk64, T_H_MSG_X).as_bytes()
 }
 
-/// Compute `D_MSG = B3Keyed(K_MSG, ctxFrame(ctx, msg))` with a zero-overhead single-block fast path
-/// when `2 + ctx.len() + msg.len() <= 64`.
+/// Create a streaming keyed-BLAKE3 hasher pre-loaded with
+/// `[0u8; ZERO_PREFIX] || 0x00 || u8(|ctx|) || ctx` (`ZERO_PREFIX = 0` for `D_MSG`, `8` for `D_SALT`).
 #[inline]
-pub fn hash_d_msg_slice(k_msg: &[u8; KEY_LEN], ctx: &[u8], msg: &[u8]) -> [u8; 32] {
-    let framed_len = 2 + ctx.len() + msg.len();
+pub fn framed_hasher<const ZERO_PREFIX: usize>(key: &[u8; KEY_LEN], ctx: &[u8], msg_len: Option<u64>) -> convenience::Hasher {
+    let total_len = msg_len.and_then(|l| l.checked_add((ZERO_PREFIX + 2 + ctx.len()) as u64));
+    let mut h = convenience::Hasher::new(Mode::Keyed(key), total_len);
+    if ZERO_PREFIX > 0 {
+        h.update(&[0u8; ZERO_PREFIX]);
+    }
+    h.update(&[0x00, ctx.len() as u8]);
+    h.update(ctx);
+    h
+}
+
+/// Compute `B3Keyed(key, [0u8; ZERO_PREFIX] || ctxFrame(ctx, msg))` with a zero-overhead
+/// single-block fast path when `ZERO_PREFIX + 2 + ctx.len() + msg.len() <= 64`.
+#[inline]
+pub fn hash_framed_slice<const ZERO_PREFIX: usize>(key: &[u8; KEY_LEN], ctx: &[u8], msg: &[u8]) -> [u8; 32] {
+    let prefix_len = ZERO_PREFIX + 2;
+    let framed_len = prefix_len + ctx.len() + msg.len();
     if framed_len <= 64 {
         let mut blk = [0u8; 64];
-        blk[0] = 0x00;
-        blk[1] = ctx.len() as u8;
-        blk[2..2 + ctx.len()].copy_from_slice(ctx);
-        blk[2 + ctx.len()..framed_len].copy_from_slice(msg);
-        *TreeHasher::new(Mode::Keyed(k_msg)).on_this_core().compress_at(&blk[..framed_len], 0).as_bytes()
+        blk[ZERO_PREFIX] = 0x00;
+        blk[ZERO_PREFIX + 1] = ctx.len() as u8;
+        blk[prefix_len..prefix_len + ctx.len()].copy_from_slice(ctx);
+        blk[prefix_len + ctx.len()..framed_len].copy_from_slice(msg);
+        *TreeHasher::new(Mode::Keyed(key)).on_this_core().compress_at(&blk[..framed_len], 0).as_bytes()
     } else {
-        let mut h = blake3_servil_core::convenience::Hasher::new(Mode::Keyed(k_msg), Some(framed_len as u64));
-        h.update(&[0x00, ctx.len() as u8]);
-        h.update(ctx);
+        let mut h = framed_hasher::<ZERO_PREFIX>(key, ctx, Some(msg.len() as u64));
         h.update(msg);
         *h.finalize().as_bytes()
     }
+}
+
+/// Walk a Design X binary-heap `HT_NODE` authentication path from `leaf` at `leaf_index`
+/// up `hl` levels for `(layer, tree)`, reading `hl` contiguous 16-byte siblings from `auth_bytes`.
+#[inline]
+pub fn walk_ht_path(pub_th: &TreeHasher, leaf: &[u8; N], auth_bytes: &[u8], layer: u8, tree: u64, hl: u8, leaf_index: u64) -> [u8; N] {
+    debug_assert_eq!(auth_bytes.len(), usize::from(hl) * N);
+    let mut cur = *leaf;
+    let mut u = leaf_index;
+    let mut pair = [0u8; 32];
+    for h in 1..=hl {
+        let sib_off = usize::from(h - 1) * N;
+        let sib = &auth_bytes[sib_off..sib_off + N];
+        if (u & 1) == 0 {
+            pair[0..N].copy_from_slice(&cur);
+            pair[N..32].copy_from_slice(sib);
+        } else {
+            pair[0..N].copy_from_slice(sib);
+            pair[N..32].copy_from_slice(&cur);
+        }
+        u >>= 1;
+        cur = compress_at_16(pub_th, &pair, t_ht_node(layer, tree, hl, h, u));
+    }
+    cur
 }
 
 /// 4-call `Fold11` (`4+4+3 -> 3 -> 1`): folds 11 FORS tree roots into `val_0`.
@@ -471,35 +497,43 @@ pub fn reconstruct_root_from_x(pub_th: &TreeHasher, hdr: &ParsedHeader, x: &[u8;
         off += WOTS_LAYER_LEN;
         cur = wots_verify_pk(&mut sc, pub_th, &cur, wots_sig, l as u8, pos);
 
-        let mut u = leaf;
-        let mut pair = [0u8; 32];
-        for h in 1..=hl {
-            let sib = &sig[off..off + N];
-            off += N;
-            if (u & 1) == 0 {
-                pair[0..N].copy_from_slice(&cur);
-                pair[N..32].copy_from_slice(sib);
-            } else {
-                pair[0..N].copy_from_slice(sib);
-                pair[N..32].copy_from_slice(&cur);
-            }
-            u >>= 1;
-            cur = compress_at_16(pub_th, &pair, t_ht_node(l as u8, tree, hl, h, u));
-        }
+        let auth_len = usize::from(hl) * N;
+        cur = walk_ht_path(pub_th, &cur, &sig[off..off + auth_len], l as u8, tree, hl, leaf);
+        off += auth_len;
     }
     debug_assert_eq!(off, sig.len());
     cur
 }
 
+/// Reconstruct the candidate top-layer Merkle root from a parsed header and `(vk, ctx, msg, sig)`.
+#[inline]
+pub fn reconstruct_root_parsed(vk: &[u8; SIGNET_ID_LEN], hdr: &ParsedHeader, ctx: &[u8], msg: &[u8], sig: &[u8]) -> [u8; N] {
+    let pub_th = TreeHasher::new(Mode::Keyed(&hdr.p)).on_this_core();
+    let k_msg = derive_k_msg(&pub_th, vk, &hdr.r, hdr.shape, hdr.e_hi);
+    let d_msg = hash_framed_slice::<0>(&k_msg, ctx, msg);
+    let x = derive_x(&pub_th, &d_msg, &hdr.r);
+    reconstruct_root_from_x(&pub_th, hdr, &x, sig)
+}
+
 /// Full `VerifyCore(VK, hdr, X, sig) -> bool`: reconstructs the candidate top-layer Merkle root
 /// from pre-derived selector digest `x` and checks the 24-byte `H_VK` commitment in constant time.
 ///
-/// Note: callers (such as `SignetId::verify` or `SignetId::verify_stream`) are responsible for
-/// deriving `x` from `(P, VK, R, shape4, e_hi, ctxFrame(ctx, M))`; this function checks signature
-/// reconstruction and verifying-key commitment from `x` rather than re-hashing the raw message.
+/// Callers are responsible for deriving `x` from `(P, VK, R, shape4, e_hi, ctxFrame(ctx, M))`;
+/// this function checks signature reconstruction and verifying-key commitment from `x` rather than
+/// re-hashing the raw message.
 #[inline]
 pub fn verify_core_from_x(pub_th: &TreeHasher, vk: &[u8; SIGNET_ID_LEN], hdr: &ParsedHeader, x: &[u8; 32], sig: &[u8]) -> bool {
     let root = reconstruct_root_from_x(pub_th, hdr, x, sig);
     let candidate_vk = compute_vk(&hdr.p, &root, hdr.shape.to_bytes());
-    ct_eq_24(&candidate_vk, vk)
+    ct_eq(&candidate_vk, vk)
+}
+
+/// Verify a single parsed signature against `(vk, ctx, msg)` on the stack (`0 B` heap).
+#[inline]
+pub fn verify_parsed(vk: &[u8; SIGNET_ID_LEN], hdr: &ParsedHeader, ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let pub_th = TreeHasher::new(Mode::Keyed(&hdr.p)).on_this_core();
+    let k_msg = derive_k_msg(&pub_th, vk, &hdr.r, hdr.shape, hdr.e_hi);
+    let d_msg = hash_framed_slice::<0>(&k_msg, ctx, msg);
+    let x = derive_x(&pub_th, &d_msg, &hdr.r);
+    verify_core_from_x(&pub_th, vk, hdr, &x, sig)
 }

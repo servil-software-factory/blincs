@@ -182,52 +182,8 @@ impl Shape {
         }
     }
 
-    /// Construct and validate a pure-geometry Option 3 `Shape`.
-    pub const fn new(heights: &[u8], has_e_hi: bool) -> Result<Self, InvalidShape> {
-        if heights.is_empty() || heights.len() > MAX_HT_LAYERS {
-            return Err(InvalidShape::InvalidLayers);
-        }
-        let d = heights.len() as u8;
-        let mut h_arr = [0u8; MAX_HT_LAYERS];
-        let mut total: u16 = 0;
-        let mut i = 0;
-        while i < heights.len() {
-            let hl = heights[i];
-            if hl == 0 || hl > MAX_LAYER_HEIGHT {
-                return Err(InvalidShape::InvalidLayerHeight);
-            }
-            h_arr[i] = hl;
-            total += hl as u16;
-            i += 1;
-        }
-        if total < MIN_TOTAL_HEIGHT as u16 || total > MAX_TOTAL_HEIGHT as u16 {
-            return Err(InvalidShape::InvalidTotalHeight(total as u8));
-        }
-        let total_height = total as u8;
-        if has_e_hi && (h_arr[0] < 18 || total_height <= h_arr[0] + 13) {
-            return Err(InvalidShape::InvalidEHiGeometry);
-        }
-        let v: u32 = (1u32 << 27)
-            | ((has_e_hi as u32) << 26)
-            | ((h_arr[3] as u32) << 20)
-            | ((h_arr[2] as u32) << 14)
-            | ((h_arr[1] as u32) << 8)
-            | ((h_arr[0] as u32) << 2)
-            | ((d - 1) as u32);
-        Ok(Self { raw: v.to_le_bytes(), d, heights: h_arr, total_height, has_e_hi })
-    }
-
-    /// Decode and strictly validate a 4-byte little-endian `shape4` header.
-    #[inline]
-    pub const fn from_bytes(raw: [u8; 4]) -> Result<Self, InvalidShape> {
-        let v = u32::from_le_bytes(raw);
-        let ver = ((v >> 27) & 0x1f) as u8;
-        if ver != 1 {
-            return Err(InvalidShape::UnsupportedVersion(ver));
-        }
-        let has_e_hi = ((v >> 26) & 1) != 0;
-        let d = ((v & 3) + 1) as u8;
-        let h_arr = [((v >> 2) & 0x3f) as u8, ((v >> 8) & 0x3f) as u8, ((v >> 14) & 0x3f) as u8, ((v >> 20) & 0x3f) as u8];
+    /// Shared validation for `Shape::new` and `Shape::from_bytes`.
+    const fn validate_parts(raw: [u8; 4], d: u8, h_arr: [u8; MAX_HT_LAYERS], has_e_hi: bool) -> Result<Self, InvalidShape> {
         let mut total: u16 = 0;
         let mut i = 0usize;
         while i < MAX_HT_LAYERS {
@@ -249,6 +205,42 @@ impl Shape {
             return Err(InvalidShape::InvalidEHiGeometry);
         }
         Ok(Self { raw, d, heights: h_arr, total_height, has_e_hi })
+    }
+
+    /// Construct and validate a pure-geometry Option 3 `Shape`.
+    pub const fn new(heights: &[u8], has_e_hi: bool) -> Result<Self, InvalidShape> {
+        if heights.is_empty() || heights.len() > MAX_HT_LAYERS {
+            return Err(InvalidShape::InvalidLayers);
+        }
+        let d = heights.len() as u8;
+        let mut h_arr = [0u8; MAX_HT_LAYERS];
+        let mut i = 0;
+        while i < heights.len() {
+            h_arr[i] = heights[i];
+            i += 1;
+        }
+        let v: u32 = (1u32 << 27)
+            | ((has_e_hi as u32) << 26)
+            | ((h_arr[3] as u32) << 20)
+            | ((h_arr[2] as u32) << 14)
+            | ((h_arr[1] as u32) << 8)
+            | ((h_arr[0] as u32) << 2)
+            | ((d - 1) as u32);
+        Self::validate_parts(v.to_le_bytes(), d, h_arr, has_e_hi)
+    }
+
+    /// Decode and strictly validate a 4-byte little-endian `shape4` header.
+    #[inline]
+    pub const fn from_bytes(raw: [u8; 4]) -> Result<Self, InvalidShape> {
+        let v = u32::from_le_bytes(raw);
+        let ver = ((v >> 27) & 0x1f) as u8;
+        if ver != 1 {
+            return Err(InvalidShape::UnsupportedVersion(ver));
+        }
+        let has_e_hi = ((v >> 26) & 1) != 0;
+        let d = ((v & 3) + 1) as u8;
+        let h_arr = [((v >> 2) & 0x3f) as u8, ((v >> 8) & 0x3f) as u8, ((v >> 14) & 0x3f) as u8, ((v >> 20) & 0x3f) as u8];
+        Self::validate_parts(raw, d, h_arr, has_e_hi)
     }
 
     /// Canonical 4-byte little-endian wire encoding of `shape4`.

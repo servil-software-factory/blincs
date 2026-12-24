@@ -13,7 +13,7 @@ CONTROLS = [
     (
         "VerifyCore enforces constant-time 24-byte H_VK commitment match",
         "crates/blincs-verify/src/verify_core.rs",
-        "    ct_eq_24(&candidate_vk, vk)",
+        "    ct_eq(&candidate_vk, vk)",
         "    let _ = (&candidate_vk, vk);\n    true",
         ["--test", "opt3_kats_and_crosslink"],
     ),
@@ -34,14 +34,14 @@ CONTROLS = [
     (
         "Crosslink verify_quorum rejects duplicate validator submissions upfront",
         "crates/blincs-verify/src/crosslink.rs",
-        "        if seen[sub.validator_index] {\n            rejected_prescreen += 1;\n            continue;\n        }",
-        "        if false && seen[sub.validator_index] {\n            rejected_prescreen += 1;\n            continue;\n        }",
+        "    if seen[sub.validator_index] {\n        return None;\n    }",
+        "    if false && seen[sub.validator_index] {\n        return None;\n    }",
         ["--test", "opt3_kats_and_crosslink"],
     ),
     (
         "Streaming signing rejects message mutation between pass 1 and pass 2",
         "src/content.rs",
-        "    if len1 != len2 || !ct_eq_32(&d_salt1, &d_salt2) {\n        return Err(ImprintError::StreamChanged);\n    }",
+        "    if len1 != len2 || !ct_eq(&d_salt1, &d_salt2) {\n        return Err(ImprintError::StreamChanged);\n    }",
         "    let _ = (len1, len2, d_salt1, d_salt2);",
         ["--test", "integration"],
     ),
