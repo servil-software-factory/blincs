@@ -2,7 +2,6 @@
 //! for both contiguous slices and two-pass streaming producers.
 
 use crate::ImprintError;
-use crate::engine::Dispatch;
 use crate::params::{MAX_CTX_LEN, SALT_LEN, SIGNET_ID_LEN, SecretKey, ct_eq, derive_k_msg, derive_x, framed_hasher, hash_framed_slice};
 
 /// Compute `(R, D_msg, X)` in one slice pass (`has_e_hi = false`, `e_hi = 0`).
@@ -15,10 +14,10 @@ pub(crate) fn prepare_sign_slice(
 ) -> ([u8; SALT_LEN], [u8; 32], [u8; 32]) {
     assert!(ctx.len() <= MAX_CTX_LEN, "BLINCS context exceeds 255 bytes");
     let r = sk.derive_salt_slice(opt_rand, ctx, message);
-    let pub_oc = sk.pub_engine(Dispatch::OnCore);
-    let k_msg = derive_k_msg(pub_oc.hasher(), vk, &r, sk.shape(), 0);
+    let pub_oc = sk.pub_on_core();
+    let k_msg = derive_k_msg(&pub_oc, vk, &r, sk.shape(), 0);
     let d_msg = hash_framed_slice::<0>(&k_msg, ctx, message);
-    let x = derive_x(pub_oc.hasher(), &d_msg, &r);
+    let x = derive_x(&pub_oc, &d_msg, &r);
     (r, d_msg, x)
 }
 
@@ -43,8 +42,8 @@ pub(crate) fn prepare_sign_stream<E>(
     let d_salt1 = *h_salt1.finalize().as_bytes();
     let r = sk.finalize_salt(&d_salt1, opt_rand);
 
-    let pub_oc = sk.pub_engine(Dispatch::OnCore);
-    let k_msg = derive_k_msg(pub_oc.hasher(), vk, &r, sk.shape(), 0);
+    let pub_oc = sk.pub_on_core();
+    let k_msg = derive_k_msg(&pub_oc, vk, &r, sk.shape(), 0);
     let mut h_salt2 = framed_hasher::<8>(&k_in, ctx, Some(len1));
     let mut h_msg = framed_hasher::<0>(&k_msg, ctx, Some(len1));
     let mut len2 = 0u64;
@@ -59,6 +58,6 @@ pub(crate) fn prepare_sign_stream<E>(
         return Err(ImprintError::StreamChanged);
     }
     let d_msg = *h_msg.finalize().as_bytes();
-    let x = derive_x(pub_oc.hasher(), &d_msg, &r);
+    let x = derive_x(&pub_oc, &d_msg, &r);
     Ok((r, d_msg, x))
 }

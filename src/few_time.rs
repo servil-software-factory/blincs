@@ -2,8 +2,8 @@
 //! `45,056` leaves total, `2,288` B global level-major wire payload) + 4-call `Fold11` (`4+4+3->3->1`).
 
 use crate::compact::MerkleStack;
-use crate::engine::{Dispatch, HashEngine};
 use crate::params::{FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, N, SecretKey, fold11, t_fors_leaf, t_fors_node, wipe_nodes};
+use blake3_servil_core::throughput::TreeHasher;
 #[cfg(feature = "std")]
 use std::cell::RefCell;
 
@@ -12,7 +12,6 @@ struct ForsTreeScratch {
     raw: Box<[[u8; N]]>,
     cur: Box<[[u8; N]]>,
     next: Box<[[u8; N]]>,
-    tree_cur: Box<[[u8; N]]>,
     top_a: Box<[[u8; N]]>,
     top_b: Box<[[u8; N]]>,
     top_ctrs: Box<[u64]>,
@@ -30,7 +29,6 @@ impl ForsTreeScratch {
             raw: vec![[0u8; N]; FORS_T].into_boxed_slice(),
             cur: vec![[0u8; N]; FORS_T].into_boxed_slice(),
             next: vec![[0u8; N]; FORS_T / 2].into_boxed_slice(),
-            tree_cur: vec![[0u8; N]; FORS_T / 4].into_boxed_slice(),
             top_a: vec![[0u8; N]; FORS_K * 128].into_boxed_slice(),
             top_b: vec![[0u8; N]; FORS_K * 64].into_boxed_slice(),
             top_ctrs: vec![0u64; FORS_K * 64].into_boxed_slice(),
@@ -56,8 +54,8 @@ impl ForsTreeScratch {
 #[cfg(feature = "std")]
 pub(crate) fn fors_sign_host(sk: &SecretKey, j: u64, fors_idx: &[u16; FORS_K], fors_out: &mut [u8]) -> [u8; N] {
     assert_eq!(fors_out.len(), FORS_SECTION_LEN);
-    let pub_bulk = sk.pub_engine(Dispatch::Bulk);
-    let pub_oc = sk.pub_engine(Dispatch::OnCore);
+    let pub_bulk = sk.pub_bulk();
+    let pub_oc = sk.pub_on_core();
     let mut roots = [[0u8; N]; FORS_K];
 
     ForsTreeScratch::with(|sc| {
@@ -65,8 +63,8 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, j: u64, fors_idx: &[u16; FORS_K], f
         for i in 0..FORS_K {
             let i_u8 = i as u8;
             let target = usize::from(fors_idx[i]);
-            sk.fors_prf_range(Dispatch::Bulk, j, i_u8, 0, &mut sc.raw);
-            pub_bulk.compress_chains_16_strided(&sc.raw, t_fors_leaf(j, i_u8, 0), 1, 1, &mut sc.cur);
+            sk.fors_prf_range(true, j, i_u8, 0, &mut sc.raw);
+            pub_bulk.compress_chains_16_strided_trunc16(&sc.raw, t_fors_leaf(j, i_u8, 0), 1, 1, &mut sc.cur);
 
             // Emit leaf secret s_{J, i, x_i} at [16*i .. 16*(i+1)).
             fors_out[i * N..(i + 1) * N].copy_from_slice(&sc.raw[target]);
@@ -78,11 +76,11 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, j: u64, fors_idx: &[u16; FORS_K], f
 
             let (pairs0, rem0) = sc.cur.as_flattened().as_chunks::<32>();
             debug_assert!(rem0.is_empty() && pairs0.len() == FORS_T / 2);
-            pub_bulk.compress_many_32_seq(pairs0, t_fors_node(j, i_u8, 1, 0), &mut sc.next);
+            pub_bulk.compress_many_32_sequential_trunc16(pairs0, t_fors_node(j, i_u8, 1, 0), &mut sc.next);
 
-            // Levels h = 2..=5 (2048 -> 1024 -> 512 -> 256 -> 128).
+            // Levels h = 2..=5 (2048 -> 1024 -> 512 -> 256 -> 128), ping-ponging `next` and `cur[..FORS_T/2]`.
             let mut stride = FORS_T / 2;
-            let (mut src, mut dst) = (&mut *sc.next, &mut *sc.tree_cur);
+            let (mut src, mut dst) = (&mut *sc.next, &mut sc.cur[..FORS_T / 2]);
             for h_parent in 2..=5usize {
                 let np = stride / 2;
                 let shift = h_parent - 1;
@@ -91,7 +89,7 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, j: u64, fors_idx: &[u16; FORS_K], f
                 fors_out[auth_off..auth_off + N].copy_from_slice(&src[sib_idx]);
                 let (pairs, rem) = src[..stride].as_flattened().as_chunks::<32>();
                 debug_assert!(rem.is_empty() && pairs.len() == np);
-                pub_bulk.compress_many_32_seq(pairs, t_fors_node(j, i_u8, h_parent as u8, 0), &mut dst[..np]);
+                pub_bulk.compress_many_32_sequential_trunc16(pairs, t_fors_node(j, i_u8, h_parent as u8, 0), &mut dst[..np]);
                 core::mem::swap(&mut src, &mut dst);
                 stride = np;
             }
@@ -121,8 +119,8 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, j: u64, fors_idx: &[u16; FORS_K], f
             let tot = FORS_K * np;
             let (pairs, rem) = src[..FORS_K * per_tree].as_flattened().as_chunks::<32>();
             debug_assert!(rem.is_empty() && pairs.len() == tot);
-            let eng = if tot >= 128 { &pub_bulk } else { &pub_oc };
-            eng.compress_many(pairs, &sc.top_ctrs[..tot], &mut dst[..tot]);
+            let th = if tot >= 128 { &pub_bulk } else { &pub_oc };
+            th.compress_many_at_trunc16(pairs, &sc.top_ctrs[..tot], &mut dst[..tot]);
             core::mem::swap(&mut src, &mut dst);
             per_tree = np;
         }
@@ -130,13 +128,13 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, j: u64, fors_idx: &[u16; FORS_K], f
         roots.copy_from_slice(&src[..FORS_K]);
     });
 
-    fold11(pub_oc.hasher(), j, &roots)
+    fold11(&pub_oc, j, &roots)
 }
 
 /// Zero-allocation `#![no_std]` binary FORS signer (`~400 B` stack): streams 4 leaves at a time
 /// (`2 x 32 B` folded Dual PRF calls) through a 12-slot `MerkleStack<12>`, producing bit-exact
 /// level-major `fors_out` (`2,288` B) and returning `val_0 = Fold11(roots)`.
-pub(crate) fn fors_sign_compact(sk: &SecretKey, pub_eng: &HashEngine, j: u64, fors_idx: &[u16; FORS_K], fors_out: &mut [u8]) -> [u8; N] {
+pub(crate) fn fors_sign_compact(sk: &SecretKey, pub_oc: &TreeHasher, j: u64, fors_idx: &[u16; FORS_K], fors_out: &mut [u8]) -> [u8; N] {
     assert_eq!(fors_out.len(), FORS_SECTION_LEN);
     let mut roots = [[0u8; N]; FORS_K];
     let mut raw4 = [[0u8; N]; 4];
@@ -149,15 +147,15 @@ pub(crate) fn fors_sign_compact(sk: &SecretKey, pub_eng: &HashEngine, j: u64, fo
 
         for q in 0..(FORS_T / 4) {
             let base_leaf = q * 4;
-            sk.fors_prf_range(Dispatch::OnCore, j, i_u8, (q * 2) as u16, &mut raw4);
-            pub_eng.compress_chains_16_strided(&raw4, t_fors_leaf(j, i_u8, base_leaf as u16), 1, 1, &mut leaf4);
+            sk.fors_prf_range(false, j, i_u8, (q * 2) as u16, &mut raw4);
+            pub_oc.compress_chains_16_strided_trunc16(&raw4, t_fors_leaf(j, i_u8, base_leaf as u16), 1, 1, &mut leaf4);
             for lane in 0..4 {
                 let leaf = base_leaf + lane;
                 if leaf == target {
                     fors_out[i * N..(i + 1) * N].copy_from_slice(&raw4[lane]);
                 }
                 stack.push(
-                    pub_eng,
+                    pub_oc,
                     leaf,
                     leaf4[lane],
                     |h, u| t_fors_node(j, i_u8, h as u8, u as u16),
@@ -174,5 +172,5 @@ pub(crate) fn fors_sign_compact(sk: &SecretKey, pub_eng: &HashEngine, j: u64, fo
     }
     wipe_nodes(&mut raw4);
 
-    fold11(pub_eng.hasher(), j, &roots)
+    fold11(pub_oc, j, &roots)
 }

@@ -198,7 +198,7 @@ pub mod __internal {
         T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_fold, t_wots_prf,
     };
     pub use crate::verify_core::{
-        compute_vk, ct_eq, ct_eq_slice, derive_k_msg, derive_x, ensure_init, fold11, framed_hasher, hash_framed_slice, parse_and_validate_header, quadfold64,
-        verify_core_from_x, walk_ht_path,
+        compress_at_16, compute_vk, ct_eq, ct_eq_slice, derive_k_msg, derive_x, ensure_init, fold11, framed_hasher, hash_framed_slice,
+        parse_and_validate_header, quadfold64, verify_core_from_x, walk_ht_path,
     };
 }

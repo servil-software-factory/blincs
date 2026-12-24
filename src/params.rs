@@ -1,17 +1,18 @@
 //! Option 3 + SME2-Contiguous Design X protocol parameters & shape-bound `SecretKey`
 //! (strictly Volatile side: `has_e_hi = false`; unified verifier in `blincs-verify` handles all shapes).
 
-use crate::engine::{Dispatch, HashEngine};
 use blake3_servil_core::Mode;
 use blake3_servil_core::throughput::TreeHasher;
 
-#[cfg(feature = "std")]
-pub(crate) use blincs_verify::__internal::t_wots_fold;
+#[cfg(feature = "glitch-hardening")]
+pub(crate) use blincs_verify::__internal::ct_eq_slice;
 pub(crate) use blincs_verify::__internal::{
-    T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE, compute_vk, ct_eq, derive_k_msg, derive_x, ensure_init, fold11, framed_hasher,
+    T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE, compress_at_16, compute_vk, ct_eq, derive_k_msg, derive_x, ensure_init, fold11, framed_hasher,
     hash_framed_slice, parse_and_validate_header, parse_selector, quadfold64, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_prf,
     verify_core_from_x, wots_mt_unrank,
 };
+#[cfg(feature = "std")]
+pub(crate) use blincs_verify::__internal::{t_wots_fold, walk_ht_path};
 pub(crate) use blincs_verify::{
     BASE_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, KEY_LEN, MAX_CTX_LEN, N, SALT_LEN, SIGNET_ID_LEN, Shape, VOLATILE_SIG_LEN, WOTS_LAYER_LEN,
     WOTS_LEN, WOTS_STEPS,
@@ -88,10 +89,10 @@ pub(crate) fn wipe_nodes(nodes: &mut [[u8; N]]) {
     wipe_bytes(nodes.as_flattened_mut());
 }
 
-/// Canonical Volatile `[10, 10, 14]` layer heights (`h_0 = 10, h_1 = 10, h_2 = 14`, `H = 34`).
-pub(crate) const VOL_H0: usize = 10;
-pub(crate) const VOL_H1: usize = 10;
-pub(crate) const VOL_H2: usize = 14;
+/// Canonical Volatile `[10, 10, 14]` layer heights derived from [`Shape::VOLATILE_10_10_14`].
+pub(crate) const VOL_H0: usize = Shape::VOLATILE_10_10_14.height(0) as usize;
+pub(crate) const VOL_H1: usize = Shape::VOLATILE_10_10_14.height(1) as usize;
+pub(crate) const VOL_H2: usize = Shape::VOLATILE_10_10_14.height(2) as usize;
 pub(crate) const VOL_L2_LEAVES: usize = 1 << VOL_H2;
 
 /// Embedded `CompactSignet` L2 upper binary-heap cache (`h = 7..=14`, 1-based slots `1..256`, `4 KiB`).
@@ -161,9 +162,21 @@ impl SecretKey {
         &self.p
     }
 
+    #[cfg(feature = "std")]
     #[inline]
-    pub(crate) fn pub_engine(&self, dispatch: Dispatch) -> HashEngine {
-        HashEngine::new(self.p, dispatch)
+    pub(crate) fn pub_bulk(&self) -> TreeHasher {
+        TreeHasher::new(Mode::Keyed(&self.p))
+    }
+
+    #[inline]
+    pub(crate) fn pub_on_core(&self) -> TreeHasher {
+        TreeHasher::new(Mode::Keyed(&self.p)).on_this_core()
+    }
+
+    #[inline]
+    fn sk_tree_hasher(&self, bulk: bool) -> TreeHasher {
+        let th = TreeHasher::new(Mode::Keyed(&self.sk_tree));
+        if bulk { th } else { th.on_this_core() }
     }
 
     /// Derive `R` via 3-call `Hedged-1-NMAC` (`HPRF`) over `(ctx, message)` using `opt_rand`.
@@ -204,22 +217,20 @@ impl SecretKey {
     /// Generate `out.len()` consecutive 16-byte FORS leaf secrets (`out.len()` even)
     /// starting at `(j, tree, 2 * start_pair)` via Round-0-hoisted 32 B folded Dual PRF.
     #[inline]
-    pub(crate) fn fors_prf_range(&self, dispatch: Dispatch, j: u64, tree: u8, start_pair: u16, out: &mut [[u8; N]]) {
+    pub(crate) fn fors_prf_range(&self, bulk: bool, j: u64, tree: u8, start_pair: u16, out: &mut [[u8; N]]) {
         assert_eq!(out.len() % 2, 0);
         let (pairs, rem) = out.as_flattened_mut().as_chunks_mut::<32>();
         debug_assert!(rem.is_empty());
-        let eng = HashEngine::new(self.sk_tree, dispatch);
-        eng.compress_counter_range_empty_32(t_fors_prf(j, tree, start_pair), pairs);
+        self.sk_tree_hasher(bulk).compress_counter_range(&[], t_fors_prf(j, tree, start_pair), pairs);
     }
 
     /// Generate `out.len()` consecutive 16-byte WOTS chain starts (`out.len()` even)
     /// starting at `(layer, pos_start, start_pair)` via SME2-contiguous Round-0-hoisted Dual PRF.
     #[inline]
-    pub(crate) fn wots_prf_range(&self, dispatch: Dispatch, layer: u8, pos_start: u64, start_pair: u8, out: &mut [[u8; N]]) {
+    pub(crate) fn wots_prf_range(&self, bulk: bool, layer: u8, pos_start: u64, start_pair: u8, out: &mut [[u8; N]]) {
         assert_eq!(out.len() % 2, 0);
         let (pairs, rem) = out.as_flattened_mut().as_chunks_mut::<32>();
         debug_assert!(rem.is_empty());
-        let eng = HashEngine::new(self.sk_tree, dispatch);
-        eng.compress_counter_range_empty_32(t_wots_prf(layer, pos_start, start_pair), pairs);
+        self.sk_tree_hasher(bulk).compress_counter_range(&[], t_wots_prf(layer, pos_start, start_pair), pairs);
     }
 }

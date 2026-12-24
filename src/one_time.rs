@@ -2,10 +2,10 @@
 //! hypertree signer (`d in 1..=4`, `h_l in 1..=40`, `8 <= H <= 46`, `has_e_hi = false`) with
 //! volatile-RAM `TopCache` (`C1` root binding + `C3` authentication-path check).
 
-use crate::engine::{Dispatch, HashEngine};
 use crate::params::{N, SecretKey, WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, quadfold64, t_wots_chain, wipe_nodes, wots_mt_unrank};
 #[cfg(feature = "std")]
-use crate::params::{SIGNET_ID_LEN, Shape, compute_vk, ct_eq, heap_slot, t_ht_node, t_wots_fold};
+use crate::params::{SIGNET_ID_LEN, Shape, compute_vk, ct_eq, heap_slot, t_ht_node, t_wots_fold, walk_ht_path};
+use blake3_servil_core::throughput::TreeHasher;
 #[cfg(feature = "std")]
 use std::cell::RefCell;
 
@@ -14,11 +14,11 @@ const HOST_WOTS_TILE: usize = 256;
 
 #[cfg(feature = "std")]
 struct WotsTileScratch {
-    raw: Vec<[u8; N]>,
-    cur: Vec<[u8; N]>,
-    mid0: Vec<[u8; N]>,
-    mid1: Vec<[u8; N]>,
-    ctrs: Vec<u64>,
+    raw: Box<[[u8; N]]>,
+    cur: Box<[[u8; N]]>,
+    mid0: Box<[[u8; N]]>,
+    mid1: Box<[[u8; N]]>,
+    ctrs: Box<[u64]>,
 }
 
 #[cfg(feature = "std")]
@@ -30,11 +30,11 @@ thread_local! {
 impl WotsTileScratch {
     fn new() -> Self {
         Self {
-            raw: vec![[0u8; N]; HOST_WOTS_TILE * WOTS_LEN],
-            cur: vec![[0u8; N]; HOST_WOTS_TILE * WOTS_LEN],
-            mid0: vec![[0u8; N]; HOST_WOTS_TILE * 16],
-            mid1: vec![[0u8; N]; HOST_WOTS_TILE * 4],
-            ctrs: vec![0u64; HOST_WOTS_TILE * 16],
+            raw: vec![[0u8; N]; HOST_WOTS_TILE * WOTS_LEN].into_boxed_slice(),
+            cur: vec![[0u8; N]; HOST_WOTS_TILE * WOTS_LEN].into_boxed_slice(),
+            mid0: vec![[0u8; N]; HOST_WOTS_TILE * 16].into_boxed_slice(),
+            mid1: vec![[0u8; N]; HOST_WOTS_TILE * 4].into_boxed_slice(),
+            ctrs: vec![0u64; HOST_WOTS_TILE * 16].into_boxed_slice(),
         }
     }
 
@@ -77,7 +77,7 @@ impl TopCache {
     /// (`H_VK(P, cache[1], shape4) == expected_vk`) and C3 (extracted path hashes to `cache[1]`).
     pub(crate) fn auth_verified(
         &self,
-        pub_oc: &HashEngine,
+        pub_oc: &TreeHasher,
         p: &[u8; 32],
         shape: Shape,
         layer: u8,
@@ -88,17 +88,41 @@ impl TopCache {
         assert_eq!(auth_out.len(), self.hl * N);
         let root = self.nodes[1];
         assert!(ct_eq(&compute_vk(p, &root, shape.to_bytes()), expected_vk), "BLINCS top cache C1 root binding mismatch");
-        let mut auth = vec![[0u8; N]; self.hl];
         let mut idx = leaf_idx;
-        for (h, slot) in auth.iter_mut().enumerate() {
-            *slot = self.node(h, idx ^ 1);
-            auth_out[h * N..(h + 1) * N].copy_from_slice(slot);
+        for h in 0..self.hl {
+            let sib = self.node(h, idx ^ 1);
+            auth_out[h * N..(h + 1) * N].copy_from_slice(&sib);
             idx >>= 1;
         }
         let leaf = self.node(0, leaf_idx);
-        let recomputed = pub_oc.walk_ht_path(&leaf, &auth, layer, 0, leaf_idx as u64);
+        let recomputed = walk_ht_path(pub_oc, &leaf, auth_out, layer, 0, self.hl as u8, leaf_idx as u64);
         assert!(ct_eq(&recomputed, &root), "BLINCS top cache C3 path integrity mismatch");
     }
+}
+
+/// Advance all 64 WOTS-MT chains in `cur` from step `0` to `4` for `(layer, pos)`, capturing
+/// each signature chain element at `cut = 4 - v[c]` into `sig_out`.
+fn wots_advance_and_capture(pub_oc: &TreeHasher, layer: u8, pos: u64, digest: &[u8; N], cur: &mut [[u8; N]], sig_out: &mut [u8]) {
+    debug_assert_eq!(cur.len(), WOTS_LEN);
+    debug_assert_eq!(sig_out.len(), WOTS_LAYER_LEN);
+    let v = wots_mt_unrank(digest);
+    for c in 0..WOTS_LEN {
+        if v[c] == 4 {
+            sig_out[c * N..(c + 1) * N].copy_from_slice(&cur[c]);
+        }
+    }
+    let mut step_tmp = [[0u8; N]; WOTS_LEN];
+    for step in 0..WOTS_STEPS {
+        pub_oc.compress_chains_16_strided_trunc16(cur, t_wots_chain(layer, pos, 0, step), 4, 1, &mut step_tmp);
+        cur.copy_from_slice(&step_tmp);
+        let done_steps = step + 1;
+        for c in 0..WOTS_LEN {
+            if 4 - v[c] == done_steps {
+                sig_out[c * N..(c + 1) * N].copy_from_slice(&cur[c]);
+            }
+        }
+    }
+    wipe_nodes(&mut step_tmp);
 }
 
 /// Compute `count` (`<= 256`) contiguous `WOTS-MT` public keys starting at `(layer, pos_start)`,
@@ -109,8 +133,8 @@ impl TopCache {
 fn gen_wots_leaves_tile(
     sc: &mut WotsTileScratch,
     sk: &SecretKey,
-    pub_bulk: &HashEngine,
-    pub_oc: &HashEngine,
+    pub_bulk: &TreeHasher,
+    pub_oc: &TreeHasher,
     layer: u8,
     pos_start: u64,
     count: usize,
@@ -120,38 +144,27 @@ fn gen_wots_leaves_tile(
     assert!(count <= HOST_WOTS_TILE && leaves_out.len() == count);
     let n_chains = count * WOTS_LEN;
     // Design X guarantees all 32*count WOTS_PRF pairs are strictly contiguous in counter space!
-    sk.wots_prf_range(Dispatch::Bulk, layer, pos_start, 0, &mut sc.raw[..n_chains]);
+    sk.wots_prf_range(true, layer, pos_start, 0, &mut sc.raw[..n_chains]);
 
     if let Some((rel, digest, sig_out)) = capture {
         assert!(rel < count && sig_out.len() == WOTS_LAYER_LEN);
-        let v = wots_mt_unrank(digest);
         if rel > 0 {
             let prefix = rel * WOTS_LEN;
-            pub_bulk.compress_chains_16_strided(&sc.raw[..prefix], t_wots_chain(layer, pos_start, 0, 0), 4, u32::from(WOTS_STEPS), &mut sc.cur[..prefix]);
+            pub_bulk.compress_chains_16_strided_trunc16(
+                &sc.raw[..prefix],
+                t_wots_chain(layer, pos_start, 0, 0),
+                4,
+                u32::from(WOTS_STEPS),
+                &mut sc.cur[..prefix],
+            );
         }
         let target_base = rel * WOTS_LEN;
         let target_pos = pos_start + (rel as u64);
-        // Advance the single target leaf step-by-step (4 waves x 64 lanes) and capture sigma_c at cut = 4 - v[c]!
         sc.cur[target_base..target_base + WOTS_LEN].copy_from_slice(&sc.raw[target_base..target_base + WOTS_LEN]);
-        for c in 0..WOTS_LEN {
-            if v[c] == 4 {
-                sig_out[c * N..(c + 1) * N].copy_from_slice(&sc.cur[target_base + c]);
-            }
-        }
-        let mut step_tmp = [[0u8; N]; WOTS_LEN];
-        for step in 0..WOTS_STEPS {
-            pub_oc.compress_chains_16_strided(&sc.cur[target_base..target_base + WOTS_LEN], t_wots_chain(layer, target_pos, 0, step), 4, 1, &mut step_tmp);
-            sc.cur[target_base..target_base + WOTS_LEN].copy_from_slice(&step_tmp);
-            let done_steps = step + 1;
-            for c in 0..WOTS_LEN {
-                if 4 - v[c] == done_steps {
-                    sig_out[c * N..(c + 1) * N].copy_from_slice(&sc.cur[target_base + c]);
-                }
-            }
-        }
+        wots_advance_and_capture(pub_oc, layer, target_pos, digest, &mut sc.cur[target_base..target_base + WOTS_LEN], sig_out);
         if rel + 1 < count {
             let suffix_start = (rel + 1) * WOTS_LEN;
-            pub_bulk.compress_chains_16_strided(
+            pub_bulk.compress_chains_16_strided_trunc16(
                 &sc.raw[suffix_start..n_chains],
                 t_wots_chain(layer, pos_start + (rel + 1) as u64, 0, 0),
                 4,
@@ -161,7 +174,13 @@ fn gen_wots_leaves_tile(
         }
     } else {
         // Pure keygen/subtree wave: ALL 64*count chains in ONE stride-4 SIMD call!
-        pub_bulk.compress_chains_16_strided(&sc.raw[..n_chains], t_wots_chain(layer, pos_start, 0, 0), 4, u32::from(WOTS_STEPS), &mut sc.cur[..n_chains]);
+        pub_bulk.compress_chains_16_strided_trunc16(
+            &sc.raw[..n_chains],
+            t_wots_chain(layer, pos_start, 0, 0),
+            4,
+            u32::from(WOTS_STEPS),
+            &mut sc.cur[..n_chains],
+        );
     }
 
     // Batched QuadFold64 across all `count` leaves in the tile (`16 -> 4 -> 1`).
@@ -174,7 +193,7 @@ fn gen_wots_leaves_tile(
     }
     let (b0, r0) = sc.cur[..n_chains].as_flattened().as_chunks::<64>();
     debug_assert!(r0.is_empty() && b0.len() == m0);
-    pub_bulk.compress_many(b0, &sc.ctrs[..m0], &mut sc.mid0[..m0]);
+    pub_bulk.compress_many_at_trunc16(b0, &sc.ctrs[..m0], &mut sc.mid0[..m0]);
 
     let m1 = count * 4;
     for l in 0..count {
@@ -185,15 +204,15 @@ fn gen_wots_leaves_tile(
     }
     let (b1, r1) = sc.mid0[..m0].as_flattened().as_chunks::<64>();
     debug_assert!(r1.is_empty() && b1.len() == m1);
-    pub_bulk.compress_many(b1, &sc.ctrs[..m1], &mut sc.mid1[..m1]);
+    pub_bulk.compress_many_at_trunc16(b1, &sc.ctrs[..m1], &mut sc.mid1[..m1]);
 
     for l in 0..count {
         sc.ctrs[l] = t_wots_fold(layer, pos_start + l as u64, 20);
     }
     let (b2, r2) = sc.mid1[..m1].as_flattened().as_chunks::<64>();
     debug_assert!(r2.is_empty() && b2.len() == count);
-    let eng2 = if count >= 64 { pub_bulk } else { pub_oc };
-    eng2.compress_many(b2, &sc.ctrs[..count], leaves_out);
+    let th2 = if count >= 64 { pub_bulk } else { pub_oc };
+    th2.compress_many_at_trunc16(b2, &sc.ctrs[..count], leaves_out);
 }
 
 /// Build the full volatile-RAM top-layer `TopCache` (`h = 0..=h_top`) for `shape`.
@@ -204,8 +223,8 @@ pub(crate) fn build_top_cache(sk: &SecretKey) -> TopCache {
     let hl = usize::from(shape.height(shape.layers() - 1));
     let n_leaves = 1usize << hl;
     let mut nodes = vec![[0u8; N]; 2 * n_leaves];
-    let pub_bulk = sk.pub_engine(Dispatch::Bulk);
-    let pub_oc = sk.pub_engine(Dispatch::OnCore);
+    let pub_bulk = sk.pub_bulk();
+    let pub_oc = sk.pub_on_core();
 
     WotsTileScratch::with(|sc| {
         let mut leaf = 0usize;
@@ -224,8 +243,8 @@ pub(crate) fn build_top_cache(sk: &SecretKey) -> TopCache {
         let (parents, children) = nodes.split_at_mut(child_start);
         let (pairs, rem) = children[..2 * np].as_flattened().as_chunks::<32>();
         debug_assert!(rem.is_empty() && pairs.len() == np);
-        let eng = if np >= 64 { &pub_bulk } else { &pub_oc };
-        eng.compress_many_32_seq(pairs, t_ht_node(top_layer, 0, hl as u8, h as u8, 0), &mut parents[parent_start..parent_start + np]);
+        let th = if np >= 64 { &pub_bulk } else { &pub_oc };
+        th.compress_many_32_sequential_trunc16(pairs, t_ht_node(top_layer, 0, hl as u8, h as u8, 0), &mut parents[parent_start..parent_start + np]);
     }
 
     TopCache { hl, nodes }
@@ -235,10 +254,11 @@ pub(crate) fn build_top_cache(sk: &SecretKey) -> TopCache {
 /// leaves (capturing WOTS signature at `leaf` in one pass), emits `wots_sig || auth_path` into
 /// `layer_out`, and returns the subtree root.
 #[cfg(feature = "std")]
+#[allow(clippy::too_many_arguments)]
 fn sign_lower_layer_host(
     sk: &SecretKey,
-    pub_bulk: &HashEngine,
-    pub_oc: &HashEngine,
+    pub_bulk: &TreeHasher,
+    pub_oc: &TreeHasher,
     layer: u8,
     tree: u64,
     leaf: usize,
@@ -265,19 +285,20 @@ fn sign_lower_layer_host(
     let mut next = vec![[0u8; N]; n_leaves / 2];
     let mut stride = n_leaves;
     let mut idx = leaf;
+    let (mut src, mut dst): (&mut [[u8; N]], &mut [[u8; N]]) = (&mut cur, &mut next);
     for h in 1..=hl {
         let sib = idx ^ 1;
-        auth_out[(h - 1) * N..h * N].copy_from_slice(&cur[sib]);
+        auth_out[(h - 1) * N..h * N].copy_from_slice(&src[sib]);
         let np = stride / 2;
-        let (pairs, rem) = cur[..stride].as_flattened().as_chunks::<32>();
+        let (pairs, rem) = src[..stride].as_flattened().as_chunks::<32>();
         debug_assert!(rem.is_empty() && pairs.len() == np);
-        let eng = if np >= 64 { pub_bulk } else { pub_oc };
-        eng.compress_many_32_seq(pairs, t_ht_node(layer, tree, hl as u8, h as u8, 0), &mut next[..np]);
-        cur[..np].copy_from_slice(&next[..np]);
+        let th = if np >= 64 { pub_bulk } else { pub_oc };
+        th.compress_many_32_sequential_trunc16(pairs, t_ht_node(layer, tree, hl as u8, h as u8, 0), &mut dst[..np]);
+        core::mem::swap(&mut src, &mut dst);
         stride = np;
         idx >>= 1;
     }
-    cur[0]
+    src[0]
 }
 
 /// Sign the entire Volatile hypertree (`d` layers) using `top_cache` for layer `d - 1`,
@@ -285,8 +306,8 @@ fn sign_lower_layer_host(
 #[cfg(feature = "std")]
 pub(crate) fn sign_hypertree_host(sk: &SecretKey, vk: &[u8; SIGNET_ID_LEN], top_cache: &TopCache, j: u64, fors_root: [u8; N], ht_out: &mut [u8]) {
     let shape = sk.shape();
-    let pub_bulk = sk.pub_engine(Dispatch::Bulk);
-    let pub_oc = sk.pub_engine(Dispatch::OnCore);
+    let pub_bulk = sk.pub_bulk();
+    let pub_oc = sk.pub_on_core();
     let mut cur = fors_root;
     let mut rem = j;
     let mut off = 0usize;
@@ -313,17 +334,17 @@ pub(crate) fn sign_hypertree_host(sk: &SecretKey, vk: &[u8; SIGNET_ID_LEN], top_
 
 /// Single-leaf `WOTS_Sign` (`32` PRF + `167` active chain steps = `199` calls) for the cached top layer.
 #[cfg(feature = "std")]
-pub(crate) fn wots_sign_only(sk: &SecretKey, pub_oc: &HashEngine, layer: u8, pos: u64, digest: &[u8; N], sig_out: &mut [u8]) {
+pub(crate) fn wots_sign_only(sk: &SecretKey, pub_oc: &TreeHasher, layer: u8, pos: u64, digest: &[u8; N], sig_out: &mut [u8]) {
     assert_eq!(sig_out.len(), WOTS_LAYER_LEN);
     let v = wots_mt_unrank(digest);
     let mut cur = [[0u8; N]; WOTS_LEN];
-    sk.wots_prf_range(Dispatch::OnCore, layer, pos, 0, &mut cur);
+    sk.wots_prf_range(false, layer, pos, 0, &mut cur);
     for c in 0..WOTS_LEN {
         if v[c] == 4 {
             sig_out[c * N..(c + 1) * N].copy_from_slice(&cur[c]);
         }
     }
-    // Advance only the active chains remaining at each step (41 -> 27 -> 15 -> 6 = 89? No: cut = 4 - v[c] -> 58 + 49 + 37 + 23 = 167!)
+    // Advance only the active chains remaining at each step (cut = 4 - v[c]; 58 + 49 + 37 + 23 = 167 steps).
     let mut step_in = [[0u8; N]; WOTS_LEN];
     let mut step_ctr = [0u64; WOTS_LEN];
     let mut step_idx = [0usize; WOTS_LEN];
@@ -339,7 +360,7 @@ pub(crate) fn wots_sign_only(sk: &SecretKey, pub_oc: &HashEngine, layer: u8, pos
             }
         }
         if cnt > 0 {
-            pub_oc.compress_many(&step_in[..cnt], &step_ctr[..cnt], &mut step_out[..cnt]);
+            pub_oc.compress_many_at_trunc16(&step_in[..cnt], &step_ctr[..cnt], &mut step_out[..cnt]);
             let done_steps = step + 1;
             for i in 0..cnt {
                 let c = step_idx[i];
@@ -356,39 +377,22 @@ pub(crate) fn wots_sign_only(sk: &SecretKey, pub_oc: &HashEngine, layer: u8, pos
 }
 
 /// Zero-alloc single-leaf `WOTS_PK` (`309` calls) for `#![no_std]` `CompactSignet`.
-pub(crate) fn wots_pk_single(sk: &SecretKey, pub_oc: &HashEngine, layer: u8, pos: u64) -> [u8; N] {
+pub(crate) fn wots_pk_single(sk: &SecretKey, pub_oc: &TreeHasher, layer: u8, pos: u64) -> [u8; N] {
     let mut raw = [[0u8; N]; WOTS_LEN];
     let mut ends = [[0u8; N]; WOTS_LEN];
-    sk.wots_prf_range(Dispatch::OnCore, layer, pos, 0, &mut raw);
-    pub_oc.compress_chains_16_strided(&raw, t_wots_chain(layer, pos, 0, 0), 4, u32::from(WOTS_STEPS), &mut ends);
+    sk.wots_prf_range(false, layer, pos, 0, &mut raw);
+    pub_oc.compress_chains_16_strided_trunc16(&raw, t_wots_chain(layer, pos, 0, 0), 4, u32::from(WOTS_STEPS), &mut ends);
     wipe_nodes(&mut raw);
-    quadfold64(pub_oc.hasher(), layer, pos, &ends)
+    quadfold64(pub_oc, layer, pos, &ends)
 }
 
 /// Zero-alloc single-leaf `WOTS_SignCapture` (`309` calls) for `#![no_std]` `CompactSignet`.
-pub(crate) fn wots_sign_capture_single(sk: &SecretKey, pub_oc: &HashEngine, layer: u8, pos: u64, digest: &[u8; N], sig_out: &mut [u8]) -> [u8; N] {
+pub(crate) fn wots_sign_capture_single(sk: &SecretKey, pub_oc: &TreeHasher, layer: u8, pos: u64, digest: &[u8; N], sig_out: &mut [u8]) -> [u8; N] {
     assert_eq!(sig_out.len(), WOTS_LAYER_LEN);
-    let v = wots_mt_unrank(digest);
     let mut cur = [[0u8; N]; WOTS_LEN];
-    let mut tmp = [[0u8; N]; WOTS_LEN];
-    sk.wots_prf_range(Dispatch::OnCore, layer, pos, 0, &mut cur);
-    for c in 0..WOTS_LEN {
-        if v[c] == 4 {
-            sig_out[c * N..(c + 1) * N].copy_from_slice(&cur[c]);
-        }
-    }
-    for step in 0..WOTS_STEPS {
-        pub_oc.compress_chains_16_strided(&cur, t_wots_chain(layer, pos, 0, step), 4, 1, &mut tmp);
-        cur = tmp;
-        let done_steps = step + 1;
-        for c in 0..WOTS_LEN {
-            if 4 - v[c] == done_steps {
-                sig_out[c * N..(c + 1) * N].copy_from_slice(&cur[c]);
-            }
-        }
-    }
-    let pk = quadfold64(pub_oc.hasher(), layer, pos, &cur);
+    sk.wots_prf_range(false, layer, pos, 0, &mut cur);
+    wots_advance_and_capture(pub_oc, layer, pos, digest, &mut cur, sig_out);
+    let pk = quadfold64(pub_oc, layer, pos, &cur);
     wipe_nodes(&mut cur);
-    wipe_nodes(&mut tmp);
     pk
 }
