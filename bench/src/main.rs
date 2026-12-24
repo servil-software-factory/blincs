@@ -1,8 +1,8 @@
-//! BLINCS (Option 3 + SME2-Contiguous Design X, Volatile `[10, 10, 14]`) + Crosslink weighted PoS
-//! multisig benchmark using bench-hashes' `clocks` crate: wall time and core cycles together.
+//! BLINCS (Option 3 + Design X, Volatile `[10, 10, 14]`) + weighted quorum verification benchmark
+//! using bench-hashes' `clocks` crate: wall time and core cycles together.
 
-use blincs::crosslink::{QuorumRule, ValidatorKey, ValidatorSig, verify_batch, verify_quorum};
-use blincs::{Randomness, SEED_LEN, Signet};
+use blincs::quorum::{IndexedSignature, Threshold, WeightedKey, verify_batch, verify_quorum};
+use blincs::{Randomness, SEED_LEN, SigningKey};
 use std::hint::black_box;
 use std::io::{self, Cursor};
 
@@ -86,23 +86,23 @@ fn main() {
     let dir = std::env::temp_dir().join(format!("blincs-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let state = dir.join("signet.salt");
+    let state = dir.join("blincs.salt");
     Randomness::create(&state).unwrap();
     let rng = Randomness::initialize(&state).unwrap();
 
     let seed = [0x42u8; SEED_LEN];
-    let sk = Signet::from_seed(&seed);
-    let vk = sk.id();
-    let ctx = b"crosslink-bench";
+    let sk = SigningKey::from_seed(&seed);
+    let vk = sk.verifying_key();
+    let ctx = b"blincs-bench";
 
-    // Warm up the CPU / SME2 unit.
+    // Warm up the CPU / SIMD unit.
     for _ in 0..4 {
         let s = sk.sign(&rng, ctx, b"warmup");
         vk.verify(ctx, b"warmup", s.as_bytes()).unwrap();
     }
 
     let b = clocks::measure(10, 100_000_000, || {
-        black_box(Signet::from_seed(black_box(&seed)));
+        black_box(SigningKey::from_seed(black_box(&seed)));
     });
     report("Volatile from_seed", &b, 0);
 
@@ -137,23 +137,23 @@ fn main() {
         }
     }
 
-    // Crosslink weighted PoS quorum (32 validators, Pareto stake distribution, 32 B block hash).
-    let vote = [0xABu8; 32];
-    let sig_vote = sk.sign(&rng, ctx, &vote);
-    let validators: Vec<ValidatorKey> = (0..32).map(|i| ValidatorKey::new(vk, (32 - i) as u64 * 10)).collect();
-    let subs: Vec<ValidatorSig<'_>> = (0..32).map(|i| ValidatorSig { validator_index: i, sig: sig_vote.as_bytes() }).collect();
-    let batch32: Vec<_> = (0..32).map(|_| (vk, sig_vote.as_bytes())).collect();
+    // Weighted quorum (32 signers, descending weights, 32 B digest).
+    let digest = [0xABu8; 32];
+    let sig_digest = sk.sign(&rng, ctx, &digest);
+    let keys: Vec<WeightedKey> = (0..32).map(|i| WeightedKey::new(vk, (32 - i) as u64 * 10)).collect();
+    let subs: Vec<IndexedSignature<'_>> = (0..32).map(|i| IndexedSignature::new(i, sig_digest.as_bytes())).collect();
+    let batch32: Vec<_> = (0..32).map(|_| (vk, sig_digest.as_bytes())).collect();
 
     let qb = clocks::measure(10, 100_000_000, || {
-        let out = verify_quorum(&validators, &subs, ctx, &vote, QuorumRule::StrictTwoThirds);
+        let out = verify_quorum(&keys, &subs, ctx, &digest, Threshold::StrictTwoThirds);
         assert!(black_box(out.accepted));
     });
-    report("crosslink quorum 32v (SC)", &qb, 0);
+    report("quorum 32 signers (SC)", &qb, 0);
 
     let bb = clocks::measure(10, 100_000_000, || {
-        assert!(black_box(verify_batch(&batch32, ctx, &vote)));
+        assert!(black_box(verify_batch(&batch32, ctx, &digest)));
     });
-    report("crosslink batch 32 sigs", &bb, 0);
+    report("batch verify 32 sigs", &bb, 0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -4,7 +4,7 @@
 
 use crate::params::{N, SecretKey, WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, quadfold64, t_wots_chain, wipe_nodes, wots_mt_unrank};
 #[cfg(feature = "std")]
-use crate::params::{SIGNET_ID_LEN, Shape, compute_vk, ct_eq, heap_slot, t_ht_node, t_wots_fold, walk_ht_path};
+use crate::params::{Shape, VERIFYING_KEY_LEN, compute_vk, ct_eq, heap_slot, t_ht_node, t_wots_fold, walk_ht_path};
 use blake3_servil_core::throughput::TreeHasher;
 #[cfg(feature = "std")]
 use std::cell::RefCell;
@@ -82,7 +82,7 @@ impl TopCache {
         shape: Shape,
         layer: u8,
         leaf_idx: usize,
-        expected_vk: &[u8; SIGNET_ID_LEN],
+        expected_vk: &[u8; VERIFYING_KEY_LEN],
         auth_out: &mut [u8],
     ) {
         assert_eq!(auth_out.len(), self.hl * N);
@@ -304,7 +304,7 @@ fn sign_lower_layer_host(
 /// Sign the entire Volatile hypertree (`d` layers) using `top_cache` for layer `d - 1`,
 /// writing all WOTS signatures and Merkle auth paths into `ht_out`.
 #[cfg(feature = "std")]
-pub(crate) fn sign_hypertree_host(sk: &SecretKey, vk: &[u8; SIGNET_ID_LEN], top_cache: &TopCache, j: u64, fors_root: [u8; N], ht_out: &mut [u8]) {
+pub(crate) fn sign_hypertree_host(sk: &SecretKey, vk: &[u8; VERIFYING_KEY_LEN], top_cache: &TopCache, j: u64, fors_root: [u8; N], ht_out: &mut [u8]) {
     let shape = sk.shape();
     let pub_bulk = sk.pub_bulk();
     let pub_oc = sk.pub_on_core();
@@ -376,7 +376,7 @@ pub(crate) fn wots_sign_only(sk: &SecretKey, pub_oc: &TreeHasher, layer: u8, pos
     wipe_nodes(&mut step_out);
 }
 
-/// Zero-alloc single-leaf `WOTS_PK` (`309` calls) for `#![no_std]` `CompactSignet`.
+/// Zero-alloc single-leaf `WOTS_PK` (`309` calls) for `#![no_std]` `CompactSigningKey`.
 pub(crate) fn wots_pk_single(sk: &SecretKey, pub_oc: &TreeHasher, layer: u8, pos: u64) -> [u8; N] {
     let mut raw = [[0u8; N]; WOTS_LEN];
     let mut ends = [[0u8; N]; WOTS_LEN];
@@ -386,7 +386,7 @@ pub(crate) fn wots_pk_single(sk: &SecretKey, pub_oc: &TreeHasher, layer: u8, pos
     quadfold64(pub_oc, layer, pos, &ends)
 }
 
-/// Zero-alloc single-leaf `WOTS_SignCapture` (`309` calls) for `#![no_std]` `CompactSignet`.
+/// Zero-alloc single-leaf `WOTS_SignCapture` (`309` calls) for `#![no_std]` `CompactSigningKey`.
 pub(crate) fn wots_sign_capture_single(sk: &SecretKey, pub_oc: &TreeHasher, layer: u8, pos: u64, digest: &[u8; N], sig_out: &mut [u8]) -> [u8; N] {
     assert_eq!(sig_out.len(), WOTS_LAYER_LEN);
     let mut cur = [[0u8; N]; WOTS_LEN];

@@ -1,7 +1,7 @@
 //! Zero-table WOTS-MT CNS unranking (`w=5, L=64, S=89`), byte-aligned Option 3 selector parsing,
-//! and canonical 39-character lowercase RFC 4648 Base32 codec for 24-byte `SignetId`.
+//! and canonical 39-character lowercase RFC 4648 Base32 codec for 24-byte `VerifyingKey`.
 
-use crate::shape::{FORS_K, N, SIGNET_ID_BASE32_LEN, SIGNET_ID_LEN, Shape, WOTS_LEN, WOTS_VERIFY_SUM};
+use crate::shape::{FORS_K, N, Shape, VERIFYING_KEY_BASE32_LEN, VERIFYING_KEY_LEN, WOTS_LEN, WOTS_VERIFY_SUM};
 
 /// Parse 32-byte digest `X` into 11 byte-aligned 12-bit FORS indices `x[0..11]` and the
 /// hypertree slot `J in 0..2^H` (`e_hi` must already be validated `< shape.e_hi_limit()`).
@@ -141,9 +141,9 @@ pub fn wots_mt_buckets(digest: &[u8; N]) -> ([u8; 6], [u8; 9], [u8; 12], [u8; 14
 
 const B32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
-/// Encode a 24-byte `SignetId` into its canonical 39-character lowercase unpadded RFC 4648 Base32 string.
-pub fn encode_base32_24(bytes: &[u8; SIGNET_ID_LEN]) -> [u8; SIGNET_ID_BASE32_LEN] {
-    let mut out = [0u8; SIGNET_ID_BASE32_LEN];
+/// Encode a 24-byte `VerifyingKey` into its canonical 39-character lowercase unpadded RFC 4648 Base32 string.
+pub fn encode_base32_24(bytes: &[u8; VERIFYING_KEY_LEN]) -> [u8; VERIFYING_KEY_BASE32_LEN] {
+    let mut out = [0u8; VERIFYING_KEY_BASE32_LEN];
     let mut bit_buf: u32 = 0;
     let mut bit_len: u32 = 0;
     let mut oi = 0usize;
@@ -159,18 +159,18 @@ pub fn encode_base32_24(bytes: &[u8; SIGNET_ID_LEN]) -> [u8; SIGNET_ID_BASE32_LE
     // 24 * 8 = 192 bits; 38 * 5 = 190 bits, leaving 2 trailing bits shifted left by 3.
     debug_assert_eq!(bit_len, 2);
     out[oi] = B32_ALPHABET[((bit_buf << 3) & 0x1f) as usize];
-    debug_assert_eq!(oi + 1, SIGNET_ID_BASE32_LEN);
+    debug_assert_eq!(oi + 1, VERIFYING_KEY_BASE32_LEN);
     out
 }
 
-/// Decode a strict 39-character lowercase unpadded RFC 4648 Base32 string into a 24-byte `SignetId`,
+/// Decode a strict 39-character lowercase unpadded RFC 4648 Base32 string into a 24-byte `VerifyingKey`,
 /// rejecting uppercase characters, invalid symbols, wrong lengths, or non-zero trailing padding bits.
-pub fn decode_base32_24(s: &str) -> Option<[u8; SIGNET_ID_LEN]> {
+pub fn decode_base32_24(s: &str) -> Option<[u8; VERIFYING_KEY_LEN]> {
     let raw = s.as_bytes();
-    if raw.len() != SIGNET_ID_BASE32_LEN {
+    if raw.len() != VERIFYING_KEY_BASE32_LEN {
         return None;
     }
-    let mut out = [0u8; SIGNET_ID_LEN];
+    let mut out = [0u8; VERIFYING_KEY_LEN];
     let mut bit_buf: u32 = 0;
     let mut bit_len: u32 = 0;
     let mut oi = 0usize;
@@ -190,7 +190,7 @@ pub fn decode_base32_24(s: &str) -> Option<[u8; SIGNET_ID_LEN]> {
     }
     // 39 * 5 = 195 bits; 24 * 8 = 192 bits -> 3 canonical zero trailing bits must remain.
     debug_assert_eq!(bit_len, 3);
-    debug_assert_eq!(oi, SIGNET_ID_LEN);
+    debug_assert_eq!(oi, VERIFYING_KEY_LEN);
     if (bit_buf & 0x7) != 0 {
         return None;
     }

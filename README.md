@@ -1,24 +1,27 @@
 # BLINCS (`blincs` & `blincs-verify`)
 
-This repository implements **BLINCS** in Rust. **SLINCS** is a framework for stateless post-quantum signatures, and **BLINCS** instantiates it with keyed BLAKE3 (48-byte verifying keys, 6,656-byte signatures, and 10^9 signatures per key). For the design rationale, normative specification, formal proofs, and benchmarks, see the [BLINCS portal](https://servil-software-factory.github.io/blincs-paper/).
+This repository implements **BLINCS** (**Option 3 + Design X**, strictly Volatile-side signing with a unified `#![no_std]` verifier) in Rust. **SLINCS** is a framework for stateless post-quantum signatures, and **BLINCS** instantiates it with unmodified keyed BLAKE3 (`24`-byte verifying keys / 39-character lowercase RFC 4648 Base32, `5,972`-byte canonical Volatile `[10, 10, 14]` signatures, `515` short-message Verify compressions, and a `10^9`-signature per-key signing budget). For the design rationale, normative specification, formal proofs, and benchmarks, see the [BLINCS portal](https://servil-software-factory.github.io/blincs-paper/).
 
 ## Rust API Terminology
 
-| Rust type | Protocol object | Size |
+| Rust type | Protocol object | Size / Role |
 |---|---|---|
-| `Signet` | Signing key (derived from `sk_seed \|\| P`) | 64-byte seed |
-| `SignetId` | Verifying key (`VK = P \|\| root`) | 48 bytes |
-| `Imprint` | Signature | 6,656 bytes |
+| `SigningKey` | Host wide-SIMD Volatile signing key | 32-byte master seed + 512 KiB RAM cache |
+| `CompactSigningKey` | `#![no_std]` zero-alloc Volatile signing key | 32-byte master seed + 4 KiB external cache |
+| `VerifyingKey` | Hashed verifying key (`H_VK`) | 24 bytes (39-char lowercase Base32) |
+| `Signature` | Owned BLINCS wire signature | 5,972 bytes for canonical `[10, 10, 14]` |
+| `Verifier` | Streaming single-pass verifier | Zero-alloc stack state (`std::io::Write` with `std`) |
+| `quorum` | Weighted-threshold quorum & batch verifier | Generic `Threshold`, `WeightedKey`, `IndexedSignature` |
 
 ## Quick Start
 
 A signing host keeps **two separate private files**:
-1. **Your signing key seed** (64 bytes, from `publisher.seed()`) — keep secret and back up with your other key material.
+1. **Your signing key seed** (32 bytes, from `sk.seed()`) — keep secret and back up with your other key material.
 2. **A per-host randomness state file** (`blincs.salt`, 32 bytes, `0600` on Unix) — provision once with `Randomness::create`, then rotate on every process startup with `Randomness::initialize`.
 
 ```rust
 use std::io::ErrorKind;
-use blincs::{IMPRINT_LEN, Imprint, Randomness, SEED_LEN, SIGNET_ID_LEN, Signet, SignetId};
+use blincs::{Randomness, SEED_LEN, Signature, SigningKey, VERIFYING_KEY_LEN, VerifyingKey};
 
 fn open_randomness(path: &str) -> std::io::Result<Randomness> {
     match Randomness::create(path) {
@@ -32,32 +35,34 @@ fn open_randomness(path: &str) -> std::io::Result<Randomness> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rng = open_randomness("/var/lib/myapp/blincs.salt")?;
 
-    // First-time key generation: persist `saved_seed` privately, distribute `pinned_id`.
-    let publisher = Signet::generate(&rng);
-    let saved_seed: [u8; SEED_LEN] = *publisher.seed();
-    let pinned_id: [u8; SIGNET_ID_LEN] = *publisher.id().as_bytes();
+    // First-time key generation: persist `saved_seed` privately, distribute `pinned_vk`.
+    let sk = SigningKey::generate(&rng);
+    let saved_seed: [u8; SEED_LEN] = *sk.seed();
+    let pinned_vk: [u8; VERIFYING_KEY_LEN] = *sk.verifying_key().as_bytes();
 
-    // On restart, reload the same signing key from its 64-byte seed:
-    let publisher = Signet::from_seed(&saved_seed);
+    // On restart, reload the same signing key from its 32-byte master seed:
+    let sk = SigningKey::from_seed(&saved_seed);
 
-    // Sign an in-memory message (produces a 6,656-byte Imprint):
+    // Sign an in-memory message with explicit context framing (0..=255 B ctx):
+    let ctx = b"myapp-v1";
     let message = b"hello, world";
-    let wire = publisher.imprint(&rng, message).as_bytes().to_vec();
-    assert_eq!(wire.len(), IMPRINT_LEN);
+    let sig: Signature = sk.sign(&rng, ctx, message);
 
-    // Verify against an expected SignetId obtained from a pinned or authenticated channel:
-    let expected = SignetId::from_bytes(&pinned_id);
-    let wire_arr: &[u8; IMPRINT_LEN] = wire.as_slice().try_into()?;
-    let imprint = Imprint::from_bytes(wire_arr);
-    expected.verify(message, &imprint)?;
+    // Verify against a pinned or authenticated VerifyingKey:
+    let expected = VerifyingKey::from_bytes(pinned_vk);
+    expected.verify(ctx, message, sig.as_bytes())?;
     Ok(())
 }
 ```
 
+## Weighted Quorum & Batch Verification (`blincs::quorum` / `blincs_verify::quorum`)
+
+The `quorum` module provides generic weighted-threshold verification (`Threshold::StrictTwoThirds`, `AtLeastTwoThirds`, `StrictMajority`, `AtLeast(u128)`), upfront `O(1)` header/duplicate pre-screening, descending-weight scheduling, batched `H_VK`, and dual-direction short-circuiting, alongside an all-valid `verify_batch` helper and a `#![no_std]` zero-allocation `verify_quorum_no_alloc` entry point.
+
 ## Runtime Profile & Platforms
 
-- **Memory:** Host `Signet` keeps a `512 KiB` rebuildable layer-2 Merkle cache (`TopCache`, `h = 0..=14`) plus reusable thread-local scratch. `SignetId::verify` and `crates/blincs-verify` are stack-only (`0 B` heap, `0 B` lookup tables). `#![no_std]` `CompactSignet` uses `0 B` heap and a `4 KiB` external Flash cache.
-- **Streaming & `#![no_std]`:** `Signet::imprint_with` calls the message closure twice and returns `Err(ImprintError::StreamChanged)` if the stream changes between passes; `SignetId::verify_with` and `crates/blincs-verify` (`#![forbid(unsafe_code)]`) verify in one forward pass (`SignetId::verify_streaming` needs `0 B` signature buffer).
+- **Memory:** Host `SigningKey` keeps a `512 KiB` rebuildable top-layer Merkle cache (`h = 0..=14`) plus reusable thread-local scratch. `VerifyingKey::verify` and `crates/blincs-verify` are stack-only (`0 B` heap, `0 B` lookup tables). `#![no_std]` `CompactSigningKey` uses `0 B` heap and a `4 KiB` external Flash cache (`COMPACT_CACHE_LEN`).
+- **Streaming & `#![no_std]`:** `SigningKey::sign_with` calls the message closure twice and returns `Err(SignError::StreamChanged)` if the stream changes between passes; `VerifyingKey::verifier` returns a single-pass `Verifier` (`std::io::Write` under `std`).
 - **Platforms:** Host (`std`): Linux (`x86_64`, `aarch64`, `riscv64`), macOS (`aarch64`), Windows (`x86_64`). `#![no_std]`: bare-metal `x86_64`, `aarch64`, `riscv64`, and Arm Cortex-M33/M55 (`thumbv8m.main-none-eabi{,hf}`).
 - **Signing budget & fault hardening:** Rotate each key within **10^9 (one billion) signatures** across all replicas, and see [`SECURITY.md`](SECURITY.md) for randomness, `glitch-hardening`, and crash-only rules.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Planted-fault positive controls for BLINCS Option 3 + Design X + Crosslink."""
+"""Planted-fault positive controls for BLINCS Option 3 + Design X and weighted quorum verification."""
 
 import os
 import shutil
@@ -15,33 +15,33 @@ CONTROLS = [
         "crates/blincs-verify/src/verify_core.rs",
         "    ct_eq(&candidate_vk, vk)",
         "    let _ = (&candidate_vk, vk);\n    true",
-        ["--test", "opt3_kats_and_crosslink"],
+        ["--test", "kats_and_quorum"],
     ),
     (
         "Header validation rejects non-canonical e_hi >= 2^(H - h_0 - 13)",
         "crates/blincs-verify/src/verify_core.rs",
         "        if e >= shape.e_hi_limit() {\n            return None;\n        }",
         "        let _ = (e, shape.e_hi_limit());",
-        ["--test", "opt3_kats_and_crosslink"],
+        ["--test", "kats_and_quorum"],
     ),
     (
-        "Crosslink StrictTwoThirds enforces strict > (not >=) at exact 2/3 boundary",
-        "crates/blincs-verify/src/crosslink.rs",
-        "            Self::StrictTwoThirds => 2 * q + (2 * r) / 3 + 1,",
-        "            Self::StrictTwoThirds => 2 * q + (2 * r + 2) / 3,",
-        ["--test", "opt3_kats_and_crosslink"],
+        "Threshold::StrictTwoThirds enforces strict > (not >=) at exact 2/3 boundary",
+        "crates/blincs-verify/src/quorum.rs",
+        "                Some(2 * q + (2 * r) / 3 + 1)",
+        "                Some(2 * q + (2 * r + 2) / 3)",
+        ["--test", "kats_and_quorum"],
     ),
     (
-        "Crosslink verify_quorum rejects duplicate validator submissions upfront",
-        "crates/blincs-verify/src/crosslink.rs",
-        "    if seen[sub.validator_index] {\n        return None;\n    }",
-        "    if false && seen[sub.validator_index] {\n        return None;\n    }",
-        ["--test", "opt3_kats_and_crosslink"],
+        "verify_quorum rejects duplicate signer submissions upfront",
+        "crates/blincs-verify/src/quorum.rs",
+        "    if seen[item.signer_index] {\n        return None;\n    }",
+        "    if false && seen[item.signer_index] {\n        return None;\n    }",
+        ["--test", "kats_and_quorum"],
     ),
     (
         "Streaming signing rejects message mutation between pass 1 and pass 2",
         "src/content.rs",
-        "    if len1 != len2 || !ct_eq(&d_salt1, &d_salt2) {\n        return Err(ImprintError::StreamChanged);\n    }",
+        "    if len1 != len2 || !ct_eq(&d_salt1, &d_salt2) {\n        return Err(SignError::StreamChanged);\n    }",
         "    let _ = (len1, len2, d_salt1, d_salt2);",
         ["--test", "integration"],
     ),
@@ -53,11 +53,11 @@ def main():
         work = os.path.join(td, "repo")
         shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns(".git", "target"))
         env = os.environ.copy()
-        env["CARGO_TARGET_DIR"] = os.path.join(ROOT, "target")
+        env["CARGO_TARGET_DIR"] = os.path.join(td, "target")
 
         # 1. Verify unmodified baseline compiles and passes before planting faults.
         base = subprocess.run(
-            ["cargo", "test", "--release", "--test", "opt3_kats_and_crosslink", "--test", "integration"],
+            ["cargo", "test", "--release", "--test", "kats_and_quorum", "--test", "integration"],
             cwd=work,
             env=env,
             capture_output=True,

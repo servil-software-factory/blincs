@@ -1,16 +1,16 @@
-# Canonical BLINCS (`SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`) Test Vectors
+# Canonical BLINCS Option 3 + Design X Test Vectors
 
-Canonical byte-for-byte test vectors for **BLINCS** (`SLINCS-128[BLAKE3]`, `rev 2026-12-10-r2`, `64 B` seed, `48 B` verifying key `P || root`, `[8, 8, 14]` hypertree, `16 × 2^{11}` FORS, `32 B` folded Dual PRF on `0x4`/`0x8`, zero-grinding zero-table `WOTS-MT` `w = 5, L = 64, S = 89`, 4-ary `64 B` single-block `WOTS_QUAD`/`FORS_QUAD`, standard BLAKE3 keyed compression `t < 2^{58}`, `6,656`-byte fixed wire layout).
+Canonical byte-for-byte test vectors for **BLINCS** (**Option 3 + Design X**: `32 B` master seed, `24 B` hashed verifying key `H_VK = BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]` with 39-character lowercase RFC 4648 Base32, self-describing `shape4` header across `8 <= H <= 46`, unified binary `FORS` `F2(11 x 2^12)` + 4-call `Fold11`, zero-table `WOTS-MT` `w = 5, L = 64, S = 89` + `QuadFold64`, and `5,972`-byte canonical Volatile `[10, 10, 14]` wire layout).
 
-The three end-to-end vectors in `blincs_v2_kat.json` are checked across five paths:
-1. Host `blincs::Signet`
-2. `#![no_std]` `blincs::CompactSignet`
-3. `#![no_std]` `blincs_verify::SignetId::verify` (slice)
-4. `#![no_std]` `blincs_verify::SignetId::verify_streaming` (forward-streaming `0 -> 6,656 B`)
+All 6 vectors in `blincs_opt3_designx_kat.json` are checked across:
+1. Host `blincs::SigningKey` (Volatile shapes)
+2. `#![no_std]` `blincs::CompactSigningKey` (canonical Volatile `[10, 10, 14]`)
+3. `#![no_std]` `blincs_verify::VerifyingKey::verify` (all 6 shapes, `8 <= H <= 46`)
+4. `#![no_std]` `blincs_verify::VerifyingKey::verifier` (streaming `Verifier`, all 6 shapes)
 5. Independent pure-Python standard-BLAKE3 oracle [`reference/blincs.py`](../reference/blincs.py)
 
-## `blincs_v2_kat.json`
+## `blincs_opt3_designx_kat.json`
 
-- **SHA-256:** `f2a8d7e4235166fdfaa677e485e45e3ab5ed11b23de1ea829a4465437a5d6cb3`
-- **BLAKE3:**  `8a2b93ad1a2194066dc03da1949619ab2fea13c69cee84fdd7f932e3596b2aae`
-- **Vectors (`3 × 6,656 B`):** empty (`0 B`), short ASCII (`28 B`), and multi-chunk (`1,025 B`), plus 87 negative conformance cases (29 per vector) across every wire section.
+- **SHA-256:** `e63e05ef1d03bc8feaf806f274f61339d0d294f7ad42f15fba8f23c01cbd3f03`
+- **BLAKE3:**  `02dbcf456aca0dd5a9f349024827dae2b47831387d4009e1fabb91a57475971a`
+- **Vectors (6):** `[4, 4]`, `[4, 4, 4]`, `[18, 14]`, `[18, 8, 14]` (`H = 40`), `[18, 14, 14]` (`H = 46`, `t[63:58]` overflow bits), and canonical Volatile `[10, 10, 14]` (`H = 34`, `5,972 B`), plus negative tamper controls in `reference/blincs.py` and `tests/kats_and_quorum.rs`.

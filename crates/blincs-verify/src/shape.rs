@@ -7,9 +7,9 @@ pub const KEY_LEN: usize = 32;
 /// 256-bit per-signature salt `R` byte width.
 pub const SALT_LEN: usize = 32;
 /// 24-byte hashed verifying key width (`H_VK` = `BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`).
-pub const SIGNET_ID_LEN: usize = 24;
-/// Canonical lowercase unpadded RFC 4648 Base32 text length for a 24-byte `SignetId`.
-pub const SIGNET_ID_BASE32_LEN: usize = 39;
+pub const VERIFYING_KEY_LEN: usize = 24;
+/// Canonical lowercase unpadded RFC 4648 Base32 text length for a 24-byte `VerifyingKey`.
+pub const VERIFYING_KEY_BASE32_LEN: usize = 39;
 /// Maximum allowed context string length (`0..=255` bytes).
 pub const MAX_CTX_LEN: usize = 255;
 

@@ -1,35 +1,38 @@
 //! BLINCS — strictly Volatile stateless post-quantum digital signatures in Rust
-//! (Option 3 + SME2-Contiguous Design X, `SLINCS[BLAKE3]`) + Crosslink weighted PoS multisig.
+//! (Option 3 + Design X, `SLINCS[BLAKE3]`) with generic weighted-threshold quorum and batch
+//! verification ([`quorum`]).
 //!
-//! **Scope:** Strictly Volatile-side signer (`has_e_hi = false`, zero on-disk persistence WAL),
+//! **Scope:** Strictly Volatile-side signer (`has_e_hi = false`, zero on-disk signing-state WAL),
 //! paired with the unified standalone `#![no_std]` `#![forbid(unsafe_code)]` verifier
 //! [`blincs_verify`] that verifies all valid Option 3 + Design X wire signatures across
-//! `8 <= H <= 46` (both Volatile and Persistent wire geometries).
+//! `8 <= H <= 46`.
 //!
-//! - **Verifying key ([`SignetId`]):** 24 bytes (`BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`),
-//!   canonical 39-character lowercase RFC 4648 Base32.
+//! - **Verifying key ([`VerifyingKey`]):** 24 bytes
+//!   (`BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`), canonical 39-character lowercase
+//!   RFC 4648 Base32.
 //! - **Canonical Volatile profile ([`Shape::VOLATILE_10_10_14`]):** `[10, 10, 14]`, `5,972`-byte
 //!   signature, `515` short-message Verify compressions, `126.76 b` at `2^30` sigs (`U = 10^12`).
-//! - **Crosslink Weighted PoS Multisig ([`crosslink`]):** Exact `u128` quorum verification
-//!   (`StrictTwoThirds` & `AtLeastTwoThirds`) with upfront O(1) pre-screening, descending-weight
-//!   scheduling, batched `H_VK`, and dual-direction short-circuiting.
+//! - **Weighted quorum & batch verification ([`quorum`]):** Exact `u128` threshold verification
+//!   (`StrictTwoThirds`, `AtLeastTwoThirds`, `StrictMajority`, `AtLeast(u128)`) with upfront
+//!   `O(1)` pre-screening, descending-weight scheduling, batched `H_VK`, and dual-direction
+//!   short-circuiting.
 //!
 //! ```rust
 //! # #[cfg(feature = "std")]
 //! # {
-//! use blincs::{CompactSignet, Shape, Signet, VOLATILE_SIG_LEN};
+//! use blincs::{CompactSigningKey, Shape, SigningKey, VOLATILE_SIG_LEN};
 //!
-//! // Fast host signer on a compact Volatile shape:
+//! // Fast host signing key on a compact Volatile shape:
 //! let shape = Shape::pack_const(&[4, 4], false);
-//! let signet = Signet::from_seed_with_shape(&[0x42u8; 32], shape);
-//! let sig = signet.sign_deterministic_kat(&[0x11u8; 32], b"demo", b"hello BLINCS Option 3");
-//! assert!(signet.id().verify(b"demo", b"hello BLINCS Option 3", sig.as_bytes()).is_ok());
+//! let sk = SigningKey::from_seed_with_shape(&[0x42u8; 32], shape).unwrap();
+//! let sig = sk.sign_deterministic_kat(&[0x11u8; 32], b"demo", b"hello BLINCS Option 3");
+//! assert!(sk.verifying_key().verify(b"demo", b"hello BLINCS Option 3", sig.as_bytes()).is_ok());
 //!
-//! // Zero-allocation `#![no_std]` CompactSignet (canonical Volatile `[10, 10, 14]`):
-//! let compact = CompactSignet::from_seed(&[0x77u8; 32]);
+//! // Zero-allocation `#![no_std]` CompactSigningKey (canonical Volatile `[10, 10, 14]`):
+//! let compact = CompactSigningKey::from_seed(&[0x77u8; 32]);
 //! let mut out = [0u8; VOLATILE_SIG_LEN];
 //! compact.sign_into(&[0x22u8; 32], b"demo", b"compact", &mut out);
-//! assert!(compact.id().verify(b"demo", b"compact", &out).is_ok());
+//! assert!(compact.verifying_key().verify(b"demo", b"compact", &out).is_ok());
 //! # }
 //! ```
 
@@ -45,11 +48,11 @@ mod params;
 mod randomness;
 
 pub use blincs_verify::{
-    BASE_HEADER_LEN, EXT_HEADER_LEN, InvalidShape, InvalidSignetId, MAX_CTX_LEN, SIGNET_ID_BASE32_LEN, SIGNET_ID_LEN, SUITE_NAME, Shape, SignetId, Sink,
-    VOLATILE_SIG_LEN, VerifyError, crosslink,
+    BASE_HEADER_LEN, EXT_HEADER_LEN, InvalidShape, InvalidVerifyingKey, MAX_CTX_LEN, SALT_LEN, SUITE_NAME, Shape, VERIFYING_KEY_BASE32_LEN, VERIFYING_KEY_LEN,
+    VOLATILE_SIG_LEN, Verifier, VerifyError, VerifyingKey, quorum,
 };
-pub use compact::CompactSignet;
-pub use params::{InvalidHostShape, MAX_HOST_LAYER_HEIGHT, SEED_LEN, TOP_CACHE_LEN, TOP_CACHE_SLOTS};
+pub use compact::{CompactSigningKey, InvalidCompactCache};
+pub use params::{COMPACT_CACHE_LEN, COMPACT_CACHE_SLOTS, InvalidHostShape, MAX_HOST_LAYER_HEIGHT, SEED_LEN};
 #[cfg(feature = "std")]
 pub use randomness::Randomness;
 
@@ -57,18 +60,18 @@ use core::error::Error;
 use core::fmt;
 #[cfg(feature = "glitch-hardening")]
 use params::ct_eq_slice;
-use params::{SIGNET_ID_LEN as VK_LEN, SecretKey, parse_and_validate_header, verify_core_from_x, wipe_bytes};
+use params::{SecretKey, VERIFYING_KEY_LEN as VK_LEN, parse_and_validate_header, verify_core_from_x, wipe_bytes};
 
-/// Error returned by streaming signing (`Signet::sign_with` / `CompactSignet::sign_with_into`).
+/// Error returned by streaming signing (`SigningKey::sign_with` / `CompactSigningKey::sign_with_into`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImprintError<E> {
+pub enum SignError<E> {
     /// The caller's message producer emitted different bytes on pass 2 than on pass 1.
     StreamChanged,
     /// The caller's message producer returned an error.
     Producer(E),
 }
 
-impl<E: fmt::Display> fmt::Display for ImprintError<E> {
+impl<E: fmt::Display> fmt::Display for SignError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::StreamChanged => f.write_str("stream changed between signing passes"),
@@ -77,7 +80,7 @@ impl<E: fmt::Display> fmt::Display for ImprintError<E> {
     }
 }
 
-impl<E: Error + 'static> Error for ImprintError<E> {
+impl<E: Error + 'static> Error for SignError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Producer(e) => Some(e),
@@ -86,9 +89,10 @@ impl<E: Error + 'static> Error for ImprintError<E> {
     }
 }
 
-/// Single-owner pre-release verification gate shared by host `Signet` and `#![no_std]`
-/// `CompactSignet`: checks optional `glitch-hardening` double-execution equality in constant time,
-/// then runs mandatory `VerifyCore` from `x`, wiping output buffer(s) before panicking on any fault.
+/// Single-owner pre-release verification gate shared by host `SigningKey` and `#![no_std]`
+/// `CompactSigningKey`: checks optional `glitch-hardening` double-execution equality in constant
+/// time, then runs mandatory `VerifyCore` from `x`, wiping output buffer(s) before panicking on
+/// any fault.
 pub(crate) fn finalize_and_verify_sig(sk: &SecretKey, vk: &[u8; VK_LEN], x: &[u8; 32], sig: &mut [u8], second: Option<&mut [u8]>) {
     #[cfg(feature = "glitch-hardening")]
     if let Some(other) = second {
@@ -110,23 +114,35 @@ pub(crate) fn finalize_and_verify_sig(sk: &SecretKey, vk: &[u8; VK_LEN], x: &[u8
 
 #[cfg(feature = "std")]
 mod host {
-    use super::{
-        ImprintError, InvalidHostShape, Randomness, SEED_LEN, Shape, SignetId, VK_LEN, VerifyError, finalize_and_verify_sig, parse_and_validate_header,
-    };
+    use super::{InvalidHostShape, Randomness, SEED_LEN, Shape, SignError, VK_LEN, VerifyingKey, finalize_and_verify_sig, parse_and_validate_header};
     use crate::content::{prepare_sign_slice, prepare_sign_stream};
     use crate::few_time::fors_sign_host;
     use crate::one_time::{TopCache, build_top_cache, sign_hypertree_host};
     use crate::params::{self, BASE_HEADER_LEN as HDR_LEN, FORS_SECTION_LEN, SALT_LEN, SecretKey, compute_vk, ensure_init, parse_selector};
+    use core::error::Error;
     use core::fmt;
+
+    /// Error returned by [`Signature::from_bytes`] when raw wire bytes fail Option 3 header or
+    /// length validation.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct MalformedSignature;
+
+    impl fmt::Display for MalformedSignature {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("malformed BLINCS signature header or length")
+        }
+    }
+
+    impl Error for MalformedSignature {}
 
     /// A heap-owned BLINCS Option 3 + Design X wire signature (`5,972` B for canonical Volatile `[10, 10, 14]`).
     #[derive(Clone, PartialEq, Eq)]
-    pub struct Imprint(Box<[u8]>);
+    pub struct Signature(Box<[u8]>);
 
-    impl Imprint {
-        /// Construct an `Imprint` from raw wire bytes (validating its Option 3 header and exact length).
-        pub fn from_bytes(bytes: &[u8]) -> Result<Self, VerifyError> {
-            parse_and_validate_header(bytes).ok_or(VerifyError::InvalidHeader)?;
+    impl Signature {
+        /// Construct a `Signature` from raw wire bytes (validating its Option 3 header and exact length).
+        pub fn from_bytes(bytes: &[u8]) -> Result<Self, MalformedSignature> {
+            parse_and_validate_header(bytes).ok_or(MalformedSignature)?;
             Ok(Self(bytes.to_vec().into_boxed_slice()))
         }
 
@@ -136,6 +152,24 @@ mod host {
             &self.0
         }
 
+        /// Consume the signature and return its owned wire bytes.
+        #[inline]
+        pub fn into_boxed_bytes(self) -> Box<[u8]> {
+            self.0
+        }
+
+        /// Wire byte length of this signature.
+        #[inline]
+        pub fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        /// Always `false` for a valid BLINCS signature.
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+
         /// Return the validated `Shape` carried in `sig[0..4]`.
         #[inline]
         pub fn shape(&self) -> Shape {
@@ -143,59 +177,58 @@ mod host {
         }
     }
 
-    impl fmt::Debug for Imprint {
+    impl AsRef<[u8]> for Signature {
+        #[inline]
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl fmt::Debug for Signature {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "Imprint({} B)", self.0.len())
+            write!(f, "Signature({} B)", self.0.len())
         }
     }
 
     /// Host wide-SIMD **Volatile** BLINCS signing key (`32 B` `master_seed` + volatile-RAM `TopCache`).
     ///
-    /// Strictly Volatile (`has_e_hi = false`, zero on-disk persistence state). Default profile is
+    /// Strictly Volatile (`has_e_hi = false`, zero on-disk signing-state WAL). Default profile is
     /// [`Shape::VOLATILE_10_10_14`] (`[10, 10, 14]`, `5,972` B sig, `512 KiB` RAM cache).
     #[derive(Clone)]
-    pub struct Signet {
+    pub struct SigningKey {
         sk: SecretKey,
         vk: [u8; VK_LEN],
         top_cache: TopCache,
     }
 
-    impl fmt::Debug for Signet {
+    impl fmt::Debug for SigningKey {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("Signet").field("id", &self.id()).field("shape", &self.sk.shape()).finish_non_exhaustive()
+            f.debug_struct("SigningKey").field("verifying_key", &self.verifying_key()).field("shape", &self.sk.shape()).finish_non_exhaustive()
         }
     }
 
-    impl Signet {
+    impl SigningKey {
         /// Generate a fresh canonical Volatile `[10, 10, 14]` signing key from `randomness`.
         pub fn generate(randomness: &Randomness) -> Self {
-            Self::generate_with_shape(randomness, Shape::VOLATILE_10_10_14)
+            Self::generate_with_shape(randomness, Shape::VOLATILE_10_10_14).expect("canonical Volatile shape is valid")
         }
 
-        /// Fallibly generate a fresh Volatile signing key for any host-supported Volatile `shape`
+        /// Generate a fresh Volatile signing key for any host-supported Volatile `shape`
         /// (`has_e_hi == false` and every layer height `h_l <= MAX_HOST_LAYER_HEIGHT`).
-        pub fn try_generate_with_shape(randomness: &Randomness, shape: Shape) -> Result<Self, InvalidHostShape> {
+        pub fn generate_with_shape(randomness: &Randomness, shape: Shape) -> Result<Self, InvalidHostShape> {
             params::validate_host_shape(shape)?;
             let seed = randomness.draw_for_keygen();
-            Self::try_from_seed_with_shape(&seed, shape)
-        }
-
-        /// Generate a fresh Volatile signing key for any host-supported Volatile `shape`.
-        ///
-        /// # Panics
-        /// Panics if `shape.has_e_hi()` is true or any layer height exceeds [`crate::MAX_HOST_LAYER_HEIGHT`].
-        pub fn generate_with_shape(randomness: &Randomness, shape: Shape) -> Self {
-            Self::try_generate_with_shape(randomness, shape).expect("invalid host Volatile Signet shape")
+            Self::from_seed_with_shape(&seed, shape)
         }
 
         /// Deterministically derive a canonical Volatile `[10, 10, 14]` keypair from `master_seed`.
         pub fn from_seed(master_seed: &[u8; SEED_LEN]) -> Self {
-            Self::from_seed_with_shape(master_seed, Shape::VOLATILE_10_10_14)
+            Self::from_seed_with_shape(master_seed, Shape::VOLATILE_10_10_14).expect("canonical Volatile shape is valid")
         }
 
-        /// Fallibly derive a Volatile keypair for any host-supported Volatile `shape`
+        /// Deterministically derive a Volatile keypair for any host-supported Volatile `shape`
         /// (`has_e_hi == false` and every layer height `h_l <= MAX_HOST_LAYER_HEIGHT`).
-        pub fn try_from_seed_with_shape(master_seed: &[u8; SEED_LEN], shape: Shape) -> Result<Self, InvalidHostShape> {
+        pub fn from_seed_with_shape(master_seed: &[u8; SEED_LEN], shape: Shape) -> Result<Self, InvalidHostShape> {
             params::validate_host_shape(shape)?;
             ensure_init();
             let sk = SecretKey::derive(*master_seed, shape);
@@ -203,14 +236,6 @@ mod host {
             let root = top_cache.root();
             let vk = compute_vk(sk.public_seed(), &root, shape.to_bytes());
             Ok(Self { sk, vk, top_cache })
-        }
-
-        /// Deterministically derive a Volatile keypair for any host-supported Volatile `shape`.
-        ///
-        /// # Panics
-        /// Panics if `shape.has_e_hi()` is true or any layer height exceeds [`crate::MAX_HOST_LAYER_HEIGHT`].
-        pub fn from_seed_with_shape(master_seed: &[u8; SEED_LEN], shape: Shape) -> Self {
-            Self::try_from_seed_with_shape(master_seed, shape).expect("invalid host Volatile Signet shape")
         }
 
         /// Borrow the 32-byte `master_seed`.
@@ -225,10 +250,10 @@ mod host {
             self.sk.shape()
         }
 
-        /// The 24-byte verifying key (`SignetId`).
+        /// The 24-byte verifying key.
         #[inline]
-        pub const fn id(&self) -> SignetId {
-            SignetId::from_bytes(self.vk)
+        pub const fn verifying_key(&self) -> VerifyingKey {
+            VerifyingKey::from_bytes(self.vk)
         }
 
         /// The 32-byte derived public seed `P`.
@@ -244,7 +269,7 @@ mod host {
         }
 
         /// Sign `(ctx, message)` with fresh hedged randomness from `randomness` (fail-closed on RNG error).
-        pub fn sign(&self, randomness: &Randomness, ctx: &[u8], message: &[u8]) -> Imprint {
+        pub fn sign(&self, randomness: &Randomness, ctx: &[u8], message: &[u8]) -> Signature {
             let opt_rand = randomness.draw();
             let (r, d_msg, x) = prepare_sign_slice(&self.sk, &self.vk, &opt_rand, ctx, message);
             randomness.mix_entropy(&d_msg);
@@ -257,7 +282,7 @@ mod host {
             randomness: &Randomness,
             ctx: &[u8],
             feed: impl FnMut(&mut dyn FnMut(&[u8])) -> Result<(), E>,
-        ) -> Result<Imprint, ImprintError<E>> {
+        ) -> Result<Signature, SignError<E>> {
             let opt_rand = randomness.draw();
             let (r, d_msg, x) = prepare_sign_stream(&self.sk, &self.vk, &opt_rand, ctx, feed)?;
             randomness.mix_entropy(&d_msg);
@@ -265,12 +290,12 @@ mod host {
         }
 
         /// Deterministic KAT-only signing helper with explicit `opt_rand` (do NOT use in production).
-        pub fn sign_deterministic_kat(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8]) -> Imprint {
+        pub fn sign_deterministic_kat(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8]) -> Signature {
             let (r, _d_msg, x) = prepare_sign_slice(&self.sk, &self.vk, opt_rand, ctx, message);
             self.assemble_and_verify(&r, &x)
         }
 
-        fn assemble_and_verify(&self, r: &[u8; SALT_LEN], x: &[u8; 32]) -> Imprint {
+        fn assemble_and_verify(&self, r: &[u8; SALT_LEN], x: &[u8; 32]) -> Signature {
             let mut out = self.assemble_once(r, x);
             #[cfg(feature = "glitch-hardening")]
             let mut second = self.assemble_once(r, x);
@@ -279,7 +304,7 @@ mod host {
             #[cfg(not(feature = "glitch-hardening"))]
             let second_ref: Option<&mut [u8]> = None;
             finalize_and_verify_sig(&self.sk, &self.vk, x, &mut out, second_ref);
-            Imprint(out)
+            Signature(out)
         }
 
         fn assemble_once(&self, r: &[u8; SALT_LEN], x: &[u8; 32]) -> Box<[u8]> {
@@ -298,4 +323,4 @@ mod host {
 }
 
 #[cfg(feature = "std")]
-pub use host::{Imprint, Signet};
+pub use host::{MalformedSignature, Signature, SigningKey};

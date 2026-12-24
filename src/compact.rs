@@ -1,19 +1,33 @@
-//! Zero-allocation `#![no_std]` Volatile signer (`CompactSignet`) for canonical `[10, 10, 14]`
-//! (`4 KiB` Flash top-tree cache `h = 7..=14`, `5,972`-byte signature, C1/C2/C3 integrity checks).
+//! Zero-allocation `#![no_std]` Volatile signing key (`CompactSigningKey`) for canonical
+//! `[10, 10, 14]` (`4 KiB` Flash top-tree cache `h = 7..=14`, `5,972`-byte signature, C1/C2/C3
+//! integrity checks).
 //!
-//! Produces **bit-for-bit identical** verifying keys and signatures to host `Signet`.
+//! Produces **bit-for-bit identical** verifying keys and signatures to host `SigningKey`.
 
 use crate::content::{prepare_sign_slice, prepare_sign_stream};
 use crate::few_time::fors_sign_compact;
 use crate::one_time::{wots_pk_single, wots_sign_capture_single};
 use crate::params::{
-    BASE_HEADER_LEN, COMPACT_CACHE_MIN_H, COMPACT_CACHE_SUB_LEAVES, FORS_SECTION_LEN, N, SALT_LEN, SEED_LEN, SIGNET_ID_LEN, SecretKey, Shape, TOP_CACHE_LEN,
-    TOP_CACHE_SLOTS, VOL_H0, VOL_H1, VOL_H2, VOL_L2_LEAVES, VOLATILE_SIG_LEN, WOTS_LAYER_LEN, compress_at_16, compute_vk, ct_eq, ensure_init, heap_slot,
-    parse_selector, t_ht_node,
+    BASE_HEADER_LEN, COMPACT_CACHE_LEN, COMPACT_CACHE_MIN_H, COMPACT_CACHE_SLOTS, COMPACT_CACHE_SUB_LEAVES, FORS_SECTION_LEN, KEY_LEN, N, SALT_LEN, SEED_LEN,
+    SecretKey, Shape, VERIFYING_KEY_LEN, VOL_H0, VOL_H1, VOL_H2, VOL_L2_LEAVES, VOLATILE_SIG_LEN, WOTS_LAYER_LEN, compress_at_16, compute_vk, ct_eq,
+    ensure_init, heap_slot, parse_selector, t_ht_node,
 };
-use crate::{ImprintError, SignetId, finalize_and_verify_sig};
+use crate::{SignError, VerifyingKey, finalize_and_verify_sig};
 use blake3_servil_core::throughput::TreeHasher;
 use core::fmt;
+
+/// Error returned when reconstructing a [`CompactSigningKey`] from a seed and cached top-layer
+/// Merkle nodes whose root commitment `H_VK` does not match the expected [`VerifyingKey`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidCompactCache;
+
+impl fmt::Display for InvalidCompactCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BLINCS compact cache root does not match expected verifying key")
+    }
+}
+
+impl core::error::Error for InvalidCompactCache {}
 
 /// Streaming height-`H` binary Merkle accumulator (`16 * (H + 1)` B stack, zero heap).
 pub(crate) struct MerkleStack<const H: usize> {
@@ -63,29 +77,30 @@ impl<const H: usize> MerkleStack<H> {
     }
 }
 
-/// Zero-allocation `#![no_std]` Volatile BLINCS signer for canonical `[10, 10, 14]`
+/// Zero-allocation `#![no_std]` Volatile BLINCS signing key for canonical `[10, 10, 14]`
 /// (`32 B` master seed + `4 KiB` Flash cache `h = 7..=14`, `0 B` heap, `0 B` lookup tables).
-pub struct CompactSignet {
+#[derive(Clone)]
+pub struct CompactSigningKey {
     sk: SecretKey,
-    vk: [u8; SIGNET_ID_LEN],
-    cache: [[u8; N]; TOP_CACHE_SLOTS],
+    vk: [u8; VERIFYING_KEY_LEN],
+    cache: [[u8; N]; COMPACT_CACHE_SLOTS],
 }
 
-impl fmt::Debug for CompactSignet {
+impl fmt::Debug for CompactSigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CompactSignet").field("id", &self.id()).finish_non_exhaustive()
+        f.debug_struct("CompactSigningKey").field("verifying_key", &self.verifying_key()).field("shape", &self.shape()).finish_non_exhaustive()
     }
 }
 
-impl CompactSignet {
-    /// Generate a `CompactSignet` deterministically from a 32-byte `master_seed` (`[10, 10, 14]`),
+impl CompactSigningKey {
+    /// Generate a `CompactSigningKey` deterministically from a 32-byte `master_seed` (`[10, 10, 14]`),
     /// streaming all `16,384` top-layer leaves through a `14`-slot stack accumulator (`0 B` heap).
     pub fn from_seed(master_seed: &[u8; SEED_LEN]) -> Self {
         ensure_init();
         let shape = Shape::VOLATILE_10_10_14;
         let sk = SecretKey::derive(*master_seed, shape);
         let pub_oc = sk.pub_on_core();
-        let mut cache = [[0u8; N]; TOP_CACHE_SLOTS];
+        let mut cache = [[0u8; N]; COMPACT_CACHE_SLOTS];
         let mut stack = MerkleStack::<VOL_H2>::new();
         for leaf in 0..VOL_L2_LEAVES {
             let wpk = wots_pk_single(&sk, &pub_oc, 2, leaf as u64);
@@ -106,22 +121,26 @@ impl CompactSignet {
         Self { sk, vk, cache }
     }
 
-    /// Reconstruct a `CompactSignet` instantaneously from `(master_seed, vk, cache_bytes)`,
-    /// enforcing Cache Rule **C1** (`H_VK(P, cache[1], shape4) == vk` in constant time).
-    pub fn from_seed_and_cache(master_seed: &[u8; SEED_LEN], id: SignetId, cache_bytes: &[u8; TOP_CACHE_LEN]) -> Option<Self> {
+    /// Reconstruct a `CompactSigningKey` instantaneously from `(master_seed, verifying_key, cache_bytes)`,
+    /// enforcing Cache Rule **C1** (`H_VK(P, cache[1], shape4) == verifying_key` in constant time).
+    pub fn from_seed_and_cache(
+        master_seed: &[u8; SEED_LEN],
+        verifying_key: VerifyingKey,
+        cache_bytes: &[u8; COMPACT_CACHE_LEN],
+    ) -> Result<Self, InvalidCompactCache> {
         ensure_init();
         let shape = Shape::VOLATILE_10_10_14;
         let sk = SecretKey::derive(*master_seed, shape);
-        let mut cache = [[0u8; N]; TOP_CACHE_SLOTS];
+        let mut cache = [[0u8; N]; COMPACT_CACHE_SLOTS];
         for (slot, chunk) in cache.iter_mut().zip(cache_bytes.chunks_exact(N)) {
             slot.copy_from_slice(chunk);
         }
         let root = cache[1];
         let derived_vk = compute_vk(sk.public_seed(), &root, shape.to_bytes());
-        if !ct_eq(&derived_vk, id.as_bytes()) {
-            return None;
+        if !ct_eq(&derived_vk, verifying_key.as_bytes()) {
+            return Err(InvalidCompactCache);
         }
-        Some(Self { sk, vk: derived_vk, cache })
+        Ok(Self { sk, vk: derived_vk, cache })
     }
 
     /// Borrow the 32-byte `master_seed`.
@@ -130,15 +149,33 @@ impl CompactSignet {
         self.sk.master_seed()
     }
 
-    /// The 24-byte verifying key (`SignetId`).
+    /// The key's pure-geometry `Shape` (`Shape::VOLATILE_10_10_14`).
     #[inline]
-    pub const fn id(&self) -> SignetId {
-        SignetId::from_bytes(self.vk)
+    pub fn shape(&self) -> Shape {
+        self.sk.shape()
+    }
+
+    /// The 24-byte verifying key.
+    #[inline]
+    pub const fn verifying_key(&self) -> VerifyingKey {
+        VerifyingKey::from_bytes(self.vk)
+    }
+
+    /// The 32-byte derived public seed `P`.
+    #[inline]
+    pub fn public_seed(&self) -> &[u8; KEY_LEN] {
+        self.sk.public_seed()
+    }
+
+    /// The 16-byte top Merkle root.
+    #[inline]
+    pub const fn root(&self) -> [u8; N] {
+        self.cache[1]
     }
 
     /// Export the 4 KiB top-layer cache (`h = 7..=14`, non-secret public Merkle nodes) for Flash storage.
-    pub fn cache_bytes(&self) -> [u8; TOP_CACHE_LEN] {
-        let mut out = [0u8; TOP_CACHE_LEN];
+    pub fn cache_bytes(&self) -> [u8; COMPACT_CACHE_LEN] {
+        let mut out = [0u8; COMPACT_CACHE_LEN];
         for (dst, src) in out.chunks_exact_mut(N).zip(self.cache.iter()) {
             dst.copy_from_slice(src);
         }
@@ -167,7 +204,7 @@ impl CompactSignet {
         ctx: &[u8],
         feed: impl FnMut(&mut dyn FnMut(&[u8])) -> Result<(), E>,
         out: &mut [u8; VOLATILE_SIG_LEN],
-    ) -> Result<(), ImprintError<E>> {
+    ) -> Result<(), SignError<E>> {
         let (r, _d_msg, x) = prepare_sign_stream(&self.sk, &self.vk, opt_rand, ctx, feed)?;
         self.assemble_and_verify(&r, &x, out);
         Ok(())
@@ -225,14 +262,14 @@ impl CompactSignet {
         let local_target = leaf2 & (COMPACT_CACHE_SUB_LEAVES - 1);
         let sub_root = self.sign_subtree_compact::<COMPACT_CACHE_MIN_H>(&pub_oc, 2, 0, VOL_H2 as u8, sub_idx, local_target, &l1_root, wots2, auth2);
         let cached_sub = self.cache[heap_slot(VOL_H2, COMPACT_CACHE_MIN_H, sub_idx)];
-        assert!(ct_eq(&sub_root, &cached_sub), "BLINCS CompactSignet C2 pruned-subtree mismatch");
+        assert!(ct_eq(&sub_root, &cached_sub), "BLINCS CompactSigningKey C2 pruned-subtree mismatch");
         let mut idx_up = sub_idx;
         for h in COMPACT_CACHE_MIN_H..VOL_H2 {
             let sib = self.cache[heap_slot(VOL_H2, h, idx_up ^ 1)];
             auth2[h * N..(h + 1) * N].copy_from_slice(&sib);
             idx_up >>= 1;
         }
-        assert!(ct_eq(&compute_vk(self.sk.public_seed(), &self.cache[1], shape.to_bytes()), &self.vk), "BLINCS CompactSignet C1 root binding mismatch");
+        assert!(ct_eq(&compute_vk(self.sk.public_seed(), &self.cache[1], shape.to_bytes()), &self.vk), "BLINCS CompactSigningKey C1 root binding mismatch");
     }
 
     #[allow(clippy::too_many_arguments)]

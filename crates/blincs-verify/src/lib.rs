@@ -1,27 +1,28 @@
 //! Standalone `#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation, zero-table verifier
-//! for BLINCS (Option 3 + SME2-Contiguous Design X) signatures, plus Crosslink weighted PoS
-//! multisig quorum verification ([`crosslink`]).
+//! for BLINCS (Option 3 + Design X) signatures, plus generic weighted-threshold quorum and
+//! batch verification ([`quorum`]).
 //!
-//! - **Verifying key ([`SignetId`]):** 24 bytes (`BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`),
-//!   with canonical 39-character lowercase unpadded RFC 4648 Base32 encoding.
+//! - **Verifying key ([`VerifyingKey`]):** 24 bytes
+//!   (`BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`), with canonical 39-character
+//!   lowercase unpadded RFC 4648 Base32 encoding.
 //! - **Unified wire verifier:** verifies every valid Option 3 + Design X signature across
-//!   `1 <= d <= 4`, `1 <= h_l <= 40`, `8 <= H <= 46` (both `has_e_hi = 0` Volatile shapes such as
+//!   `1 <= d <= 4`, `1 <= h_l <= 40`, `8 <= H <= 46` (both `has_e_hi = 0` shapes such as
 //!   `[10, 10, 14]` at `5,972 B` / `515` Verify calls and `has_e_hi = 1` / `H <= 46` shapes),
 //!   with staged upfront header validation before hashing the message.
 //! - **Context framing:** explicit `0..=255`-byte `ctx` framed as `0x00 || u8(|ctx|) || ctx || M`.
 //!
 //! ```rust
-//! use blincs_verify::crosslink::{QuorumRule, ValidatorKey, ValidatorSig, verify_quorum_no_alloc};
-//! use blincs_verify::SignetId;
+//! use blincs_verify::quorum::{IndexedSignature, Threshold, WeightedKey, verify_quorum_no_alloc};
+//! use blincs_verify::VerifyingKey;
 //!
-//! let id = SignetId::from_base32("uohv3ofcqfx4iv6yytddnopk3xnsgi5b7v6ppra").unwrap();
-//! assert_eq!(&id.to_base32_bytes(), b"uohv3ofcqfx4iv6yytddnopk3xnsgi5b7v6ppra");
-//! assert!(id.verify(b"ctx", b"msg", &[0u8; 16]).is_err());
+//! let vk: VerifyingKey = "uohv3ofcqfx4iv6yytddnopk3xnsgi5b7v6ppra".parse().unwrap();
+//! assert_eq!(&vk.to_base32_bytes(), b"uohv3ofcqfx4iv6yytddnopk3xnsgi5b7v6ppra");
+//! assert!(vk.verify(b"ctx", b"msg", &[0u8; 16]).is_err());
 //!
-//! let vals = [ValidatorKey::new(id, 100)];
-//! let subs = [ValidatorSig { validator_index: 0, sig: &[0u8; 16] }];
+//! let keys = [WeightedKey::new(vk, 100)];
+//! let sigs = [IndexedSignature::new(0, &[0u8; 16])];
 //! let mut seen = [false; 1];
-//! let out = verify_quorum_no_alloc(&vals, &subs, b"ctx", b"msg", QuorumRule::StrictTwoThirds, &mut seen);
+//! let out = verify_quorum_no_alloc(&keys, &sigs, b"ctx", b"msg", Threshold::StrictTwoThirds, &mut seen);
 //! assert!(!out.accepted);
 //! ```
 
@@ -29,7 +30,7 @@
 #![forbid(unsafe_code)]
 
 mod coding;
-pub mod crosslink;
+pub mod quorum;
 mod shape;
 mod verify_core;
 
@@ -37,27 +38,28 @@ use blake3_servil_core::Mode;
 use blake3_servil_core::convenience::Hasher;
 use blake3_servil_core::throughput::TreeHasher;
 use core::fmt;
+use core::str::FromStr;
 
 pub use shape::{
     BASE_HEADER_LEN, EXT_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, InvalidShape, KEY_LEN, MAX_CTX_LEN, MAX_HT_LAYERS, MAX_LAYER_HEIGHT,
-    MAX_TOTAL_HEIGHT, MIN_TOTAL_HEIGHT, N, SALT_LEN, SIGNET_ID_BASE32_LEN, SIGNET_ID_LEN, Shape, VOLATILE_SIG_LEN, WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS,
-    WOTS_VERIFY_SUM, WOTS_W,
+    MAX_TOTAL_HEIGHT, MIN_TOTAL_HEIGHT, N, SALT_LEN, Shape, VERIFYING_KEY_BASE32_LEN, VERIFYING_KEY_LEN, VOLATILE_SIG_LEN, WOTS_LAYER_LEN, WOTS_LEN,
+    WOTS_STEPS, WOTS_VERIFY_SUM, WOTS_W,
 };
 
 /// Canonical BLINCS suite name.
 pub const SUITE_NAME: &str = "BLINCS";
 
-/// Error returned when decoding an invalid 24-byte `SignetId` or 39-char Base32 string.
+/// Error returned when decoding an invalid 24-byte `VerifyingKey` or 39-char Base32 string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidSignetId;
+pub struct InvalidVerifyingKey;
 
-impl fmt::Display for InvalidSignetId {
+impl fmt::Display for InvalidVerifyingKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("invalid BLINCS SignetId (expected 24 bytes or 39-char lowercase Base32)")
+        f.write_str("invalid BLINCS verifying key (expected 24 bytes or 39-char lowercase Base32)")
     }
 }
 
-impl core::error::Error for InvalidSignetId {}
+impl core::error::Error for InvalidVerifyingKey {}
 
 /// Error returned when BLINCS signature verification fails (always fail-closed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +68,7 @@ pub enum VerifyError {
     ContextTooLong,
     /// Signature header (`shape4`, `e_hi`, or byte length) is malformed.
     InvalidHeader,
-    /// Reconstructed verifying-key commitment `H_VK` did not match `SignetId`.
+    /// Reconstructed verifying-key commitment `H_VK` did not match `VerifyingKey`.
     InvalidSignature,
 }
 
@@ -84,31 +86,31 @@ impl core::error::Error for VerifyError {}
 
 /// A 24-byte BLINCS verifying key (`H_VK = BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SignetId([u8; SIGNET_ID_LEN]);
+pub struct VerifyingKey([u8; VERIFYING_KEY_LEN]);
 
-impl SignetId {
-    /// Construct a `SignetId` from its 24 raw commitment bytes.
+impl VerifyingKey {
+    /// Construct a `VerifyingKey` from its 24 raw commitment bytes.
     #[inline]
-    pub const fn from_bytes(bytes: [u8; SIGNET_ID_LEN]) -> Self {
+    pub const fn from_bytes(bytes: [u8; VERIFYING_KEY_LEN]) -> Self {
         Self(bytes)
     }
 
     /// Borrow the 24 raw commitment bytes.
     #[inline]
-    pub const fn as_bytes(&self) -> &[u8; SIGNET_ID_LEN] {
+    pub const fn as_bytes(&self) -> &[u8; VERIFYING_KEY_LEN] {
         &self.0
     }
 
     /// Encode as canonical 39-character lowercase unpadded RFC 4648 Base32 ASCII bytes.
     #[inline]
-    pub fn to_base32_bytes(&self) -> [u8; SIGNET_ID_BASE32_LEN] {
+    pub fn to_base32_bytes(&self) -> [u8; VERIFYING_KEY_BASE32_LEN] {
         coding::encode_base32_24(&self.0)
     }
 
     /// Decode a strict 39-character lowercase unpadded RFC 4648 Base32 string.
     #[inline]
-    pub fn from_base32(s: &str) -> Result<Self, InvalidSignetId> {
-        coding::decode_base32_24(s).map(Self).ok_or(InvalidSignetId)
+    pub fn from_base32(s: &str) -> Result<Self, InvalidVerifyingKey> {
+        coding::decode_base32_24(s).map(Self).ok_or(InvalidVerifyingKey)
     }
 
     /// Verify a BLINCS wire signature over `(ctx, message)` in one pass (zero heap allocation).
@@ -123,7 +125,7 @@ impl SignetId {
 
     /// Begin streaming verification over `(ctx, message)` without buffering `message`.
     /// Validates `ctx.len() <= 255` and the full signature header upfront before hashing any bytes.
-    pub fn verifier<'a>(&self, ctx: &[u8], signature: &'a [u8]) -> Result<Sink<'a>, VerifyError> {
+    pub fn verifier<'a>(&self, ctx: &[u8], signature: &'a [u8]) -> Result<Verifier<'a>, VerifyError> {
         if ctx.len() > MAX_CTX_LEN {
             return Err(VerifyError::ContextTooLong);
         }
@@ -132,19 +134,35 @@ impl SignetId {
         let pub_th = TreeHasher::new(Mode::Keyed(&hdr.p)).on_this_core();
         let k_msg = verify_core::derive_k_msg(&pub_th, &self.0, &hdr.r, hdr.shape, hdr.e_hi);
         let hasher = verify_core::framed_hasher::<0>(&k_msg, ctx, None);
-        Ok(Sink { vk: self.0, hdr, pub_th, hasher, signature })
+        Ok(Verifier { vk: self.0, hdr, pub_th, hasher, signature })
     }
 }
 
-impl fmt::Debug for SignetId {
+impl AsRef<[u8]> for VerifyingKey {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl FromStr for VerifyingKey {
+    type Err = InvalidVerifyingKey;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_base32(s)
+    }
+}
+
+impl fmt::Debug for VerifyingKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let b32 = self.to_base32_bytes();
         let s = core::str::from_utf8(&b32).unwrap_or("<b32>");
-        write!(f, "SignetId({s})")
+        write!(f, "VerifyingKey({s})")
     }
 }
 
-impl fmt::Display for SignetId {
+impl fmt::Display for VerifyingKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let b32 = self.to_base32_bytes();
         let s = core::str::from_utf8(&b32).unwrap_or("<b32>");
@@ -152,16 +170,16 @@ impl fmt::Display for SignetId {
     }
 }
 
-/// Zero-allocation streaming verifier initialized by [`SignetId::verifier`].
-pub struct Sink<'a> {
-    vk: [u8; SIGNET_ID_LEN],
+/// Zero-allocation streaming verifier initialized by [`VerifyingKey::verifier`].
+pub struct Verifier<'a> {
+    vk: [u8; VERIFYING_KEY_LEN],
     hdr: verify_core::ParsedHeader,
     pub_th: TreeHasher,
     hasher: Hasher,
     signature: &'a [u8],
 }
 
-impl<'a> Sink<'a> {
+impl<'a> Verifier<'a> {
     /// Feed the next slice of message bytes into `H_MSG`.
     #[inline]
     pub fn update(&mut self, chunk: &[u8]) {
@@ -177,7 +195,7 @@ impl<'a> Sink<'a> {
 }
 
 #[cfg(feature = "std")]
-impl std::io::Write for Sink<'_> {
+impl std::io::Write for Verifier<'_> {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.update(buf);

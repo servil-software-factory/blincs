@@ -1,13 +1,13 @@
 //! Option 3 message framing (`ctxFrame`), 3-call `Hedged-1-NMAC` (`HPRF`), and 3-call `H_MSG`
 //! for both contiguous slices and two-pass streaming producers.
 
-use crate::ImprintError;
-use crate::params::{MAX_CTX_LEN, SALT_LEN, SIGNET_ID_LEN, SecretKey, ct_eq, derive_k_msg, derive_x, framed_hasher, hash_framed_slice};
+use crate::SignError;
+use crate::params::{MAX_CTX_LEN, SALT_LEN, SecretKey, VERIFYING_KEY_LEN, ct_eq, derive_k_msg, derive_x, framed_hasher, hash_framed_slice};
 
 /// Compute `(R, D_msg, X)` in one slice pass (`has_e_hi = false`, `e_hi = 0`).
 pub(crate) fn prepare_sign_slice(
     sk: &SecretKey,
-    vk: &[u8; SIGNET_ID_LEN],
+    vk: &[u8; VERIFYING_KEY_LEN],
     opt_rand: &[u8; SALT_LEN],
     ctx: &[u8],
     message: &[u8],
@@ -22,14 +22,14 @@ pub(crate) fn prepare_sign_slice(
 }
 
 /// Compute `(R, D_msg, X)` over a streaming 2-pass producer, verifying identical byte count and
-/// identical `D_salt` across pass 1 and pass 2 (fail-closed `ImprintError::StreamChanged`).
+/// identical `D_salt` across pass 1 and pass 2 (fail-closed `SignError::StreamChanged`).
 pub(crate) fn prepare_sign_stream<E>(
     sk: &SecretKey,
-    vk: &[u8; SIGNET_ID_LEN],
+    vk: &[u8; VERIFYING_KEY_LEN],
     opt_rand: &[u8; SALT_LEN],
     ctx: &[u8],
     mut feed: impl FnMut(&mut dyn FnMut(&[u8])) -> Result<(), E>,
-) -> Result<([u8; SALT_LEN], [u8; 32], [u8; 32]), ImprintError<E>> {
+) -> Result<([u8; SALT_LEN], [u8; 32], [u8; 32]), SignError<E>> {
     assert!(ctx.len() <= MAX_CTX_LEN, "BLINCS context exceeds 255 bytes");
     let k_in = sk.derive_k_in(opt_rand);
     let mut h_salt1 = framed_hasher::<8>(&k_in, ctx, None);
@@ -38,7 +38,7 @@ pub(crate) fn prepare_sign_stream<E>(
         len1 = len1.checked_add(chunk.len() as u64).expect("message length overflow");
         h_salt1.update(chunk);
     })
-    .map_err(ImprintError::Producer)?;
+    .map_err(SignError::Producer)?;
     let d_salt1 = *h_salt1.finalize().as_bytes();
     let r = sk.finalize_salt(&d_salt1, opt_rand);
 
@@ -52,10 +52,10 @@ pub(crate) fn prepare_sign_stream<E>(
         h_salt2.update(chunk);
         h_msg.update(chunk);
     })
-    .map_err(ImprintError::Producer)?;
+    .map_err(SignError::Producer)?;
     let d_salt2 = *h_salt2.finalize().as_bytes();
     if len1 != len2 || !ct_eq(&d_salt1, &d_salt2) {
-        return Err(ImprintError::StreamChanged);
+        return Err(SignError::StreamChanged);
     }
     let d_msg = *h_msg.finalize().as_bytes();
     let x = derive_x(&pub_oc, &d_msg, &r);

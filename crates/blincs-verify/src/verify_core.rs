@@ -6,7 +6,7 @@
 
 use crate::coding::{parse_selector, wots_mt_buckets};
 use crate::shape::{
-    BASE_HEADER_LEN, FORS_A, FORS_K, KEY_LEN, N, SALT_LEN, SIGNET_ID_LEN, Shape, T_H_MSG_X, T_K_MSG, VK_DOMAIN_PREFIX, WOTS_LAYER_LEN, WOTS_LEN, t_fors,
+    BASE_HEADER_LEN, FORS_A, FORS_K, KEY_LEN, N, SALT_LEN, Shape, T_H_MSG_X, T_K_MSG, VERIFYING_KEY_LEN, VK_DOMAIN_PREFIX, WOTS_LAYER_LEN, WOTS_LEN, t_fors,
     t_fors_fold, t_fors_leaf, t_ht_node, t_wots_chain, t_wots_fold,
 };
 use blake3_servil_core::throughput::TreeHasher;
@@ -57,12 +57,12 @@ pub fn build_vk_block(p: &[u8; KEY_LEN], root: &[u8; N], shape4: [u8; 4]) -> [u8
 /// Compute the 24-byte unkeyed verifying-key commitment
 /// `VK = BLAKE3("BLINCS-VK-v1" || P[32] || root[16] || shape4[4])[0..24]`.
 #[inline]
-pub fn compute_vk(p: &[u8; KEY_LEN], root: &[u8; N], shape4: [u8; 4]) -> [u8; SIGNET_ID_LEN] {
+pub fn compute_vk(p: &[u8; KEY_LEN], root: &[u8; N], shape4: [u8; 4]) -> [u8; VERIFYING_KEY_LEN] {
     ensure_init();
     let blk = build_vk_block(p, root, shape4);
     let digest = convenience::hash(&blk);
-    let mut vk = [0u8; SIGNET_ID_LEN];
-    vk.copy_from_slice(&digest.as_bytes()[..SIGNET_ID_LEN]);
+    let mut vk = [0u8; VERIFYING_KEY_LEN];
+    vk.copy_from_slice(&digest.as_bytes()[..VERIFYING_KEY_LEN]);
     vk
 }
 
@@ -118,7 +118,7 @@ pub fn parse_and_validate_header(sig: &[u8]) -> Option<ParsedHeader> {
 
 /// Compute `K_MSG = thash(P, R[0..28] || VK[0..24] || shape4 || u32le(e_hi), t_kdf(0xC, 0), 32)` (60 B).
 #[inline]
-pub fn derive_k_msg(pub_th: &TreeHasher, vk: &[u8; SIGNET_ID_LEN], r: &[u8; SALT_LEN], shape: Shape, e_hi: u32) -> [u8; KEY_LEN] {
+pub fn derive_k_msg(pub_th: &TreeHasher, vk: &[u8; VERIFYING_KEY_LEN], r: &[u8; SALT_LEN], shape: Shape, e_hi: u32) -> [u8; KEY_LEN] {
     let mut msg60 = [0u8; 60];
     msg60[0..28].copy_from_slice(&r[0..28]);
     msg60[28..52].copy_from_slice(vk);
@@ -507,7 +507,7 @@ pub fn reconstruct_root_from_x(pub_th: &TreeHasher, hdr: &ParsedHeader, x: &[u8;
 
 /// Reconstruct the candidate top-layer Merkle root from a parsed header and `(vk, ctx, msg, sig)`.
 #[inline]
-pub fn reconstruct_root_parsed(vk: &[u8; SIGNET_ID_LEN], hdr: &ParsedHeader, ctx: &[u8], msg: &[u8], sig: &[u8]) -> [u8; N] {
+pub fn reconstruct_root_parsed(vk: &[u8; VERIFYING_KEY_LEN], hdr: &ParsedHeader, ctx: &[u8], msg: &[u8], sig: &[u8]) -> [u8; N] {
     let pub_th = TreeHasher::new(Mode::Keyed(&hdr.p)).on_this_core();
     let k_msg = derive_k_msg(&pub_th, vk, &hdr.r, hdr.shape, hdr.e_hi);
     let d_msg = hash_framed_slice::<0>(&k_msg, ctx, msg);
@@ -522,7 +522,7 @@ pub fn reconstruct_root_parsed(vk: &[u8; SIGNET_ID_LEN], hdr: &ParsedHeader, ctx
 /// this function checks signature reconstruction and verifying-key commitment from `x` rather than
 /// re-hashing the raw message.
 #[inline]
-pub fn verify_core_from_x(pub_th: &TreeHasher, vk: &[u8; SIGNET_ID_LEN], hdr: &ParsedHeader, x: &[u8; 32], sig: &[u8]) -> bool {
+pub fn verify_core_from_x(pub_th: &TreeHasher, vk: &[u8; VERIFYING_KEY_LEN], hdr: &ParsedHeader, x: &[u8; 32], sig: &[u8]) -> bool {
     let root = reconstruct_root_from_x(pub_th, hdr, x, sig);
     let candidate_vk = compute_vk(&hdr.p, &root, hdr.shape.to_bytes());
     ct_eq(&candidate_vk, vk)
@@ -530,7 +530,7 @@ pub fn verify_core_from_x(pub_th: &TreeHasher, vk: &[u8; SIGNET_ID_LEN], hdr: &P
 
 /// Verify a single parsed signature against `(vk, ctx, msg)` on the stack (`0 B` heap).
 #[inline]
-pub fn verify_parsed(vk: &[u8; SIGNET_ID_LEN], hdr: &ParsedHeader, ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+pub fn verify_parsed(vk: &[u8; VERIFYING_KEY_LEN], hdr: &ParsedHeader, ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let pub_th = TreeHasher::new(Mode::Keyed(&hdr.p)).on_this_core();
     let k_msg = derive_k_msg(&pub_th, vk, &hdr.r, hdr.shape, hdr.e_hi);
     let d_msg = hash_framed_slice::<0>(&k_msg, ctx, msg);

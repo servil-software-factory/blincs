@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Forbidden persistence-side WAL identifiers (strict Volatile-only boundary).
 FORBIDDEN_PERSISTENCE = (
     "PersistentSignet",
+    "PersistentSigningKey",
     "slots.yolo.wal",
     "db_degraded",
     "MAX_TRIES",

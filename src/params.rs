@@ -14,20 +14,20 @@ pub(crate) use blincs_verify::__internal::{
 #[cfg(feature = "std")]
 pub(crate) use blincs_verify::__internal::{t_wots_fold, walk_ht_path};
 pub(crate) use blincs_verify::{
-    BASE_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, KEY_LEN, MAX_CTX_LEN, N, SALT_LEN, SIGNET_ID_LEN, Shape, VOLATILE_SIG_LEN, WOTS_LAYER_LEN,
+    BASE_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, KEY_LEN, MAX_CTX_LEN, N, SALT_LEN, Shape, VERIFYING_KEY_LEN, VOLATILE_SIG_LEN, WOTS_LAYER_LEN,
     WOTS_LEN, WOTS_STEPS,
 };
 
 /// Byte length of a BLINCS Option 3 master secret seed (`32` bytes).
 pub const SEED_LEN: usize = 32;
 
-/// Maximum per-layer hypertree height accepted by the host volatile-RAM `Signet`
+/// Maximum per-layer hypertree height accepted by the host volatile-RAM signing key
 /// (`h_l <= 20`, capping the volatile `TopCache` at `2 * 2^20 * 16 = 32 MiB` and avoiding shift
 /// overflow on 32-bit targets). Note: [`blincs_verify`] continues to verify all wire-valid
 /// Option 3 + Design X shapes (`1 <= h_l <= 40`, `8 <= H <= 46`).
 pub const MAX_HOST_LAYER_HEIGHT: u8 = 20;
 
-/// Error returned when constructing a Volatile host `Signet` with an unsupported shape.
+/// Error returned when constructing a Volatile host signing key with an unsupported shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvalidHostShape {
     /// Non-Volatile shape (`has_e_hi == true`) rejected by the strictly Volatile signer.
@@ -44,9 +44,9 @@ pub enum InvalidHostShape {
 impl core::fmt::Display for InvalidHostShape {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
-            Self::RequiresVolatile => f.write_str("Volatile Signet requires has_e_hi == false"),
+            Self::RequiresVolatile => f.write_str("Volatile SigningKey requires has_e_hi == false"),
             Self::LayerHeightExceedsHostLimit { layer, height } => {
-                write!(f, "host Signet layer {layer} height {height} exceeds MAX_HOST_LAYER_HEIGHT ({MAX_HOST_LAYER_HEIGHT})")
+                write!(f, "host SigningKey layer {layer} height {height} exceeds MAX_HOST_LAYER_HEIGHT ({MAX_HOST_LAYER_HEIGHT})")
             }
         }
     }
@@ -95,13 +95,13 @@ pub(crate) const VOL_H1: usize = Shape::VOLATILE_10_10_14.height(1) as usize;
 pub(crate) const VOL_H2: usize = Shape::VOLATILE_10_10_14.height(2) as usize;
 pub(crate) const VOL_L2_LEAVES: usize = 1 << VOL_H2;
 
-/// Embedded `CompactSignet` L2 upper binary-heap cache (`h = 7..=14`, 1-based slots `1..256`, `4 KiB`).
+/// Embedded `CompactSigningKey` L2 upper binary-heap cache (`h = 7..=14`, 1-based slots `1..256`, `4 KiB`).
 pub(crate) const COMPACT_CACHE_MIN_H: usize = 7;
 pub(crate) const COMPACT_CACHE_SUB_LEAVES: usize = 1 << COMPACT_CACHE_MIN_H;
-/// Number of 16-byte slots in [`crate::CompactSignet`]'s indexed top-layer (`h = 7..=14`) Merkle cache.
-pub const TOP_CACHE_SLOTS: usize = 1 << (VOL_H2 - COMPACT_CACHE_MIN_H + 1);
-/// Byte length of [`crate::CompactSignet`]'s indexed top-layer Merkle cache (`4,096` B).
-pub const TOP_CACHE_LEN: usize = TOP_CACHE_SLOTS * N;
+/// Number of 16-byte slots in [`crate::CompactSigningKey`]'s indexed top-layer (`h = 7..=14`) Merkle cache.
+pub const COMPACT_CACHE_SLOTS: usize = 1 << (VOL_H2 - COMPACT_CACHE_MIN_H + 1);
+/// Byte length of [`crate::CompactSigningKey`]'s indexed top-layer Merkle cache (`4,096` B).
+pub const COMPACT_CACHE_LEN: usize = COMPACT_CACHE_SLOTS * N;
 
 /// Map a layer node `(h, u)` (`h in 0..=hl`, `u < 2^(hl - h)`) to its canonical 1-based binary-heap
 /// slot `2^(hl - h) + u` (`1` = root at `h = hl, u = 0`).
