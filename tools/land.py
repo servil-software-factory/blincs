@@ -84,7 +84,7 @@ def main():
 
     run("BLAKE3 official test vectors (Python)", [sys.executable, "reference/blake3.py"])
     check_kat_digests()
-    run("BLINCS (SLINCS-128[BLAKE3]) canonical KAT + 87 negative cases (Python)", [sys.executable, "reference/blincs.py", "--verify-kat", "test_vectors/blincs_opt3_designx_kat.json"])
+    run("BLINCS Option 3 + Design X canonical KAT + 12 negative cases (Python)", [sys.executable, "reference/blincs.py", "--verify-kat", "test_vectors/blincs_opt3_designx_kat.json"])
     run("Static domain separation & SecretKey boundary", [sys.executable, "tools/domain_sep.py"])
 
     if not args.skip_rust:

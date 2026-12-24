@@ -98,7 +98,7 @@ impl<E: Error + 'static> Error for ImprintError<E> {
 /// Note: checks signature reconstruction and `H_VK` commitment from pre-derived `x` rather than
 /// re-hashing the raw message stream.
 pub(crate) fn check_signed_slice(sk: &SecretKey, vk: &[u8; VK_LEN], x: &[u8; 32], sig: &[u8]) -> bool {
-    let Some(hdr) = parse_and_validate_header(&[], sig) else {
+    let Some(hdr) = parse_and_validate_header(sig) else {
         return false;
     };
     let pub_oc = sk.pub_engine(Dispatch::OnCore);
@@ -120,7 +120,7 @@ pub struct Imprint(Box<[u8]>);
 impl Imprint {
     /// Construct an `Imprint` from raw wire bytes (validating its Option 3 header and exact length).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, VerifyError> {
-        parse_and_validate_header(&[], bytes).ok_or(VerifyError::InvalidHeader)?;
+        parse_and_validate_header(bytes).ok_or(VerifyError::InvalidHeader)?;
         Ok(Self(bytes.to_vec().into_boxed_slice()))
     }
 
@@ -174,7 +174,7 @@ impl Signet {
     /// (`has_e_hi == false` and every layer height `h_l <= MAX_HOST_LAYER_HEIGHT`).
     pub fn try_generate_with_shape(randomness: &Randomness, shape: Shape) -> Result<Self, InvalidHostShape> {
         params::validate_host_shape(shape)?;
-        let seed = randomness.draw_for_keygen_32();
+        let seed = randomness.draw_for_keygen();
         Self::try_from_seed_with_shape(&seed, shape)
     }
 

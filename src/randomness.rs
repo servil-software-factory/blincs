@@ -384,72 +384,40 @@ impl Randomness {
         Ok(Self { state: Mutex::new(RatchetState { run_key, keygen_key, count: 0 }) })
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn from_keys_at(run_key: [u8; 32], keygen_key: [u8; 32], start: u64) -> Self {
-        Self { state: Mutex::new(RatchetState { run_key, keygen_key, count: start }) }
-    }
-
-    /// Fast-key-erasure BLAKE3 keyed XOF ratchet: mixes `os_bytes || counter` under `key`,
-    /// overwrites `key` with the first 32 output bytes, and writes the remaining bytes into `out`.
-    fn ratchet_into(&self, use_keygen_key: bool, os_bytes: &[u8], out: &mut [u8]) {
+    /// Fast-key-erasure BLAKE3 keyed XOF ratchet: mixes 32 fresh OS bytes and the monotonic
+    /// counter under the selected key, overwrites that key with the first 32 output bytes,
+    /// and returns the remaining 32 bytes.
+    fn ratchet_32(&self, use_keygen_key: bool, os_bytes: [u8; 32]) -> [u8; 32] {
         ensure_init();
-        assert!(os_bytes.len() <= 64 && out.len() <= 64);
         let mut st = self.state.lock().expect("randomness state poisoned");
         let counter = st.count;
         st.count = st.count.checked_add(1).expect("randomness draw counter exhausted");
 
-        let mut input = [0u8; 72];
-        let n_os = os_bytes.len();
-        input[..n_os].copy_from_slice(os_bytes);
-        input[n_os..n_os + 8].copy_from_slice(&counter.to_le_bytes());
+        let mut input = [0u8; 40];
+        input[..32].copy_from_slice(&os_bytes);
+        input[32..40].copy_from_slice(&counter.to_le_bytes());
 
         let key = if use_keygen_key { &mut st.keygen_key } else { &mut st.run_key };
-        let mut xof_buf = [0u8; 96];
-        let total = 32 + out.len();
-        convenience::hash_xof(Mode::Keyed(key), &input[..n_os + 8]).fill(&mut xof_buf[..total]);
+        let mut xof_buf = [0u8; 64];
+        convenience::hash_xof(Mode::Keyed(key), &input).fill(&mut xof_buf);
         key.copy_from_slice(&xof_buf[..32]);
-        out.copy_from_slice(&xof_buf[32..total]);
-    }
-
-    pub(crate) fn draw_with_os(&self, os_result: io::Result<[u8; 32]>) -> [u8; 32] {
-        let os_bytes = os_result.expect("BLINCS: OS cryptographic randomness failed");
         let mut out = [0u8; 32];
-        self.ratchet_into(false, &os_bytes, &mut out);
+        out.copy_from_slice(&xof_buf[32..64]);
         out
     }
 
-    /// Draw a fresh 32-byte per-imprint `opt_rand` by mixing fresh OS cryptographic randomness
+    /// Draw a fresh 32-byte per-signature `opt_rand` by mixing fresh OS cryptographic randomness
     /// into the fast-key-erasure ratcheting `run_key`. Panics fail-closed if the OS RNG fails.
     pub(crate) fn draw(&self) -> [u8; 32] {
-        self.draw_with_os(read_os_randomness())
+        let os_bytes = read_os_randomness().expect("BLINCS: OS cryptographic randomness failed");
+        self.ratchet_32(false, os_bytes)
     }
 
-    pub(crate) fn draw_for_keygen_64_with_os(&self, os_a: [u8; 32], os_b: [u8; 32]) -> [u8; 64] {
-        let mut os = [0u8; 64];
-        os[..32].copy_from_slice(&os_a);
-        os[32..64].copy_from_slice(&os_b);
-        let mut out = [0u8; 64];
-        self.ratchet_into(true, &os, &mut out);
-        out
-    }
-
-    /// Draw 64 fresh key-generation entropy bytes (ratcheting `keygen_key` with 64 fresh OS
-    /// bytes); callers such as [`Self::draw_for_keygen_32`] take the 32-byte Option 3 `master_seed`
-    /// prefix. Panics fail-closed if the OS RNG fails.
-    pub(crate) fn draw_for_keygen_64(&self) -> [u8; 64] {
-        let os_a = read_os_randomness().expect("BLINCS: OS cryptographic randomness failed");
-        let os_b = read_os_randomness().expect("BLINCS: OS cryptographic randomness failed");
-        self.draw_for_keygen_64_with_os(os_a, os_b)
-    }
-
-    /// Draw a 32-byte Option 3 `master_seed` for [`crate::Signet::generate`], mixing fresh OS
-    /// entropy into the ratcheting `keygen_key` (fail-closed if OS RNG fails).
-    pub(crate) fn draw_for_keygen_32(&self) -> [u8; 32] {
-        let full = self.draw_for_keygen_64();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&full[..32]);
-        out
+    /// Draw a 32-byte Option 3 `master_seed` for key generation, mixing fresh OS entropy into the
+    /// fast-key-erasure ratcheting `keygen_key` (panics fail-closed if OS RNG fails).
+    pub(crate) fn draw_for_keygen(&self) -> [u8; 32] {
+        let os_bytes = read_os_randomness().expect("BLINCS: OS cryptographic randomness failed");
+        self.ratchet_32(true, os_bytes)
     }
 
     /// Mix a 32-byte message-derived digest (e.g., `D_msg` from a signing call) into both
@@ -469,17 +437,5 @@ impl Randomness {
 
         st.run_key = *convenience::hash_with(Mode::Keyed(&st.run_key), &input).as_bytes();
         st.keygen_key = *convenience::hash_with(Mode::Keyed(&st.keygen_key), &input).as_bytes();
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn run_key_snapshot(&self) -> [u8; 32] {
-        self.state.lock().unwrap().run_key
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn keygen_key_snapshot(&self) -> [u8; 32] {
-        self.state.lock().unwrap().keygen_key
     }
 }

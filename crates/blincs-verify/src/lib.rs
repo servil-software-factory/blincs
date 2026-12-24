@@ -116,10 +116,10 @@ impl SignetId {
         if ctx.len() > MAX_CTX_LEN {
             return Err(VerifyError::ContextTooLong);
         }
-        let hdr = verify_core::parse_and_validate_header(ctx, signature).ok_or(VerifyError::InvalidHeader)?;
+        let hdr = verify_core::parse_and_validate_header(signature).ok_or(VerifyError::InvalidHeader)?;
         verify_core::ensure_init();
         let pub_th = TreeHasher::new(Mode::Keyed(&hdr.p)).on_this_core();
-        let k_msg = verify_core::derive_k_msg(&pub_th, &self.0, &hdr);
+        let k_msg = verify_core::derive_k_msg(&pub_th, &self.0, &hdr.r, hdr.shape, hdr.e_hi);
         let d_msg = verify_core::hash_d_msg_slice(&k_msg, ctx, message);
         let x = verify_core::derive_x(&pub_th, &d_msg, &hdr.r);
         if verify_core::verify_core_from_x(&pub_th, &self.0, &hdr, &x, signature) { Ok(()) } else { Err(VerifyError::InvalidSignature) }
@@ -131,10 +131,10 @@ impl SignetId {
         if ctx.len() > MAX_CTX_LEN {
             return Err(VerifyError::ContextTooLong);
         }
-        let hdr = verify_core::parse_and_validate_header(ctx, signature).ok_or(VerifyError::InvalidHeader)?;
+        let hdr = verify_core::parse_and_validate_header(signature).ok_or(VerifyError::InvalidHeader)?;
         verify_core::ensure_init();
         let pub_th = TreeHasher::new(Mode::Keyed(&hdr.p)).on_this_core();
-        let k_msg = verify_core::derive_k_msg(&pub_th, &self.0, &hdr);
+        let k_msg = verify_core::derive_k_msg(&pub_th, &self.0, &hdr.r, hdr.shape, hdr.e_hi);
         let mut hasher = Hasher::new(Mode::Keyed(&k_msg), None);
         hasher.update(&[0x00, ctx.len() as u8]);
         hasher.update(ctx);
@@ -199,13 +199,12 @@ impl std::io::Write for Sink<'_> {
 /// Internal protocol building blocks shared exclusively with the companion `blincs` signer crate.
 #[doc(hidden)]
 pub mod __internal {
-    pub use crate::coding::{parse_selector, wots_mt_buckets, wots_mt_unrank};
+    pub use crate::coding::{parse_selector, wots_mt_unrank};
     pub use crate::shape::{
-        M40, T_H_MSG_X, T_H_SALT_IN, T_H_SALT_OUT, T_K_MSG, T_PK_SEED, T_SK_PRF, T_SK_TREE, VK_DOMAIN_PREFIX, hi6, t_fors, t_fors_fold, t_fors_leaf,
-        t_fors_node, t_fors_prf, t_ht_node, t_kdf, t_wots_chain, t_wots_fold, t_wots_prf,
+        T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_fold, t_wots_prf,
     };
     pub use crate::verify_core::{
-        ParsedHeader, build_vk_block, compress_at_16, compute_vk, ct_eq_16, ct_eq_24, ct_eq_32, derive_k_msg, derive_x, ensure_init, fold11, hash_d_msg_slice,
-        parse_and_validate_header, quadfold64, reconstruct_root_from_x, verify_core_from_x,
+        compute_vk, ct_eq_16, ct_eq_24, ct_eq_32, derive_k_msg, derive_x, ensure_init, fold11, hash_d_msg_slice, parse_and_validate_header, quadfold64,
+        verify_core_from_x,
     };
 }

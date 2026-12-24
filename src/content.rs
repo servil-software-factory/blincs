@@ -6,7 +6,6 @@ use crate::engine::Dispatch;
 use crate::params::{MAX_CTX_LEN, SALT_LEN, SIGNET_ID_LEN, SecretKey, ct_eq_32, derive_k_msg, derive_x, hash_d_msg_slice};
 use blake3_servil_core::Mode;
 use blake3_servil_core::convenience::Hasher;
-use blincs_verify::__internal::ParsedHeader;
 
 /// Compute `(R, D_msg, X)` in one slice pass (`has_e_hi = false`, `e_hi = 0`).
 pub(crate) fn prepare_sign_slice(
@@ -19,8 +18,7 @@ pub(crate) fn prepare_sign_slice(
     assert!(ctx.len() <= MAX_CTX_LEN, "BLINCS context exceeds 255 bytes");
     let r = sk.derive_salt_slice(opt_rand, ctx, message);
     let pub_oc = sk.pub_engine(Dispatch::OnCore);
-    let hdr = ParsedHeader { shape: sk.shape(), e_hi: 0, hdr_len: sk.shape().header_len(), p: *sk.public_seed(), r };
-    let k_msg = derive_k_msg(pub_oc.hasher(), vk, &hdr);
+    let k_msg = derive_k_msg(pub_oc.hasher(), vk, &r, sk.shape(), 0);
     let d_msg = hash_d_msg_slice(&k_msg, ctx, message);
     let x = derive_x(pub_oc.hasher(), &d_msg, &r);
     (r, d_msg, x)
@@ -51,8 +49,7 @@ pub(crate) fn prepare_sign_stream<E>(
     let r = sk.finalize_salt(&d_salt1, opt_rand);
 
     let pub_oc = sk.pub_engine(Dispatch::OnCore);
-    let hdr = ParsedHeader { shape: sk.shape(), e_hi: 0, hdr_len: sk.shape().header_len(), p: *sk.public_seed(), r };
-    let k_msg = derive_k_msg(pub_oc.hasher(), vk, &hdr);
+    let k_msg = derive_k_msg(pub_oc.hasher(), vk, &r, sk.shape(), 0);
     let mut h_salt2 = Hasher::new(Mode::Keyed(&k_in), Some(len1 + 10 + ctx.len() as u64));
     h_salt2.update(&[0u8; 8]);
     h_salt2.update(&[0x00, ctx.len() as u8]);

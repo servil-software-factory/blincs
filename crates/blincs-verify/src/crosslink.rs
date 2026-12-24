@@ -108,7 +108,7 @@ fn eval_micro_batch(batch: &[Candidate<'_>], ctx: &[u8], msg: &[u8], results: &m
     let mut vk_digests = [[0u8; 32]; 16];
     for (i, cand) in batch.iter().enumerate() {
         let pub_th = TreeHasher::new(Mode::Keyed(&cand.hdr.p)).on_this_core();
-        let k_msg = derive_k_msg(&pub_th, &cand.vk, &cand.hdr);
+        let k_msg = derive_k_msg(&pub_th, &cand.vk, &cand.hdr.r, cand.hdr.shape, cand.hdr.e_hi);
         let d_msg = hash_d_msg_slice(&k_msg, ctx, msg);
         let x = derive_x(&pub_th, &d_msg, &cand.hdr.r);
         let root = reconstruct_root_from_x(&pub_th, &cand.hdr, &x, cand.sig);
@@ -196,7 +196,7 @@ pub fn verify_quorum(validators: &[ValidatorKey], submissions: &[ValidatorSig<'_
             rejected_prescreen += 1;
             continue;
         }
-        let Some(hdr) = parse_and_validate_header(ctx, sub.sig) else {
+        let Some(hdr) = parse_and_validate_header(sub.sig) else {
             rejected_prescreen += 1;
             continue;
         };
@@ -317,7 +317,7 @@ pub fn verify_quorum_no_alloc(
             continue;
         }
         seen[sub.validator_index] = true;
-        if validators[sub.validator_index].weight == 0 || parse_and_validate_header(ctx, sub.sig).is_none() {
+        if validators[sub.validator_index].weight == 0 || parse_and_validate_header(sub.sig).is_none() {
             rejected_prescreen += 1;
             continue;
         }
@@ -352,7 +352,7 @@ pub fn verify_quorum_no_alloc(
         if v.weight == 0 {
             continue;
         }
-        let Some(hdr) = parse_and_validate_header(ctx, sub.sig) else {
+        let Some(hdr) = parse_and_validate_header(sub.sig) else {
             continue;
         };
         processed += 1;
@@ -417,12 +417,12 @@ pub fn verify_batch(items: &[(SignetId, &[u8])], ctx: &[u8], msg: &[u8]) -> bool
         let mut cands_arr = [Candidate {
             weight: 1,
             vk: [0u8; SIGNET_ID_LEN],
-            hdr: ParsedHeader { shape: crate::Shape::VOLATILE_10_10_14, e_hi: 0, hdr_len: 68, p: [0u8; 32], r: [0u8; 32] },
+            hdr: ParsedHeader { shape: crate::Shape::VOLATILE_10_10_14, e_hi: 0, p: [0u8; 32], r: [0u8; 32] },
             sig: &[],
         }; 16];
         for i in 0..take {
             let (id, sig) = items[idx + i];
-            let Some(hdr) = parse_and_validate_header(ctx, sig) else {
+            let Some(hdr) = parse_and_validate_header(sig) else {
                 return false;
             };
             cands_arr[i] = Candidate { weight: 1, vk: *id.as_bytes(), hdr, sig };

@@ -10,7 +10,8 @@ exclude = ["/tests"]
 
 [features]
 default = []
-# Optional `std::io::Write` implementation for `Sink`. The crate remains `#![no_std]`,
+# Optional `std` support: enables `std::io::Write` for the streaming verifier and
+# `verify_quorum` sorting/dedup scratch. The crate remains `#![no_std]`,
 # `#![forbid(unsafe_code)]`, zero-alloc, and `0 B` lookup-table ROM by default.
 std = []
 
