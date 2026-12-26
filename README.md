@@ -1,3 +1,6 @@
+> **WARNING — DEPRECATED: stand by for new revision.**
+> This branch implements a superseded revision of BLINCS (Option 3 + Design X) and is being replaced by the new revision. Do not deploy or build against this revision.
+
 # BLINCS (`blincs` & `blincs-verify`)
 
 This repository implements **BLINCS** (**Option 3 + Design X**, strictly Volatile-side signing with a unified `#![no_std]` verifier) in Rust. **SLINCS** is a framework for stateless post-quantum signatures, and **BLINCS** instantiates it with unmodified keyed BLAKE3 (`24`-byte verifying keys / 39-character lowercase RFC 4648 Base32, `5,972`-byte canonical Volatile `[10, 10, 14]` signatures, `515` short-message Verify compressions, and a `10^9`-signature per-key signing budget). For the design rationale, normative specification, formal proofs, and benchmarks, see the [BLINCS portal](https://servil-software-factory.github.io/blincs-paper/).
