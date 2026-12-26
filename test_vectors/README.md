@@ -1,3 +1,6 @@
+> **WARNING — DEPRECATED: stand by for new revision.**
+> These test vectors cover a superseded revision of BLINCS (Option 3 + Design X) and are being replaced by the new revision.
+
 # Canonical BLINCS Option 3 + Design X Test Vectors
 
 Canonical byte-for-byte test vectors for **BLINCS** (**Option 3 + Design X**: `32 B` master seed, `24 B` hashed verifying key `H_VK = BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]` with 39-character lowercase RFC 4648 Base32, self-describing `shape4` header across `8 <= H <= 46`, unified binary `FORS` `F2(11 x 2^12)` + 4-call `Fold11`, zero-table `WOTS-MT` `w = 5, L = 64, S = 89` + `QuadFold64`, and `5,972`-byte canonical Volatile `[10, 10, 14]` wire layout).

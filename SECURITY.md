@@ -1,3 +1,6 @@
+> **WARNING — DEPRECATED: stand by for new revision.**
+> This document describes a superseded revision of BLINCS and is being replaced by the new revision.
+
 # Security
 
 ## Reporting a vulnerability

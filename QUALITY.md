@@ -1,3 +1,6 @@
+> **WARNING — DEPRECATED: stand by for new revision.**
+> This document describes a superseded revision of BLINCS and is being replaced by the new revision.
+
 # How `blincs` Verifies Its Implementation
 
 `blincs` implements **BLINCS** (**Option 3 + Design X**, strictly Volatile-side signing; [normative specification](https://servil-software-factory.github.io/blincs-paper/BLINCS_SPEC.pdf)) with **zero third-party runtime dependencies** (`blake3-servil-core` only, strictly single-threaded with zero background worker threads), paired with standalone `#![no_std]` zero-alloc, zero-table verifier crate `crates/blincs-verify` (`#![forbid(unsafe_code)]`, depending exclusively on `blake3-servil-core` across `x86_64`, `aarch64`, `riscv64`, and Arm Cortex-M33/M55 `thumbv8m.main-none-eabi{,hf}`). Verification is fail-closed (`Result<(), VerifyError>`), and when an internal self-check detects a broken invariant, signing wipes output buffers and panics rather than returning a silently broken signature.
