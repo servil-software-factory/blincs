@@ -349,6 +349,11 @@ struct RatchetState {
 ///     Bernstein, Chang, Cheng, Chou, Heninger, Lange & van Someren (2013), *"Factoring RSA Keys
 ///     from Certified Smart Cards: Coppersmith in the Wild"* — independent empirical evidence of
 ///     repeated and weak deployed hardware/OS RNGs.
+///   - The NIST SP 800-90 `Dual_EC_DRBG` backdoor (Shumow & Ferguson, CRYPTO 2007 rump session;
+///     Checkoway et al., USENIX Security 2014, *"On the Practical Exploitability of Dual EC in TLS
+///     Implementations"*), which shipped as the default PRNG in RSA BSAFE for nearly a decade, was
+///     included in Windows CNG, and was exploited via altered parameters in Juniper ScreenOS VPN
+///     gateways (2015).
 ///   - Production single-source RNG catastrophes including the Debian OpenSSL PRNG bug
 ///     (`CVE-2008-0166`) and Android `SecureRandom` ECDSA nonce reuse (2013).
 ///
