@@ -247,7 +247,7 @@ impl CompactSigningKey {
             let sub_root = self.sign_subtree_compact::<COMPACT_CACHE_MIN_H>(&pub_oc, 2, 0, VOL_H2 as u8, sub_idx, local_target, &l1_root, wots2, auth2);
             let cached_sub = self.cache[heap_slot(VOL_H2, COMPACT_CACHE_MIN_H, sub_idx)];
             if !ct_eq(&sub_root, &cached_sub) {
-                fail_stop("BLINCS CompactSigningKey pruned-subtree cache mismatch");
+                fail_stop();
             }
             let mut idx_up = sub_idx;
             for h in COMPACT_CACHE_MIN_H..VOL_H2 {
@@ -343,7 +343,6 @@ mod tests {
             use std::os::unix::process::ExitStatusExt;
             assert_eq!(output.status.signal(), Some(6), "expected SIGABRT (6), got {:?}", output.status);
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("BLINCS CompactSigningKey pruned-subtree cache mismatch"), "unexpected child stderr: {stderr}");
+        assert!(output.stderr.is_empty(), "crash-only fail-stop must perform zero stderr I/O, got: {:?}", String::from_utf8_lossy(&output.stderr));
     }
 }

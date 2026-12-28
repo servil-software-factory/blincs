@@ -56,7 +56,7 @@ CONTROLS = [
         "Detected runtime cache/VerifyCore faults abort instead of unwinding",
         "src/params.rs",
         "        std::process::abort()",
-        "        panic!(\"{msg}\")",
+        "        panic!(\"BLINCS fatal integrity fault\")",
         ["--lib", "compact::tests::compact_cache_fault_aborts_without_unwinding"],
     ),
 ]

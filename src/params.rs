@@ -22,25 +22,20 @@ pub const SEED_LEN: usize = 32;
 /// Crash-only fail-stop termination for detected runtime faults (corrupted cache, failed
 /// pre-release `VerifyCore`, or `glitch-hardening` mismatch).
 ///
-/// Under `std`, writes a diagnostic line to stderr and terminates immediately via
-/// `std::process::abort()` so corrupted state can never be unwound or continued via
-/// `catch_unwind`. Under `#![no_std]`, panics so bare-metal `panic = "abort"` builds trap
-/// immediately.
+/// Performs zero I/O, spawns no threads, and touches no timers: under `std`, terminates
+/// immediately via `std::process::abort()` so corrupted state can never be unwound or
+/// continued via `catch_unwind`; under `#![no_std]`, panics so bare-metal `panic = "abort"`
+/// builds trap immediately.
 #[cold]
 #[inline(never)]
-pub(crate) fn fail_stop(msg: &str) -> ! {
+pub(crate) fn fail_stop() -> ! {
     #[cfg(feature = "std")]
     {
-        use std::io::Write;
-        let mut stderr = std::io::stderr();
-        let _ = stderr.write_all(msg.as_bytes());
-        let _ = stderr.write_all(b"\n");
-        let _ = stderr.flush();
         std::process::abort()
     }
     #[cfg(not(feature = "std"))]
     {
-        panic!("{msg}")
+        panic!("BLINCS fatal integrity fault")
     }
 }
 

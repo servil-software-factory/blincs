@@ -109,12 +109,12 @@ pub(crate) fn assemble_and_verify_sig(
         let mut second = [0u8; VOLATILE_SIG_LEN];
         write_once(&mut second);
         if !ct_eq_slice(out, &second) {
-            fail_stop("BLINCS glitch-hardening double-sign mismatch");
+            fail_stop();
         }
     }
     let ok = parse_and_validate_header(out).is_some_and(|hdr| verify_core_from_x(&sk.pub_on_core(), vk, &hdr, x, out));
     if !ok {
-        fail_stop("BLINCS pre-release VerifyCore check failed");
+        fail_stop();
     }
 }
 
