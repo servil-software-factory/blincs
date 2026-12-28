@@ -350,10 +350,14 @@ struct RatchetState {
 ///     from Certified Smart Cards: Coppersmith in the Wild"* — independent empirical evidence of
 ///     repeated and weak deployed hardware/OS RNGs.
 ///   - The NIST SP 800-90 `Dual_EC_DRBG` backdoor (Shumow & Ferguson, CRYPTO 2007 rump session;
-///     Checkoway et al., USENIX Security 2014, *"On the Practical Exploitability of Dual EC in TLS
-///     Implementations"*), which shipped as the default PRNG in RSA BSAFE for nearly a decade, was
-///     included in Windows CNG, and was exploited via altered parameters in Juniper ScreenOS VPN
-///     gateways (2015).
+///     Checkoway, Fredrikson, Niederhagen, Everspaugh, Green, Lange, Ristenpart, Bernstein,
+///     Maskiewicz & Shacham, USENIX Security 2014, *"On the Practical Exploitability of Dual EC
+///     in TLS Implementations"*; and Checkoway, Maskiewicz, Garman, Fried, Cohney, Green,
+///     Heninger, Weinmann, Rescorla & Shacham, ACM CCS 2016, *"A Systematic Analysis of the
+///     Juniper Dual EC Incident"*, DOI `10.1145/2976749.2978395`): shipped as the default PRNG
+///     in RSA BSAFE for nearly a decade, shipped (non-default) in Windows CNG, and had its
+///     backdoor elliptic-curve point replaced by an unknown third party in Juniper ScreenOS VPN
+///     firmware (2012–2015, `CVE-2015-7756`), allowing passive decryption of ScreenOS VPN traffic.
 ///   - Production single-source RNG catastrophes including the Debian OpenSSL PRNG bug
 ///     (`CVE-2008-0166`) and Android `SecureRandom` ECDSA nonce reuse (2013).
 ///
