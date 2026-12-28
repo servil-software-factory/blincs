@@ -11,6 +11,17 @@
 //!   with staged upfront header validation before hashing the message.
 //! - **Context framing:** explicit `0..=255`-byte `ctx` framed as `0x00 || u8(|ctx|) || ctx || M`.
 //!
+//! # Contract
+//!
+//! - **Fail-closed & zero-allocation:** [`VerifyingKey::verify`], [`Verifier`], and
+//!   [`quorum::verify_quorum_no_alloc`] perform zero heap allocations, use zero lookup tables, and
+//!   return `Err(VerifyError)` on every malformed header, length mismatch, `ctx.len() > 255`, or
+//!   invalid signature.
+//! - **Caller obligations:** Obtain the expected [`VerifyingKey`] from an authenticated or pinned
+//!   source, and keep per-key message lengths within `u64::MAX` bytes. Full operator obligations
+//!   and the wire-format contract live in `SECURITY.md` and `README.md` in the repository root.
+//! - **Internal details:** Private modules and error formatting strings are internal details.
+//!
 //! ```rust
 //! use blincs_verify::quorum::{IndexedSignature, Threshold, WeightedKey, verify_quorum_no_alloc};
 //! use blincs_verify::VerifyingKey;

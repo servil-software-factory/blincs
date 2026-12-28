@@ -1,6 +1,6 @@
 # Contributing to `blincs` (`BLINCS`, Option 3 + Design X)
 
-**`blincs`** implements **BLINCS** (Option 3 + Design X, strictly Volatile-side signing) stateless post-quantum digital signatures on standard BLAKE3, accompanied by standalone `#![no_std]` verifier crate `crates/blincs-verify` (including generic weighted quorum/batch verification in `blincs_verify::quorum`) and independent pure-Python reference `reference/blincs.py`, following the Servil Software Factory Manual ([Chapter 1: Philosophy, Strategy, Style](https://github.com/servil-software-factory/.github/blob/main/manual/01-philosophy.md) and [Chapter 2: Causal Testing](https://github.com/servil-software-factory/.github/blob/main/manual/02-causal-testing.md)).
+**`blincs`** implements **BLINCS** (Option 3 + Design X, strictly Volatile-side signing) stateless post-quantum digital signatures on standard BLAKE3, accompanied by standalone `#![no_std]` verifier crate `crates/blincs-verify` (including generic weighted quorum/batch verification in `blincs_verify::quorum`) and independent pure-Python reference `reference/blincs.py`, following the Servil Software Factory Manual ([Chapter 1: Philosophy](https://github.com/servil-software-factory/.github/blob/main/manual/01-philosophy.md) and [Chapter 4: Causal Testing](https://github.com/servil-software-factory/.github/blob/main/manual/04-causal-testing.md)).
 
 ## Repository layout
 

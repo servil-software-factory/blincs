@@ -4,6 +4,15 @@
 
 This repository implements **BLINCS** (**Option 3 + Design X**, strictly Volatile-side signing with a unified `#![no_std]` verifier) in Rust. **SLINCS** is a framework for stateless post-quantum signatures, and **BLINCS** instantiates it with unmodified keyed BLAKE3 (`24`-byte verifying keys / 39-character lowercase RFC 4648 Base32, `5,972`-byte canonical Volatile `[10, 10, 14]` signatures, `515` short-message Verify compressions, and a `10^9`-signature per-key signing budget). For the current protocol definition see [`servil-software-factory/blincs-paper#162`](https://github.com/servil-software-factory/blincs-paper/issues/162) (the older PDFs on the [BLINCS portal](https://servil-software-factory.github.io/blincs-paper/) are superseded pending updated publication).
 
+## Contract
+
+What callers and operators may rely on — and what stays internal (full operator obligations and timing guarantees live in [`SECURITY.md`](SECURITY.md); wire format lives in [`blincs-paper#162`](https://github.com/servil-software-factory/blincs-paper/issues/162) and [`reference/blincs.py`](reference/blincs.py)):
+
+- **Wire format & verification:** `VerifyingKey::verify` and `blincs-verify` fail closed (`Result<(), VerifyError>`) on every malformed header, context mismatch (`ctx.len() <= 255`), or invalid signature across `8 <= H <= 46`, with zero heap allocations and zero lookup tables.
+- **Signing & fail-stop safety:** Every signing entry point runs mandatory pre-release `VerifyCore` before returning a signature. On an internal self-check or cache invariant failure, the process terminates immediately with zero fail-stop I/O (crash-only: `std::process::abort()` under `std`, trapping panic under `#![no_std]`). Streaming `sign_with` reads the input twice and returns `Err(SignError::StreamChanged)` if bytes or length change between passes; messages exceeding `u64::MAX` bytes panic immediately.
+- **Caller obligations:** Authenticate `VerifyingKey` out-of-band, stay within `10^9` total signatures per key across all replicas, provision `blincs.salt` privately (or supply fresh 32-byte TRNG entropy to `CompactSigningKey`), and build production signers with `panic = "abort"` (see [`SECURITY.md`](SECURITY.md)).
+- **What stays internal:** Pre-1.0 Rust APIs may evolve between minor releases; internal top-tree cache layouts (`TopCache`), private helper modules, and diagnostic error prose are internal implementation details rather than stable contracts.
+
 ## Rust API Terminology
 
 | Rust type | Protocol object | Size / Role |

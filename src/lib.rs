@@ -16,6 +16,22 @@
 //!   (`StrictTwoThirds`, `AtLeastTwoThirds`, `StrictMajority`, `AtLeast(NonZeroU128)`) with upfront
 //!   `O(1)` pre-screening, descending-weight scheduling, and dual-direction short-circuiting.
 //!
+//! # Contract
+//!
+//! - **Fail-closed verification:** [`VerifyingKey::verify`] and [`blincs_verify`] allocate zero
+//!   heap memory and return `Err(VerifyError)` on every malformed or invalid input (`ctx.len() <= 255`).
+//! - **Crash-only signing self-check:** Every signing entry point runs mandatory pre-release
+//!   `VerifyCore` before returning a signature, terminating immediately with zero fail-stop I/O on
+//!   any internal mismatch (`std::process::abort()` under `std`, trapping panic under `#![no_std]`).
+//!   Streaming `sign_with` returns `Err(SignError::StreamChanged)` if the stream changes between
+//!   passes; cumulative inputs above `u64::MAX` bytes panic immediately.
+//! - **Caller obligations & full contract:** Authenticate [`VerifyingKey`] out-of-band, stay within
+//!   `10^9` total signatures per key, keep `blincs.salt` private (or pass fresh 32-byte TRNG bytes
+//!   to [`CompactSigningKey`]), and build production signers with `panic = "abort"`. Full operator
+//!   obligations live in `SECURITY.md` in the repository root.
+//! - **Internal details:** Private helper modules, rebuildable cache representations, and human
+//!   error prose are internal implementation details and not part of the compatibility contract.
+//!
 //! ```rust
 //! use blincs::{CompactSigningKey, VOLATILE_SIG_LEN};
 //!
