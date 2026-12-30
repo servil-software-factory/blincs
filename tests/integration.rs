@@ -17,7 +17,6 @@ struct Kat {
     ctx: Vec<u8>,
     msg: Vec<u8>,
     vk: [u8; 24],
-    vk_b32: String,
     sig: Vec<u8>,
 }
 
@@ -42,7 +41,6 @@ fn load_kats() -> Vec<Kat> {
             ctx: from_hex(&field("ctx")),
             msg: from_hex(&field("msg")),
             vk: from_hex(&field("vk")).try_into().unwrap(),
-            vk_b32: field("vk_b32"),
             sig: from_hex(&field("sig")),
         });
     }
@@ -58,7 +56,6 @@ fn volatile_keygen_sign_and_verify_match_canonical_kats_byte_for_byte() {
         let vk = VerifyingKey::from_bytes(k.vk);
         assert_eq!(VerifyingKey::try_from(k.vk.as_slice()), Ok(vk));
         assert_eq!(vk.as_ref(), &k.vk);
-        assert_eq!(k.vk_b32.parse::<VerifyingKey>().unwrap(), vk);
         // Unified verifier must accept ALL 6 canonical KATs (Volatile & Persistent shapes, H=8..=46).
         vk.verify(&k.ctx, &k.msg, &k.sig).unwrap_or_else(|e| panic!("KAT {} failed verify: {e}", k.name));
 
@@ -66,7 +63,6 @@ fn volatile_keygen_sign_and_verify_match_canonical_kats_byte_for_byte() {
         if k.name == "volatile_10_10_14_canon" {
             let sk = SigningKey::from_seed(&k.seed);
             assert_eq!(sk.verifying_key(), vk, "VK mismatch on {}", k.name);
-            assert_eq!(sk.verifying_key().to_string(), k.vk_b32, "Base32 mismatch on {}", k.name);
 
             let sig = Signature::from_bytes(&k.sig).unwrap();
             assert_eq!(sig.as_bytes().len(), VOLATILE_SIG_LEN);

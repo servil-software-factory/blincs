@@ -1,7 +1,6 @@
-//! Zero-table WOTS-MT CNS unranking (`w=5, L=64, S=89`), byte-aligned Option 3 selector parsing,
-//! and canonical 39-character lowercase RFC 4648 Base32 codec for 24-byte `VerifyingKey`.
+//! Zero-table WOTS-MT CNS unranking (`w=5, L=64, S=89`) and byte-aligned Option 3 selector parsing.
 
-use crate::shape::{FORS_K, N, Shape, VERIFYING_KEY_BASE32_LEN, VERIFYING_KEY_LEN, WOTS_LEN, WOTS_VERIFY_SUM};
+use crate::shape::{FORS_K, N, Shape, WOTS_LEN, WOTS_VERIFY_SUM};
 
 /// Parse 32-byte digest `X` into 11 byte-aligned 12-bit FORS indices `x[0..11]` and the
 /// hypertree slot `J in 0..2^H`.
@@ -134,62 +133,4 @@ pub fn wots_mt_buckets(digest: &[u8; N]) -> ([u8; 6], [u8; 9], [u8; 12], [u8; 14
     }
     debug_assert!(n4 == 6 && n3 == 9 && n2 == 12 && n1 == 14);
     (b4, b3, b2, b1)
-}
-
-const B32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-
-/// Encode a 24-byte `VerifyingKey` into its canonical 39-character lowercase unpadded RFC 4648 Base32 string.
-pub fn encode_base32_24(bytes: &[u8; VERIFYING_KEY_LEN]) -> [u8; VERIFYING_KEY_BASE32_LEN] {
-    let mut out = [0u8; VERIFYING_KEY_BASE32_LEN];
-    let mut bit_buf: u32 = 0;
-    let mut bit_len: u32 = 0;
-    let mut oi = 0usize;
-    for &b in bytes {
-        bit_buf = (bit_buf << 8) | u32::from(b);
-        bit_len += 8;
-        while bit_len >= 5 {
-            bit_len -= 5;
-            out[oi] = B32_ALPHABET[((bit_buf >> bit_len) & 0x1f) as usize];
-            oi += 1;
-        }
-    }
-    // 24 * 8 = 192 bits; 38 * 5 = 190 bits, leaving 2 trailing bits shifted left by 3.
-    debug_assert_eq!(bit_len, 2);
-    out[oi] = B32_ALPHABET[((bit_buf << 3) & 0x1f) as usize];
-    debug_assert_eq!(oi + 1, VERIFYING_KEY_BASE32_LEN);
-    out
-}
-
-/// Decode a strict 39-character lowercase unpadded RFC 4648 Base32 string into a 24-byte `VerifyingKey`,
-/// rejecting uppercase characters, invalid symbols, wrong lengths, or non-zero trailing padding bits.
-pub fn decode_base32_24(s: &str) -> Option<[u8; VERIFYING_KEY_LEN]> {
-    let raw = s.as_bytes();
-    if raw.len() != VERIFYING_KEY_BASE32_LEN {
-        return None;
-    }
-    let mut out = [0u8; VERIFYING_KEY_LEN];
-    let mut bit_buf: u32 = 0;
-    let mut bit_len: u32 = 0;
-    let mut oi = 0usize;
-    for &ch in raw {
-        let val: u32 = match ch {
-            b'a'..=b'z' => u32::from(ch - b'a'),
-            b'2'..=b'7' => u32::from(ch - b'2') + 26,
-            _ => return None,
-        };
-        bit_buf = (bit_buf << 5) | val;
-        bit_len += 5;
-        if bit_len >= 8 {
-            bit_len -= 8;
-            out[oi] = (bit_buf >> bit_len) as u8;
-            oi += 1;
-        }
-    }
-    // 39 * 5 = 195 bits; 24 * 8 = 192 bits -> 3 canonical zero trailing bits must remain.
-    debug_assert_eq!(bit_len, 3);
-    debug_assert_eq!(oi, VERIFYING_KEY_LEN);
-    if (bit_buf & 0x7) != 0 {
-        return None;
-    }
-    Some(out)
 }

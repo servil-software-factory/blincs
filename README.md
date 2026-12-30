@@ -2,7 +2,7 @@
 
 # BLINCS (`blincs` & `blincs-verify`)
 
-This repository implements **BLINCS** (**Option 3 + Design X**, strictly Volatile-side signing with a unified `#![no_std]` verifier) in Rust. **SLINCS** is a framework for stateless post-quantum signatures, and **BLINCS** instantiates it with unmodified keyed BLAKE3 (`24`-byte verifying keys / 39-character lowercase RFC 4648 Base32, `5,972`-byte canonical Volatile `[10, 10, 14]` signatures, `515` short-message Verify compressions, and a `10^9`-signature per-key signing budget). For the current protocol definition see [`servil-software-factory/blincs-paper#162`](https://github.com/servil-software-factory/blincs-paper/issues/162) (the older PDFs on the [BLINCS portal](https://servil-software-factory.github.io/blincs-paper/) are superseded pending updated publication).
+This repository implements **BLINCS** (**Option 3 + Design X**, strictly Volatile-side signing with a unified `#![no_std]` verifier) in Rust. **SLINCS** is a framework for stateless post-quantum signatures, and **BLINCS** instantiates it with unmodified keyed BLAKE3 (`24`-byte verifying keys, `5,972`-byte canonical Volatile `[10, 10, 14]` signatures, `515` short-message Verify compressions, and a `10^9`-signature per-key signing budget). For the current protocol definition see [`servil-software-factory/blincs-paper#162`](https://github.com/servil-software-factory/blincs-paper/issues/162) (the older PDFs on the [BLINCS portal](https://servil-software-factory.github.io/blincs-paper/) are superseded pending updated publication).
 
 ## Contract
 
@@ -19,7 +19,7 @@ What callers and operators may rely on — and what stays internal (full operato
 |---|---|---|
 | `SigningKey` | Host wide-SIMD Volatile signing key | 32-byte master seed + 512 KiB RAM cache |
 | `CompactSigningKey` | `#![no_std]` zero-alloc Volatile signing key | 32-byte master seed + 2 KiB external cache |
-| `VerifyingKey` | Hashed verifying key (`H_VK`) | 24 bytes (39-char lowercase Base32) |
+| `VerifyingKey` | Hashed verifying key (`H_VK`) | 24 raw bytes (no built-in text codec) |
 | `Signature` | Owned BLINCS wire signature | 5,972 bytes for canonical `[10, 10, 14]` |
 | `StreamVerifier` | Streaming single-pass verifier | Zero-alloc stack state (`std::io::Write` with `std`) |
 | `quorum` | Weighted-threshold quorum & batch verifier | Generic `Threshold`, `WeightedKey`, `IndexedSignature` |

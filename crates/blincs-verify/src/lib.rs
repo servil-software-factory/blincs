@@ -2,9 +2,8 @@
 //! for BLINCS (Option 3 + Design X) signatures, plus generic weighted-threshold quorum and
 //! batch verification ([`quorum`]).
 //!
-//! - **Verifying key ([`VerifyingKey`]):** 24 bytes
-//!   (`BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`), with canonical 39-character
-//!   lowercase unpadded RFC 4648 Base32 encoding.
+//! - **Verifying key ([`VerifyingKey`]):** 24 raw bytes
+//!   (`BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`); no text codec is carried in this crate.
 //! - **Unified wire verifier:** verifies every valid Option 3 + Design X signature across
 //!   `1 <= d <= 4`, `1 <= h_l <= 40`, `8 <= H <= 46` (fixed `68 B` header; e.g., `[10, 10, 14]`
 //!   at `5,972 B` / `515` Verify calls or `[8, 26]` at `4,948 B` / `405` Verify calls),
@@ -24,10 +23,10 @@
 //!
 //! ```rust
 //! use blincs_verify::quorum::{IndexedSignature, Threshold, WeightedKey, verify_quorum_no_alloc};
-//! use blincs_verify::VerifyingKey;
+//! use blincs_verify::{VERIFYING_KEY_LEN, VerifyingKey};
 //!
-//! let vk: VerifyingKey = "uohv3ofcqfx4iv6yytddnopk3xnsgi5b7v6ppra".parse().unwrap();
-//! assert_eq!(&vk.to_base32_bytes(), b"uohv3ofcqfx4iv6yytddnopk3xnsgi5b7v6ppra");
+//! let vk = VerifyingKey::from_bytes([0u8; VERIFYING_KEY_LEN]);
+//! assert_eq!(vk.as_bytes().len(), VERIFYING_KEY_LEN);
 //! assert!(vk.verify(b"ctx", b"msg", &[0u8; 16]).is_err());
 //!
 //! let keys = [WeightedKey::new(vk, 100)];
@@ -49,17 +48,16 @@ use blake3_servil_core::Mode;
 use blake3_servil_core::convenience::Hasher;
 use blake3_servil_core::throughput::Compressor;
 use core::fmt;
-use core::str::FromStr;
 
-pub use shape::{MAX_CTX_LEN, SALT_LEN, VERIFYING_KEY_BASE32_LEN, VERIFYING_KEY_LEN, VOLATILE_SIG_LEN};
+pub use shape::{MAX_CTX_LEN, SALT_LEN, VERIFYING_KEY_LEN, VOLATILE_SIG_LEN};
 
-/// Error returned when decoding an invalid 24-byte `VerifyingKey` or 39-char Base32 string.
+/// Error returned when decoding a byte slice whose length is not 24 bytes (`VERIFYING_KEY_LEN`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidVerifyingKey;
 
 impl fmt::Display for InvalidVerifyingKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("invalid BLINCS verifying key (expected 24 bytes or 39-char lowercase Base32)")
+        f.write_str("invalid BLINCS verifying key (expected 24 bytes)")
     }
 }
 
@@ -89,7 +87,7 @@ impl fmt::Display for VerifyError {
 impl core::error::Error for VerifyError {}
 
 /// A 24-byte BLINCS verifying key (`H_VK = BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VerifyingKey([u8; VERIFYING_KEY_LEN]);
 
 impl VerifyingKey {
@@ -103,18 +101,6 @@ impl VerifyingKey {
     #[inline]
     pub const fn as_bytes(&self) -> &[u8; VERIFYING_KEY_LEN] {
         &self.0
-    }
-
-    /// Encode as canonical 39-character lowercase unpadded RFC 4648 Base32 ASCII bytes.
-    #[inline]
-    pub fn to_base32_bytes(&self) -> [u8; VERIFYING_KEY_BASE32_LEN] {
-        coding::encode_base32_24(&self.0)
-    }
-
-    /// Decode a strict 39-character lowercase unpadded RFC 4648 Base32 string.
-    #[inline]
-    pub fn from_base32(s: &str) -> Result<Self, InvalidVerifyingKey> {
-        coding::decode_base32_24(s).map(Self).ok_or(InvalidVerifyingKey)
     }
 
     /// Verify a BLINCS wire signature over `(ctx, message)` in one pass (zero heap allocation).
@@ -156,31 +142,6 @@ impl TryFrom<&[u8]> for VerifyingKey {
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
         let arr: [u8; VERIFYING_KEY_LEN] = bytes.try_into().map_err(|_| InvalidVerifyingKey)?;
         Ok(Self(arr))
-    }
-}
-
-impl FromStr for VerifyingKey {
-    type Err = InvalidVerifyingKey;
-
-    #[inline]
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_base32(s)
-    }
-}
-
-impl fmt::Debug for VerifyingKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let b32 = self.to_base32_bytes();
-        let s = core::str::from_utf8(&b32).unwrap_or("<b32>");
-        write!(f, "VerifyingKey({s})")
-    }
-}
-
-impl fmt::Display for VerifyingKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let b32 = self.to_base32_bytes();
-        let s = core::str::from_utf8(&b32).unwrap_or("<b32>");
-        f.write_str(s)
     }
 }
 

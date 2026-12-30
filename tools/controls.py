@@ -97,16 +97,6 @@ CONTROLS = [
         False,
     ),
     (
-        "VerifyingKey::from_base32 rejects non-zero trailing padding bits",
-        "crates/blincs-verify/src/coding.rs",
-        "    if (bit_buf & 0x7) != 0 {\n        return None;\n    }",
-        "    let _ = bit_buf;",
-        ["--test", "kats_and_quorum"],
-        "shape4_and_header_upfront_negative_controls",
-        "from_base32",
-        False,
-    ),
-    (
         "Shape::from_bytes rejects reserved bit 26 (retired has_e_hi)",
         "crates/blincs-verify/src/shape.rs",
         "        if ((v >> 26) & 1) != 0 {\n            return Err(InvalidShape::ReservedBits);\n        }",
