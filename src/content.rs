@@ -3,11 +3,11 @@
 
 use crate::SignError;
 use crate::params::{
-    MAX_CTX_LEN, SALT_LEN, SecretKey, Shape, T_H_SALT_IN, T_H_SALT_OUT, VERIFYING_KEY_LEN, ct_eq, derive_k_msg, derive_x, framed_hasher, hash_framed_slice,
+    MAX_CTX_LEN, SALT_LEN, SecretKey, T_H_SALT_IN, T_H_SALT_OUT, VERIFYING_KEY_LEN, ct_eq, derive_k_msg, derive_x, framed_hasher, hash_framed_slice,
 };
 use blake3_servil_core::throughput::Compressor;
 
-/// Prepared per-signature message outputs (`R`, `D_msg`, `X`) for canonical Volatile `[10, 10, 14]`.
+/// Prepared per-signature message outputs (`R`, `D_msg`, `X`) for `sk.shape()`.
 pub(crate) struct PreparedMessage {
     pub(crate) r: [u8; SALT_LEN],
     #[cfg(feature = "std")]
@@ -32,7 +32,7 @@ pub(crate) fn prepare_sign_slice(sk: &SecretKey, vk: &[u8; VERIFYING_KEY_LEN], o
     let r = finalize_salt(&prf_oc, &d_salt, opt_rand);
 
     let pub_oc = sk.pub_on_core();
-    let k_msg = derive_k_msg(&pub_oc, vk, &r, Shape::VOLATILE_10_10_14);
+    let k_msg = derive_k_msg(&pub_oc, vk, &r, sk.shape());
     let d_msg = hash_framed_slice::<0>(&k_msg, ctx, message);
     let x = derive_x(&pub_oc, &d_msg, &r);
     PreparedMessage {
@@ -66,7 +66,7 @@ pub(crate) fn prepare_sign_stream<E>(
     let r = finalize_salt(&prf_oc, &d_salt1, opt_rand);
 
     let pub_oc = sk.pub_on_core();
-    let k_msg = derive_k_msg(&pub_oc, vk, &r, Shape::VOLATILE_10_10_14);
+    let k_msg = derive_k_msg(&pub_oc, vk, &r, sk.shape());
     let mut h_salt2 = framed_hasher::<8>(&k_in, ctx, Some(len1));
     let mut h_msg = framed_hasher::<0>(&k_msg, ctx, Some(len1));
     let mut len2 = 0u64;

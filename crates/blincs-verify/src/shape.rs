@@ -39,8 +39,12 @@ pub const MIN_TOTAL_HEIGHT: u8 = 8;
 pub const MAX_TOTAL_HEIGHT: u8 = 46;
 /// Fixed signature header length (`shape4(4) || P(32) || R(32)` = `68` B).
 pub const BASE_HEADER_LEN: usize = 68;
-/// Canonical Volatile `[10, 10, 14]` signature wire length (`68 + 2288 + 3*1024 + 34*16 = 5,972` B).
-pub const VOLATILE_SIG_LEN: usize = 5_972;
+/// Official Default `[10, 22]` signature wire length (`68 + 2288 + 2*1024 + 32*16 = 4,916` B).
+pub const DEFAULT_SIG_LEN: usize = 4_916;
+/// Official Embedded `[9, 13]` signature wire length (`68 + 2288 + 2*1024 + 22*16 = 4,756` B).
+pub const EMBEDDED_SIG_LEN: usize = 4_756;
+/// Maximum valid Option 3 signature wire length (`d = 4, H = 46`: `68 + 2288 + 4*1024 + 46*16 = 7,188` B).
+pub const MAX_SIG_LEN: usize = BASE_HEADER_LEN + FORS_SECTION_LEN + MAX_HT_LAYERS * WOTS_LAYER_LEN + (MAX_TOTAL_HEIGHT as usize) * N;
 
 /// Domain prefix for the unkeyed 64-byte verifying-key commitment `H_VK`.
 pub const VK_DOMAIN_PREFIX: &[u8; 12] = b"BLINCS-VK-v1";
@@ -123,6 +127,7 @@ pub const T_K_MSG: u64 = t_kdf(0xC, 0);
 pub const T_SK_PRF: u64 = t_kdf(0xE, 0);
 pub const T_SK_TREE: u64 = t_kdf(0xE, 1);
 pub const T_PK_SEED: u64 = t_kdf(0xE, 4);
+pub const T_MASTER: u64 = t_kdf(0xE, 5);
 
 /// Error returned when decoding or constructing an invalid Option 3 `shape4` header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,9 +168,13 @@ pub struct Shape {
 }
 
 impl Shape {
-    /// Canonical Volatile stateless profile: `[10, 10, 14]` (`H = 34`,
-    /// `shape4 = 2a8a0308`, `5,972`-byte signature, `515` short-message Verify calls).
-    pub const VOLATILE_10_10_14: Self = Self::pack_const(&[10, 10, 14]);
+    /// Official Default profile: `[10, 22]` (`H = 32`, `shape4 = 29160008`, `4,916`-byte
+    /// signature, `403` short-message Verify calls, `284.9 M`-signature 128-bit stateless cap).
+    pub const DEFAULT: Self = Self::pack_const(&[10, 22]);
+
+    /// Official Embedded profile: `[9, 13]` (`H = 22`, `shape4 = 250d0008`, `4,756`-byte
+    /// signature, `393` short-message Verify calls, `278k`-signature 128-bit stateless cap).
+    pub const EMBEDDED: Self = Self::pack_const(&[9, 13]);
 
     /// Const constructor for compile-time validated shapes (panics on invalid geometry).
     pub const fn pack_const(heights: &[u8]) -> Self {
@@ -273,10 +282,15 @@ impl Shape {
 }
 
 const _: () = {
-    let v = Shape::VOLATILE_10_10_14;
-    assert!(v.raw[0] == 0x2a && v.raw[1] == 0x8a && v.raw[2] == 0x03 && v.raw[3] == 0x08);
-    assert!(v.sig_len() == VOLATILE_SIG_LEN && VOLATILE_SIG_LEN == 5_972);
-    assert!(v.total_height() == 34 && v.header_len() == BASE_HEADER_LEN);
+    let def = Shape::DEFAULT;
+    assert!(def.raw[0] == 0x29 && def.raw[1] == 0x16 && def.raw[2] == 0x00 && def.raw[3] == 0x08);
+    assert!(def.sig_len() == DEFAULT_SIG_LEN && DEFAULT_SIG_LEN == 4_916);
+    assert!(def.total_height() == 32 && def.layers() == 2 && def.header_len() == BASE_HEADER_LEN);
+    let emb = Shape::EMBEDDED;
+    assert!(emb.raw[0] == 0x25 && emb.raw[1] == 0x0d && emb.raw[2] == 0x00 && emb.raw[3] == 0x08);
+    assert!(emb.sig_len() == EMBEDDED_SIG_LEN && EMBEDDED_SIG_LEN == 4_756);
+    assert!(emb.total_height() == 22 && emb.layers() == 2 && emb.header_len() == BASE_HEADER_LEN);
+    assert!(MAX_SIG_LEN == 7_188);
     // All H <= 40 tweaks stay strictly < 2^58 (100% compatible with stock BLAKE3 OutputReader::set_position).
     let max40 = M40;
     assert!(t_wots_chain(3, max40, 63, 3) < (1u64 << 58));
@@ -285,7 +299,7 @@ const _: () = {
     assert!(t_fors_fold(max40, 3) < (1u64 << 58));
     assert!(t_ht_node(3, 0, 40, 1, (1u64 << 39) - 1) < (1u64 << 58));
     assert!(t_fors(3, max40, 10, 4095) < (1u64 << 58));
-    assert!(T_H_MSG_X < (1u64 << 58) && T_K_MSG < (1u64 << 58) && T_PK_SEED < (1u64 << 58));
+    assert!(T_H_MSG_X < (1u64 << 58) && T_K_MSG < (1u64 << 58) && T_PK_SEED < (1u64 << 58) && T_MASTER < (1u64 << 58));
     // All structured domains stay >= 2^54 (disjoint from raw keyed_hash chunk counters c < 2^54).
     assert!(t_wots_chain(0, 0, 0, 0) >= (1u64 << 54));
     assert!(t_fors(1, 0, 0, 0) >= (1u64 << 54));

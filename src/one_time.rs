@@ -1,26 +1,23 @@
-//! SME2-Contiguous Design X `WOTS-MT` (`w = 5, L = 64, S = 89`, `QuadFold64`) & canonical Volatile
-//! `[10, 10, 14]` hypertree signer with volatile-RAM `TopCache`.
+//! SME2-Contiguous Design X `WOTS-MT` (`w = 5, L = 64, S = 89`, `QuadFold64`) & profile-generic
+//! hypertree signer (`Default [10, 22]`, `Embedded [9, 13]`, and `Expert` `1 <= d <= 4, 8 <= H <= 46`)
+//! with bounded `<= 512 KiB` volatile-RAM `TopCache`.
 
 #[cfg(feature = "std")]
-use crate::params::{HtCoords, VOL_H0, VOL_H1, VOL_H2, VOL_L2_LEAVES, heap_slot, t_ht_node, t_wots_fold};
+use crate::params::{
+    InvalidCache, MAX_LAYER_HEIGHT, VERIFYING_KEY_LEN, compress_at_16, compute_vk, ct_eq, fail_stop, heap_slot, host_top_cache_p_cut, t_ht_node, t_wots_fold,
+};
 use crate::params::{N, SecretKey, WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, quadfold64, t_wots_chain, wots_mt_unrank};
 use blake3_servil_core::throughput::Compressor;
 #[cfg(feature = "std")]
 use core::fmt;
 
 #[cfg(feature = "std")]
-const HOST_WOTS_TILE: usize = 256;
+const HOST_WOTS_TILE_H: usize = 8;
 #[cfg(feature = "std")]
-const VOL_LOWER_LEAVES: usize = 1 << VOL_H0;
-#[cfg(feature = "std")]
-const _: () = {
-    assert!(VOL_H0 == VOL_H1, "canonical [10, 10, 14] lower layers share height 10");
-    assert!(VOL_L2_LEAVES % HOST_WOTS_TILE == 0, "top layer leaf count must be an exact multiple of HOST_WOTS_TILE");
-    assert!(VOL_LOWER_LEAVES % HOST_WOTS_TILE == 0, "lower layer leaf count must be an exact multiple of HOST_WOTS_TILE");
-};
+const HOST_WOTS_TILE: usize = 1 << HOST_WOTS_TILE_H;
 
 /// Internal tile scratch buffers (`624 KiB`) inside [`SigningWorkspace`], reused sequentially
-/// across FORS signing (`fors_sign_host`), lower hypertree signing, and `TopCache` construction.
+/// across FORS signing (`fors_sign_host`), hypertree signing, and `TopCache` construction.
 #[cfg(feature = "std")]
 pub(crate) struct WotsTileScratch {
     pub(crate) raw: Box<[[u8; N]]>,
@@ -30,16 +27,16 @@ pub(crate) struct WotsTileScratch {
     pub(crate) ctrs: Box<[u64]>,
 }
 
-/// Caller-owned host signing scratch workspace (`648 KiB`) for [`crate::SigningKey::sign`] and
-/// [`crate::SigningKey::sign_with`].
+/// Caller-owned host signing scratch workspace (`630 KiB`) for [`crate::SigningKey::sign`] and
+/// [`crate::SigningKey::sign_with`] across every supported shape (`Default`, `Embedded`, `Expert`).
 ///
 /// Allocate once per signing thread and reuse across signatures for zero per-signature scratch
-/// allocations; dropping the workspace immediately reclaims all `648 KiB`.
+/// allocations; dropping the workspace immediately reclaims all `630 KiB`.
 #[cfg(feature = "std")]
 pub struct SigningWorkspace {
     pub(crate) tile: WotsTileScratch,
-    tree_cur: Box<[[u8; N]; VOL_LOWER_LEAVES]>,
-    tree_next: Box<[[u8; N]; VOL_LOWER_LEAVES / 2]>,
+    tree_cur: Box<[[u8; N]; HOST_WOTS_TILE]>,
+    tree_next: Box<[[u8; N]; HOST_WOTS_TILE / 2]>,
 }
 
 #[cfg(feature = "std")]
@@ -58,7 +55,7 @@ impl Default for SigningWorkspace {
 
 #[cfg(feature = "std")]
 impl SigningWorkspace {
-    /// Allocate a fresh `648 KiB` host signing workspace.
+    /// Allocate a fresh `630 KiB` host signing workspace.
     pub fn new() -> Self {
         Self {
             tile: WotsTileScratch {
@@ -68,18 +65,21 @@ impl SigningWorkspace {
                 mid1: vec![[0u8; N]; HOST_WOTS_TILE * 4].into_boxed_slice(),
                 ctrs: vec![0u64; HOST_WOTS_TILE * 16].into_boxed_slice(),
             },
-            tree_cur: vec![[0u8; N]; VOL_LOWER_LEAVES].into_boxed_slice().try_into().expect("fixed length"),
-            tree_next: vec![[0u8; N]; VOL_LOWER_LEAVES / 2].into_boxed_slice().try_into().expect("fixed length"),
+            tree_cur: vec![[0u8; N]; HOST_WOTS_TILE].into_boxed_slice().try_into().expect("fixed length"),
+            tree_next: vec![[0u8; N]; HOST_WOTS_TILE / 2].into_boxed_slice().try_into().expect("fixed length"),
         }
     }
 }
 
-/// Host volatile-RAM binary-heap cache for the canonical `[10, 10, 14]` top hypertree layer
-/// (`h = 0..=14`, 1-based slots `1..32768`, `512 KiB`).
+/// Host volatile-RAM binary-heap cache for the top hypertree layer (`h = p_cut..=h_top`,
+/// bounded at `<= 512 KiB` RAM: `p_cut = 8` / `512 KiB` for Default `[10, 22]`,
+/// `p_cut = 0` / `256 KiB` for Embedded `[9, 13]`).
 #[cfg(feature = "std")]
 #[derive(Clone)]
 pub(crate) struct TopCache {
-    nodes: Box<[[u8; N]; 2 * VOL_L2_LEAVES]>,
+    h_top: usize,
+    p_cut: usize,
+    nodes: Box<[[u8; N]]>,
 }
 
 #[cfg(feature = "std")]
@@ -89,16 +89,73 @@ impl TopCache {
         self.nodes[1]
     }
 
-    /// Copy the `VOL_H2` (`14`) authentication siblings for `leaf_idx` into `auth_out`.
-    /// Pre-release `VerifyCore` verifies the full path and `H_VK` commitment before signature release.
-    pub(crate) fn write_auth_path(&self, leaf_idx: usize, auth_out: &mut [u8]) {
-        assert_eq!(auth_out.len(), VOL_H2 * N);
-        let mut idx = leaf_idx;
-        for h in 0..VOL_H2 {
-            let sib = self.nodes[heap_slot(VOL_H2, h, idx ^ 1)];
-            auth_out[h * N..(h + 1) * N].copy_from_slice(&sib);
+    #[inline]
+    pub(crate) const fn p_cut(&self) -> usize {
+        self.p_cut
+    }
+
+    #[inline]
+    fn frontier_len(&self) -> usize {
+        1usize << (self.h_top - self.p_cut)
+    }
+
+    #[inline]
+    pub(crate) fn frontier(&self, sub_idx: usize) -> &[u8; N] {
+        &self.nodes[self.frontier_len() + sub_idx]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_frontier_for_test(&mut self, sub_idx: usize) {
+        let idx = self.frontier_len() + sub_idx;
+        self.nodes[idx][0] ^= 0x80;
+    }
+
+    /// Export the `16 * 2^(h_top - p_cut)` non-secret frontier roots at height `p_cut`
+    /// (`256 KiB` for Default `[10, 22]`, `128 KiB` for host Embedded `[9, 13]`).
+    pub(crate) fn export_frontier(&self) -> Box<[u8]> {
+        let frontier = &self.nodes[self.frontier_len()..];
+        let mut out = vec![0u8; frontier.len() * N].into_boxed_slice();
+        for (dst, src) in out.chunks_exact_mut(N).zip(frontier.iter()) {
+            dst.copy_from_slice(src);
+        }
+        out
+    }
+
+    /// Copy the `h_top - p_cut` upper authentication siblings starting from `start_idx` at `p_cut`
+    /// into `upper_auth_out`.
+    pub(crate) fn write_upper_auth_path(&self, start_idx: usize, upper_auth_out: &mut [u8]) {
+        let cache_h = self.h_top - self.p_cut;
+        assert_eq!(upper_auth_out.len(), cache_h * N);
+        let mut idx = start_idx;
+        for step in 0..cache_h {
+            let h = self.p_cut + step;
+            let sib = self.nodes[heap_slot(self.h_top, h, idx ^ 1)];
+            upper_auth_out[step * N..(step + 1) * N].copy_from_slice(&sib);
             idx >>= 1;
         }
+    }
+
+    /// Rebuild a verified `TopCache` from serialized frontier roots at height `p_cut`, enforcing
+    /// exact length and constant-time `H_VK` commitment equality.
+    pub(crate) fn from_frontier_bytes(sk: &SecretKey, verifying_key: &[u8; VERIFYING_KEY_LEN], cache_bytes: &[u8]) -> Result<Self, InvalidCache> {
+        let shape = sk.shape();
+        let top_layer = (shape.layers() - 1) as u8;
+        let h_top = shape.height(top_layer as usize) as usize;
+        let p_cut = host_top_cache_p_cut(h_top);
+        let n_frontier = 1usize << (h_top - p_cut);
+        if cache_bytes.len() != n_frontier * N {
+            return Err(InvalidCache);
+        }
+        let mut nodes = vec![[0u8; N]; 2 * n_frontier].into_boxed_slice();
+        for (slot, chunk) in nodes[n_frontier..].iter_mut().zip(cache_bytes.chunks_exact(N)) {
+            slot.copy_from_slice(chunk);
+        }
+        reduce_top_cache_upper(sk, top_layer, h_top, p_cut, &mut nodes);
+        let derived_vk = compute_vk(sk.public_seed(), &nodes[1], shape.to_bytes());
+        if !ct_eq(&derived_vk, verifying_key) {
+            return Err(InvalidCache);
+        }
+        Ok(Self { h_top, p_cut, nodes })
     }
 }
 
@@ -126,13 +183,12 @@ fn wots_advance_and_capture(pub_oc: &Compressor, layer: u8, pos: u64, digest: &[
     }
 }
 
-/// Compute a full tile (`HOST_WOTS_TILE = 256`) of contiguous `WOTS-MT` public keys starting at
-/// `(layer, pos_start)`, leveraging Design X's SME2-contiguous `WOTS_PRF` (`pos<<5|pair`) and
-/// stride-4 `WOTS_CHAIN` (`pos<<8|(c<<2)|step`), optionally capturing one `WOTS_SignCapture` leaf
-/// in the same pass.
+/// Compute a batch (`1 <= n_leaves <= HOST_WOTS_TILE`) of contiguous `WOTS-MT` public keys
+/// starting at `(layer, pos_start)`, leveraging Design X's SME2-contiguous `WOTS_PRF` and
+/// stride-4 `WOTS_CHAIN`, optionally capturing one `WOTS_SignCapture` leaf in the same pass.
 #[cfg(feature = "std")]
 #[allow(clippy::too_many_arguments)]
-fn gen_wots_leaves_tile(
+fn gen_wots_leaves_batch(
     sc: &mut WotsTileScratch,
     sk: &SecretKey,
     pub_bulk: &Compressor,
@@ -142,13 +198,13 @@ fn gen_wots_leaves_tile(
     capture: Option<(usize, &[u8; N], &mut [u8])>,
     leaves_out: &mut [[u8; N]],
 ) {
-    assert_eq!(leaves_out.len(), HOST_WOTS_TILE);
-    const N_CHAINS: usize = HOST_WOTS_TILE * WOTS_LEN;
-    // Design X guarantees all 32 * HOST_WOTS_TILE WOTS_PRF pairs are strictly contiguous in counter space.
-    sk.wots_prf_range(true, layer, pos_start, 0, &mut sc.raw[..N_CHAINS]);
+    let n_leaves = leaves_out.len();
+    assert!(n_leaves > 0 && n_leaves <= HOST_WOTS_TILE);
+    let n_chains = n_leaves * WOTS_LEN;
+    sk.wots_prf_range(true, layer, pos_start, 0, &mut sc.raw[..n_chains]);
 
     if let Some((rel, digest, sig_out)) = capture {
-        assert!(rel < HOST_WOTS_TILE && sig_out.len() == WOTS_LAYER_LEN);
+        assert!(rel < n_leaves && sig_out.len() == WOTS_LAYER_LEN);
         if rel > 0 {
             let prefix = rel * WOTS_LEN;
             pub_bulk.compress_chains_16_strided_trunc16(
@@ -163,153 +219,386 @@ fn gen_wots_leaves_tile(
         let target_pos = pos_start + (rel as u64);
         sc.cur[target_base..target_base + WOTS_LEN].copy_from_slice(&sc.raw[target_base..target_base + WOTS_LEN]);
         wots_advance_and_capture(pub_oc, layer, target_pos, digest, &mut sc.cur[target_base..target_base + WOTS_LEN], sig_out);
-        if rel + 1 < HOST_WOTS_TILE {
+        if rel + 1 < n_leaves {
             let suffix_start = (rel + 1) * WOTS_LEN;
             pub_bulk.compress_chains_16_strided_trunc16(
-                &sc.raw[suffix_start..N_CHAINS],
+                &sc.raw[suffix_start..n_chains],
                 t_wots_chain(layer, pos_start + (rel + 1) as u64, 0, 0),
                 4,
                 u32::from(WOTS_STEPS),
-                &mut sc.cur[suffix_start..N_CHAINS],
+                &mut sc.cur[suffix_start..n_chains],
             );
         }
     } else {
-        // Pure keygen/subtree wave: ALL 64 * HOST_WOTS_TILE chains in ONE stride-4 SIMD call.
         pub_bulk.compress_chains_16_strided_trunc16(
-            &sc.raw[..N_CHAINS],
+            &sc.raw[..n_chains],
             t_wots_chain(layer, pos_start, 0, 0),
             4,
             u32::from(WOTS_STEPS),
-            &mut sc.cur[..N_CHAINS],
+            &mut sc.cur[..n_chains],
         );
     }
 
-    // Batched QuadFold64 across all `HOST_WOTS_TILE` leaves in the tile (`16 -> 4 -> 1`).
-    const M0: usize = HOST_WOTS_TILE * 16;
-    for l in 0..HOST_WOTS_TILE {
+    // Batched QuadFold64 across all `n_leaves` leaves in the batch (`16 -> 4 -> 1`).
+    let m0 = n_leaves * 16;
+    for l in 0..n_leaves {
         let base = t_wots_fold(layer, pos_start + l as u64, 0);
         for q in 0..16 {
             sc.ctrs[l * 16 + q] = base | (q as u64);
         }
     }
-    let (b0, r0) = sc.cur[..N_CHAINS].as_flattened().as_chunks::<64>();
-    debug_assert!(r0.is_empty() && b0.len() == M0);
-    pub_bulk.compress_many_at_trunc16(b0, &sc.ctrs[..M0], &mut sc.mid0[..M0]);
+    let (b0, r0) = sc.cur[..n_chains].as_flattened().as_chunks::<64>();
+    debug_assert!(r0.is_empty() && b0.len() == m0);
+    let th0 = if m0 >= 64 { pub_bulk } else { pub_oc };
+    th0.compress_many_at_trunc16(b0, &sc.ctrs[..m0], &mut sc.mid0[..m0]);
 
-    const M1: usize = HOST_WOTS_TILE * 4;
-    for l in 0..HOST_WOTS_TILE {
+    let m1 = n_leaves * 4;
+    for l in 0..n_leaves {
         let base = t_wots_fold(layer, pos_start + l as u64, 16);
         for q in 0..4 {
             sc.ctrs[l * 4 + q] = base | (q as u64);
         }
     }
-    let (b1, r1) = sc.mid0[..M0].as_flattened().as_chunks::<64>();
-    debug_assert!(r1.is_empty() && b1.len() == M1);
-    pub_bulk.compress_many_at_trunc16(b1, &sc.ctrs[..M1], &mut sc.mid1[..M1]);
+    let (b1, r1) = sc.mid0[..m0].as_flattened().as_chunks::<64>();
+    debug_assert!(r1.is_empty() && b1.len() == m1);
+    let th1 = if m1 >= 64 { pub_bulk } else { pub_oc };
+    th1.compress_many_at_trunc16(b1, &sc.ctrs[..m1], &mut sc.mid1[..m1]);
 
-    for l in 0..HOST_WOTS_TILE {
+    for l in 0..n_leaves {
         sc.ctrs[l] = t_wots_fold(layer, pos_start + l as u64, 20);
     }
-    let (b2, r2) = sc.mid1[..M1].as_flattened().as_chunks::<64>();
-    debug_assert!(r2.is_empty() && b2.len() == HOST_WOTS_TILE);
-    pub_bulk.compress_many_at_trunc16(b2, &sc.ctrs[..HOST_WOTS_TILE], leaves_out);
+    let (b2, r2) = sc.mid1[..m1].as_flattened().as_chunks::<64>();
+    debug_assert!(r2.is_empty() && b2.len() == n_leaves);
+    let th2 = if n_leaves >= 64 { pub_bulk } else { pub_oc };
+    th2.compress_many_at_trunc16(b2, &sc.ctrs[..n_leaves], leaves_out);
 }
 
-/// Build the full volatile-RAM top-layer `TopCache` (`h = 0..=14`) for canonical `[10, 10, 14]`.
+/// Reduce `1 << tile_h` leaves (`tile_h <= 8`) in `tree_cur[..1 << tile_h]` up `tile_h` levels,
+/// optionally capturing the authentication path for `local_target` into `auth_out`, and returning
+/// the subtree root at height `tile_h`.
 #[cfg(feature = "std")]
-pub(crate) fn build_top_cache(sk: &SecretKey) -> TopCache {
-    let mut nodes: Box<[[u8; N]; 2 * VOL_L2_LEAVES]> = vec![[0u8; N]; 2 * VOL_L2_LEAVES].into_boxed_slice().try_into().expect("fixed length");
+#[allow(clippy::too_many_arguments)]
+fn reduce_tile_in_place(
+    tree_cur: &mut [[u8; N]; HOST_WOTS_TILE],
+    tree_next: &mut [[u8; N]; HOST_WOTS_TILE / 2],
+    pub_bulk: &Compressor,
+    pub_oc: &Compressor,
+    layer: u8,
+    tree: u64,
+    full_hl: u8,
+    tile_h: usize,
+    tile_idx: u64,
+    target_opt: Option<usize>,
+    mut auth_out_opt: Option<&mut [u8]>,
+) -> [u8; N] {
+    debug_assert!(tile_h <= HOST_WOTS_TILE_H);
+    let mut stride = 1usize << tile_h;
+    let (mut src, mut dst): (&mut [[u8; N]], &mut [[u8; N]]) = (&mut tree_cur[..stride], &mut tree_next[..stride / 2]);
+    for h in 1..=tile_h {
+        if let (Some(target), Some(auth_out)) = (target_opt, auth_out_opt.as_deref_mut()) {
+            let sib = (target >> (h - 1)) ^ 1;
+            auth_out[(h - 1) * N..h * N].copy_from_slice(&src[sib]);
+        }
+        let np = stride / 2;
+        let (pairs, rem) = src[..stride].as_flattened().as_chunks::<32>();
+        debug_assert!(rem.is_empty() && pairs.len() == np);
+        let th = if np >= 64 { pub_bulk } else { pub_oc };
+        let u_base = tile_idx << (tile_h - h);
+        th.compress_many_32_sequential_trunc16(pairs, t_ht_node(layer, tree, full_hl, h as u8, u_base), &mut dst[..np]);
+        core::mem::swap(&mut src, &mut dst);
+        stride = np;
+    }
+    src[0]
+}
+
+/// Reduce the `h = p_cut + 1 ..= h_top` upper binary heap from populated frontier roots at
+/// `nodes[n_frontier .. 2 * n_frontier]` up to `nodes[1]`.
+#[cfg(feature = "std")]
+fn reduce_top_cache_upper(sk: &SecretKey, top_layer: u8, h_top: usize, p_cut: usize, nodes: &mut [[u8; N]]) {
     let pub_bulk = sk.pub_bulk();
     let pub_oc = sk.pub_on_core();
-
-    let mut sc = SigningWorkspace::new();
-    for (tile_idx, dst) in nodes[VOL_L2_LEAVES..].chunks_exact_mut(HOST_WOTS_TILE).enumerate() {
-        gen_wots_leaves_tile(&mut sc.tile, sk, &pub_bulk, &pub_oc, 2, (tile_idx * HOST_WOTS_TILE) as u64, None, dst);
-    }
-    drop(sc);
-
-    for h in 1..=VOL_H2 {
-        let np = 1usize << (VOL_H2 - h);
-        let child_start = 1usize << (VOL_H2 - h + 1);
-        let parent_start = 1usize << (VOL_H2 - h);
+    for h in (p_cut + 1)..=h_top {
+        let np = 1usize << (h_top - h);
+        let child_start = 2 * np;
+        let parent_start = np;
         let (parents, children) = nodes.split_at_mut(child_start);
         let (pairs, rem) = children[..2 * np].as_flattened().as_chunks::<32>();
         debug_assert!(rem.is_empty() && pairs.len() == np);
         let th = if np >= 64 { &pub_bulk } else { &pub_oc };
-        th.compress_many_32_sequential_trunc16(pairs, t_ht_node(2, 0, VOL_H2 as u8, h as u8, 0), &mut parents[parent_start..parent_start + np]);
+        th.compress_many_32_sequential_trunc16(pairs, t_ht_node(top_layer, 0, h_top as u8, h as u8, 0), &mut parents[parent_start..parent_start + np]);
     }
-
-    TopCache { nodes }
 }
 
-/// Sign one lower hypertree layer (`layer in 0..2`, `hl = 10`): builds all `1,024` leaves
-/// (capturing WOTS signature at `leaf` in one pass), emits `wots_sig || auth_path` into
-/// `layer_out`, and returns the subtree root.
+/// Populate a contiguous slice of `TopCache` frontier roots starting at subtree `start_sub`.
 #[cfg(feature = "std")]
 #[allow(clippy::too_many_arguments)]
-fn sign_lower_layer_host(
+fn compute_frontier_slice(
+    sc: &mut SigningWorkspace,
+    sk: &SecretKey,
+    top_layer: u8,
+    h_top: usize,
+    p_cut: usize,
+    start_sub: usize,
+    dst_frontier: &mut [[u8; N]],
+) {
+    let pub_oc = sk.pub_on_core();
+    let pub_th = sk.pub_bulk();
+    if p_cut <= HOST_WOTS_TILE_H {
+        let subs_per_tile = (HOST_WOTS_TILE >> p_cut).max(1);
+        for (chunk_idx, chunk) in dst_frontier.chunks_mut(subs_per_tile).enumerate() {
+            let cur_sub = start_sub + chunk_idx * subs_per_tile;
+            let n_subs = chunk.len();
+            let n_leaves = n_subs << p_cut;
+            let pos_start = (cur_sub as u64) << p_cut;
+            gen_wots_leaves_batch(&mut sc.tile, sk, &pub_th, &pub_oc, top_layer, pos_start, None, &mut sc.tree_cur[..n_leaves]);
+            if p_cut == 0 {
+                chunk.copy_from_slice(&sc.tree_cur[..n_leaves]);
+            } else {
+                let mut stride = n_leaves;
+                let (mut src, mut dst): (&mut [[u8; N]], &mut [[u8; N]]) = (&mut sc.tree_cur[..n_leaves], &mut sc.tree_next[..n_leaves / 2]);
+                for h in 1..=p_cut {
+                    let np = stride / 2;
+                    let (pairs, rem) = src[..stride].as_flattened().as_chunks::<32>();
+                    debug_assert!(rem.is_empty() && pairs.len() == np);
+                    let th = if np >= 64 { &pub_th } else { &pub_oc };
+                    let u_base = (cur_sub as u64) << (p_cut - h);
+                    th.compress_many_32_sequential_trunc16(pairs, t_ht_node(top_layer, 0, h_top as u8, h as u8, u_base), &mut dst[..np]);
+                    core::mem::swap(&mut src, &mut dst);
+                    stride = np;
+                }
+                debug_assert_eq!(stride, n_subs);
+                chunk.copy_from_slice(&src[..n_subs]);
+            }
+        }
+    } else {
+        let tiles_per_sub = 1u64 << (p_cut - HOST_WOTS_TILE_H);
+        let mut stack = [[0u8; N]; MAX_LAYER_HEIGHT as usize];
+        let mut pair = [0u8; 32];
+        for (rel_sub, dst_slot) in dst_frontier.iter_mut().enumerate() {
+            let sub_idx = (start_sub + rel_sub) as u64;
+            let mut root = [0u8; N];
+            for t in 0..tiles_per_sub {
+                let global_tile_idx = (sub_idx << (p_cut - HOST_WOTS_TILE_H)) + t;
+                let pos_start = global_tile_idx << HOST_WOTS_TILE_H;
+                gen_wots_leaves_batch(&mut sc.tile, sk, &pub_th, &pub_oc, top_layer, pos_start, None, &mut sc.tree_cur[..]);
+                let mut node = reduce_tile_in_place(
+                    &mut sc.tree_cur,
+                    &mut sc.tree_next,
+                    &pub_th,
+                    &pub_oc,
+                    top_layer,
+                    0,
+                    h_top as u8,
+                    HOST_WOTS_TILE_H,
+                    global_tile_idx,
+                    None,
+                    None,
+                );
+                let mut idx = t;
+                for h in HOST_WOTS_TILE_H..p_cut {
+                    if (idx & 1) == 0 {
+                        stack[h] = node;
+                        break;
+                    }
+                    pair[..N].copy_from_slice(&stack[h]);
+                    pair[N..].copy_from_slice(&node);
+                    let parent_local = idx >> 1;
+                    let parent_h = h + 1;
+                    let parent_global = (sub_idx << (p_cut - parent_h)) + parent_local;
+                    node = compress_at_16(&pub_oc, &pair, t_ht_node(top_layer, 0, h_top as u8, parent_h as u8, parent_global));
+                    idx = parent_local;
+                    if parent_h == p_cut {
+                        root = node;
+                    }
+                }
+            }
+            *dst_slot = root;
+        }
+    }
+}
+
+/// Build the volatile-RAM top-layer `TopCache` (`h = p_cut..=h_top`, bounded at `<= 512 KiB`)
+/// for `sk.shape()`, parallelizing across available CPU cores via `std::thread::scope` for large
+/// top trees (`h_top >= 12`).
+#[cfg(feature = "std")]
+pub(crate) fn build_top_cache(sk: &SecretKey) -> TopCache {
+    let shape = sk.shape();
+    let top_layer = (shape.layers() - 1) as u8;
+    let h_top = shape.height(top_layer as usize) as usize;
+    let p_cut = host_top_cache_p_cut(h_top);
+    let n_frontier = 1usize << (h_top - p_cut);
+    let mut nodes = vec![[0u8; N]; 2 * n_frontier].into_boxed_slice();
+    let frontier = &mut nodes[n_frontier..];
+
+    let n_leaves = 1u64 << h_top;
+    let avail = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+    let subs_unit = if p_cut <= HOST_WOTS_TILE_H { (HOST_WOTS_TILE >> p_cut).max(1) } else { 1 };
+    let n_workers = if n_leaves >= 4_096 && n_frontier >= 4 * subs_unit { avail.min(n_frontier / subs_unit) } else { 1 };
+
+    if n_workers <= 1 {
+        let mut sc = SigningWorkspace::new();
+        compute_frontier_slice(&mut sc, sk, top_layer, h_top, p_cut, 0, frontier);
+    } else {
+        // Dynamic work-stealing over tile-aligned frontier batches so heterogeneous P/E cores
+        // (e.g., Apple Silicon or hybrid x86) finish together with zero slow-core straggler tail.
+        let batch_subs = if p_cut <= HOST_WOTS_TILE_H {
+            let units_per_batch = (n_frontier / (subs_unit * n_workers)).clamp(1, 16);
+            units_per_batch * subs_unit
+        } else {
+            1
+        };
+        let work = std::sync::Mutex::new(frontier.chunks_mut(batch_subs).enumerate());
+        std::thread::scope(|scope| {
+            for _ in 0..n_workers {
+                scope.spawn(|| {
+                    let mut sc = SigningWorkspace::new();
+                    loop {
+                        let next = work.lock().expect("work queue poisoned").next();
+                        let Some((batch_idx, chunk)) = next else {
+                            break;
+                        };
+                        compute_frontier_slice(&mut sc, sk, top_layer, h_top, p_cut, batch_idx * batch_subs, chunk);
+                    }
+                });
+            }
+        });
+    }
+
+    reduce_top_cache_upper(sk, top_layer, h_top, p_cut, &mut nodes);
+    TopCache { h_top, p_cut, nodes }
+}
+
+/// Sign any subtree of height `sub_h` (`1 <= sub_h <= full_hl <= 40`) rooted at
+/// `(layer, tree, h = sub_h, u = sub_idx)` using caller-owned `SigningWorkspace` (`0` heap
+/// allocations), writing `wots_out` (`1,024` B) and `auth_out` (`sub_h * 16` B), and returning
+/// the subtree root.
+#[cfg(feature = "std")]
+#[allow(clippy::too_many_arguments)]
+fn sign_subtree_host(
     sc: &mut SigningWorkspace,
     sk: &SecretKey,
     pub_bulk: &Compressor,
     pub_oc: &Compressor,
     layer: u8,
     tree: u64,
-    leaf: usize,
+    full_hl: u8,
+    sub_h: usize,
+    sub_idx: u64,
+    local_target: u64,
     digest: &[u8; N],
-    layer_out: &mut [u8],
+    wots_out: &mut [u8],
+    auth_out: &mut [u8],
 ) -> [u8; N] {
-    assert_eq!(layer_out.len(), WOTS_LAYER_LEN + VOL_H0 * N);
-    let (wots_out, auth_out) = layer_out.split_at_mut(WOTS_LAYER_LEN);
-    let pos_base = tree << VOL_H0;
+    assert_eq!(wots_out.len(), WOTS_LAYER_LEN);
+    assert_eq!(auth_out.len(), sub_h * N);
+    debug_assert!(sub_h > 0 && sub_h <= full_hl as usize);
 
-    for (tile_idx, dst) in sc.tree_cur.chunks_exact_mut(HOST_WOTS_TILE).enumerate() {
-        let start = tile_idx * HOST_WOTS_TILE;
-        let cap = if leaf >= start && leaf < start + HOST_WOTS_TILE { Some((leaf - start, digest, &mut *wots_out)) } else { None };
-        gen_wots_leaves_tile(&mut sc.tile, sk, pub_bulk, pub_oc, layer, pos_base + start as u64, cap, dst);
+    if sub_h <= HOST_WOTS_TILE_H {
+        let n_leaves = 1usize << sub_h;
+        let pos_start = (tree << full_hl) + (sub_idx << sub_h);
+        let rel = local_target as usize;
+        gen_wots_leaves_batch(&mut sc.tile, sk, pub_bulk, pub_oc, layer, pos_start, Some((rel, digest, wots_out)), &mut sc.tree_cur[..n_leaves]);
+        return reduce_tile_in_place(&mut sc.tree_cur, &mut sc.tree_next, pub_bulk, pub_oc, layer, tree, full_hl, sub_h, sub_idx, Some(rel), Some(auth_out));
     }
 
-    let mut stride = VOL_LOWER_LEAVES;
-    let mut idx = leaf;
-    let (mut src, mut dst): (&mut [[u8; N]], &mut [[u8; N]]) = (&mut sc.tree_cur[..], &mut sc.tree_next[..]);
-    for h in 1..=VOL_H0 {
-        let sib = idx ^ 1;
-        auth_out[(h - 1) * N..h * N].copy_from_slice(&src[sib]);
-        let np = stride / 2;
-        let (pairs, rem) = src[..stride].as_flattened().as_chunks::<32>();
-        debug_assert!(rem.is_empty() && pairs.len() == np);
-        let th = if np >= 64 { pub_bulk } else { pub_oc };
-        th.compress_many_32_sequential_trunc16(pairs, t_ht_node(layer, tree, VOL_H0 as u8, h as u8, 0), &mut dst[..np]);
-        core::mem::swap(&mut src, &mut dst);
-        stride = np;
-        idx >>= 1;
+    let n_tiles = 1u64 << (sub_h - HOST_WOTS_TILE_H);
+    let target_tile = local_target >> HOST_WOTS_TILE_H;
+    let target_in_tile = (local_target & ((HOST_WOTS_TILE - 1) as u64)) as usize;
+    let mut stack = [[0u8; N]; MAX_LAYER_HEIGHT as usize];
+    let mut root = [0u8; N];
+    let mut pair = [0u8; 32];
+
+    for t in 0..n_tiles {
+        let global_tile_idx = (sub_idx << (sub_h - HOST_WOTS_TILE_H)) + t;
+        let pos_start = (tree << full_hl) + (global_tile_idx << HOST_WOTS_TILE_H);
+        let is_target_tile = t == target_tile;
+        let cap = if is_target_tile { Some((target_in_tile, digest, &mut *wots_out)) } else { None };
+        gen_wots_leaves_batch(&mut sc.tile, sk, pub_bulk, pub_oc, layer, pos_start, cap, &mut sc.tree_cur[..]);
+        let mut node = reduce_tile_in_place(
+            &mut sc.tree_cur,
+            &mut sc.tree_next,
+            pub_bulk,
+            pub_oc,
+            layer,
+            tree,
+            full_hl,
+            HOST_WOTS_TILE_H,
+            global_tile_idx,
+            is_target_tile.then_some(target_in_tile),
+            is_target_tile.then_some(&mut auth_out[..HOST_WOTS_TILE_H * N]),
+        );
+        let mut idx = t;
+        for h in HOST_WOTS_TILE_H..sub_h {
+            let target_at_h = local_target >> h;
+            if idx == (target_at_h ^ 1) {
+                auth_out[h * N..(h + 1) * N].copy_from_slice(&node);
+            }
+            if (idx & 1) == 0 {
+                stack[h] = node;
+                break;
+            }
+            pair[..N].copy_from_slice(&stack[h]);
+            pair[N..].copy_from_slice(&node);
+            let parent_local = idx >> 1;
+            let parent_h = h + 1;
+            let parent_global = (sub_idx << (sub_h - parent_h)) + parent_local;
+            node = compress_at_16(pub_oc, &pair, t_ht_node(layer, tree, full_hl, parent_h as u8, parent_global));
+            idx = parent_local;
+            if parent_h == sub_h {
+                root = node;
+            }
+        }
     }
-    src[0]
+    root
 }
 
-/// Sign the canonical Volatile `[10, 10, 14]` hypertree using `top_cache` for Layer 2,
-/// writing all WOTS signatures and Merkle auth paths into `ht_out`.
+/// Sign any Option 3 hypertree (`1 <= d <= 4, 8 <= H <= 46`) using `top_cache` for the top layer
+/// (`d - 1`), writing all WOTS signatures and Merkle auth paths into `ht_out`.
 #[cfg(feature = "std")]
 pub(crate) fn sign_hypertree_host(sc: &mut SigningWorkspace, sk: &SecretKey, top_cache: &TopCache, j: u64, fors_root: [u8; N], ht_out: &mut [u8]) {
     let pub_bulk = sk.pub_bulk();
     let pub_oc = sk.pub_on_core();
-    let coords = HtCoords::from_j(j);
+    let shape = sk.shape();
+    let d = shape.layers();
+    let top_layer = d - 1;
 
+    let mut cur_digest = fors_root;
+    let mut rem = j;
     let mut off = 0usize;
-    let l0_len = WOTS_LAYER_LEN + VOL_H0 * N;
-    let l0_root = sign_lower_layer_host(sc, sk, &pub_bulk, &pub_oc, 0, coords.tree0, coords.leaf0, &fors_root, &mut ht_out[off..off + l0_len]);
-    off += l0_len;
 
-    let l1_len = WOTS_LAYER_LEN + VOL_H1 * N;
-    let l1_root = sign_lower_layer_host(sc, sk, &pub_bulk, &pub_oc, 1, coords.tree1, coords.leaf1, &l0_root, &mut ht_out[off..off + l1_len]);
-    off += l1_len;
+    for l in 0..top_layer {
+        let hl = shape.height(l) as usize;
+        let leaf = rem & ((1u64 << hl) - 1);
+        let tree = rem >> hl;
+        rem = tree;
+        let layer_len = WOTS_LAYER_LEN + hl * N;
+        let (wots_out, auth_out) = ht_out[off..off + layer_len].split_at_mut(WOTS_LAYER_LEN);
+        cur_digest = sign_subtree_host(sc, sk, &pub_bulk, &pub_oc, l as u8, tree, hl as u8, hl, 0, leaf, &cur_digest, wots_out, auth_out);
+        off += layer_len;
+    }
 
-    let l2_len = WOTS_LAYER_LEN + VOL_H2 * N;
-    let (wots2, auth2) = ht_out[off..off + l2_len].split_at_mut(WOTS_LAYER_LEN);
-    let mut cur = [[0u8; N]; WOTS_LEN];
-    sk.wots_prf_range(false, 2, coords.leaf2 as u64, 0, &mut cur);
-    wots_advance_and_capture(&pub_oc, 2, coords.leaf2 as u64, &l1_root, &mut cur, wots2);
-    top_cache.write_auth_path(coords.leaf2, auth2);
-    off += l2_len;
+    let h_top = shape.height(top_layer) as usize;
+    let leaf_top = rem;
+    let top_len = WOTS_LAYER_LEN + h_top * N;
+    let (wots_top, auth_top) = ht_out[off..off + top_len].split_at_mut(WOTS_LAYER_LEN);
+    let p_cut = top_cache.p_cut();
+    if p_cut == 0 {
+        let mut cur = [[0u8; N]; WOTS_LEN];
+        sk.wots_prf_range(false, top_layer as u8, leaf_top, 0, &mut cur);
+        wots_advance_and_capture(&pub_oc, top_layer as u8, leaf_top, &cur_digest, &mut cur, wots_top);
+        top_cache.write_upper_auth_path(leaf_top as usize, auth_top);
+    } else {
+        let sub_idx = leaf_top >> p_cut;
+        let local_target = leaf_top & ((1u64 << p_cut) - 1);
+        let (lower_auth, upper_auth) = auth_top.split_at_mut(p_cut * N);
+        let sub_root =
+            sign_subtree_host(sc, sk, &pub_bulk, &pub_oc, top_layer as u8, 0, h_top as u8, p_cut, sub_idx, local_target, &cur_digest, wots_top, lower_auth);
+        if !ct_eq(&sub_root, top_cache.frontier(sub_idx as usize)) {
+            fail_stop();
+        }
+        top_cache.write_upper_auth_path(sub_idx as usize, upper_auth);
+    }
+    off += top_len;
     debug_assert_eq!(off, ht_out.len());
 }
 

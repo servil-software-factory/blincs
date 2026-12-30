@@ -132,7 +132,7 @@ fn shape4_and_header_upfront_negative_controls() {
         *b = 0x20u8.wrapping_add(i as u8);
     }
     let vk_raw = [0x33u8; 24];
-    let shape = Shape::VOLATILE_10_10_14;
+    let shape = Shape::DEFAULT;
     let pub_th = Compressor::new(Mode::Keyed(&p)).on_this_core();
     let mut expected60 = [0u8; 60];
     expected60[0..32].copy_from_slice(&r);
@@ -196,8 +196,10 @@ fn quorum_thresholds_exact_u128_and_dual_short_circuit() {
     assert!(Threshold::AtLeastTwoThirds.meets(2 * q_r1 + 1, t_r1));
     assert!(Threshold::StrictTwoThirds.meets(2 * q_r1 + 1, t_r1));
 
-    assert_eq!(Shape::VOLATILE_10_10_14.height(3), 0);
-    assert_eq!(Shape::VOLATILE_10_10_14.height(99), 0);
+    assert_eq!(Shape::DEFAULT.height(2), 0);
+    assert_eq!(Shape::DEFAULT.height(3), 0);
+    assert_eq!(Shape::DEFAULT.height(99), 0);
+    assert_eq!(Shape::EMBEDDED.height(2), 0);
 
     // 2. Real signature quorum tests with dual-direction short-circuit proofs
     let kats = load_kats();
@@ -351,11 +353,12 @@ fn blake3_0210_compressor_api_and_tamper_rejection() {
 
 #[test]
 fn verify_batch_distinct_salts_mixed_keys_long_messages_and_single_bit_tampers() {
-    use blincs::SigningKey;
+    use blincs::{SigningKey, pack_core_secret};
     blincs::initialize();
 
-    let sk1 = SigningKey::from_seed(&[0x41u8; 32]);
-    let sk2 = SigningKey::from_seed(&[0x42u8; 32]);
+    // Mix Embedded [9, 13] (33 sigs) and Default [10, 22] (4 sigs) in the same batch.
+    let sk1 = SigningKey::from_core_secret(&pack_core_secret(Shape::EMBEDDED, &[0x41u8; 32])).unwrap();
+    let sk2 = SigningKey::from_core_secret(&pack_core_secret(Shape::DEFAULT, &[0x42u8; 32])).unwrap();
     let vk1 = sk1.verifying_key();
     let vk2 = sk2.verifying_key();
     let ctx = b"BLINCS-batch-test";
@@ -374,27 +377,27 @@ fn verify_batch_distinct_salts_mixed_keys_long_messages_and_single_bit_tampers()
         let sigs2: Vec<_> = (0u8..4).map(|_| sk2.sign(&mut ws, &rng, ctx, msg)).collect();
 
         for len in [0usize, 1, 2, 3, 4, 5, 8, 9, 15, 16, 17, 32, 33] {
-            let items: Vec<_> = sigs1[..len].iter().map(|s| (vk1, s.as_bytes().as_slice())).collect();
+            let items: Vec<_> = sigs1[..len].iter().map(|s| (vk1, s.as_bytes())).collect();
             assert_eq!(verify_batch(&items, ctx, msg), Ok(()), "valid same-key batch len={len} msg_len={}", msg.len());
         }
 
         // Mixed runs combining batched same-key runs and isolated distinct-key items.
         let mixed = [
-            (vk1, sigs1[0].as_bytes().as_slice()),
-            (vk1, sigs1[1].as_bytes().as_slice()),
-            (vk2, sigs2[0].as_bytes().as_slice()),
-            (vk1, sigs1[2].as_bytes().as_slice()),
-            (vk1, sigs1[3].as_bytes().as_slice()),
-            (vk1, sigs1[4].as_bytes().as_slice()),
-            (vk2, sigs2[1].as_bytes().as_slice()),
-            (vk2, sigs2[2].as_bytes().as_slice()),
-            (vk2, sigs2[3].as_bytes().as_slice()),
+            (vk1, sigs1[0].as_bytes()),
+            (vk1, sigs1[1].as_bytes()),
+            (vk2, sigs2[0].as_bytes()),
+            (vk1, sigs1[2].as_bytes()),
+            (vk1, sigs1[3].as_bytes()),
+            (vk1, sigs1[4].as_bytes()),
+            (vk2, sigs2[1].as_bytes()),
+            (vk2, sigs2[2].as_bytes()),
+            (vk2, sigs2[3].as_bytes()),
         ];
         assert_eq!(verify_batch(&mixed, ctx, msg), Ok(()), "mixed valid batch msg_len={}", msg.len());
 
         // Single-bit tamper in first, middle, and last slots of a 16-sig batched run
         // across header R, FORS, WOTS, and HT regions must be rejected.
-        let base_items: Vec<_> = sigs1[..16].iter().map(|s| (vk1, s.as_bytes().as_slice())).collect();
+        let base_items: Vec<_> = sigs1[..16].iter().map(|s| (vk1, s.as_bytes())).collect();
         for bad_slot in [0usize, 3, 7, 15] {
             for flip_off in [40usize, 100, 2600, sigs1[bad_slot].as_bytes().len() - 1] {
                 let mut tampered = sigs1[bad_slot].as_bytes().to_vec();
@@ -418,11 +421,11 @@ fn verify_batch_distinct_salts_mixed_keys_long_messages_and_single_bit_tampers()
 
 #[test]
 fn verify_batch_noncontiguous_interleaved_window_boundary_and_tampers() {
-    use blincs::SigningKey;
+    use blincs::{SigningKey, pack_core_secret};
     blincs::initialize();
 
-    let sk1 = SigningKey::from_seed(&[0x41u8; 32]);
-    let sk2 = SigningKey::from_seed(&[0x42u8; 32]);
+    let sk1 = SigningKey::from_core_secret(&pack_core_secret(Shape::EMBEDDED, &[0x41u8; 32])).unwrap();
+    let sk2 = SigningKey::from_core_secret(&pack_core_secret(Shape::EMBEDDED, &[0x42u8; 32])).unwrap();
     let vk1 = sk1.verifying_key();
     let vk2 = sk2.verifying_key();
     let ctx = b"BLINCS-noncontig-batch-test";
@@ -443,8 +446,8 @@ fn verify_batch_noncontiguous_interleaved_window_boundary_and_tampers() {
         // single-bit tampers / wrong VKs in interior, peer, and post-boundary slots must fail.
         let mut interleaved: Vec<_> = Vec::with_capacity(66);
         for i in 0..33 {
-            interleaved.push((vk1, sigs1[i].as_bytes().as_slice()));
-            interleaved.push((vk2, sigs2[i % sigs2.len()].as_bytes().as_slice()));
+            interleaved.push((vk1, sigs1[i].as_bytes()));
+            interleaved.push((vk2, sigs2[i % sigs2.len()].as_bytes()));
         }
         assert_eq!(verify_batch(&interleaved, ctx, msg), Ok(()), "non-contiguous interleaved batch must pass");
         for bad_slot in [1usize, 2, 17, 62, 63, 64, 65] {

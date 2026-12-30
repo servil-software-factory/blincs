@@ -2,7 +2,11 @@
 
 # BLINCS (`blincs` & `blincs-verify`)
 
-This repository implements **BLINCS** (**Option 3 + Design X**, strictly Volatile-side signing with a unified `#![no_std]` verifier) in Rust. **SLINCS** is a framework for stateless post-quantum signatures, and **BLINCS** instantiates it with unmodified keyed BLAKE3 (`24`-byte verifying keys, `5,972`-byte canonical Volatile `[10, 10, 14]` signatures, `515` short-message Verify compressions, and a `10^9`-signature per-key signing budget). For the current protocol definition see [`servil-software-factory/blincs-paper#162`](https://github.com/servil-software-factory/blincs-paper/issues/162) (the older PDFs on the [BLINCS portal](https://servil-software-factory.github.io/blincs-paper/) are superseded pending updated publication).
+This repository implements **BLINCS** (**Option 3 + Design X**, strictly Volatile-side signing with a unified `#![no_std]` verifier) in Rust. **SLINCS** is a framework for stateless post-quantum signatures, and **BLINCS** instantiates it with unmodified keyed BLAKE3 (`24`-byte binary verifying keys, `36`-byte indivisible Core Secrets derived via a two-step isolated `master` KDF `0xE:5 -> 0xE:4/1/0`, and two official `d = 2` profiles plus Expert Mode across `1 <= d <= 4, 8 <= H <= 46`):
+- **Default (`Shape::DEFAULT` = `[10, 22]`):** `4,916`-byte signature, `403` short-message Verify compressions, `284.9 M`-signature 128-bit cap, `512 KiB` RAM top-tree cache (`256 KiB` serialized frontier).
+- **Embedded (`Shape::EMBEDDED` = `[9, 13]`):** `4,756`-byte signature, `393` short-message Verify compressions, `278k`-signature 128-bit cap, `4 KiB` RAM / `2 KiB` Flash (`#![no_std]` `CompactSigningKey`).
+
+For the current protocol definition see [`servil-software-factory/blincs-paper#162`](https://github.com/servil-software-factory/blincs-paper/issues/162) (the older PDFs on the [BLINCS portal](https://servil-software-factory.github.io/blincs-paper/) are superseded pending updated publication).
 
 ## Contract
 
@@ -10,46 +14,47 @@ What callers and operators may rely on — and what stays internal (full operato
 
 - **Wire format & verification:** `VerifyingKey::verify` and `blincs-verify` fail closed (`Result<(), VerifyError>`) on every malformed header, context mismatch (`ctx.len() <= 255`), or invalid signature across `8 <= H <= 46`, with zero heap allocations and zero lookup tables.
 - **Signing & fail-stop safety:** Every signing entry point runs mandatory pre-release `VerifyCore` before returning a signature. On an internal self-check or cache invariant failure, the process terminates immediately with zero fail-stop I/O (crash-only: `std::process::abort()` under `std`, trapping panic under `#![no_std]`). Streaming `sign_with` reads the input twice and returns `Err(SignError::StreamChanged)` if bytes or length change between passes; messages exceeding `u64::MAX` bytes panic immediately.
-- **Caller obligations:** Authenticate `VerifyingKey` out-of-band, stay within `10^9` total signatures per key across all replicas, provision `blincs.salt` privately (or supply fresh 32-byte TRNG entropy to `CompactSigningKey`), and build production signers with `panic = "abort"` (see [`SECURITY.md`](SECURITY.md)).
+- **Caller obligations:** Authenticate `VerifyingKey` out-of-band, stay within your profile's stateless signing cap (`284.9 M` for Default `[10, 22]`, `278k` for Embedded `[9, 13]`) across all replicas, provision `blincs.salt` privately (or supply fresh 32-byte TRNG entropy to `CompactSigningKey`), and build production signers with `panic = "abort"` (see [`SECURITY.md`](SECURITY.md)).
 - **What stays internal:** Pre-1.0 Rust APIs may evolve between minor releases; internal top-tree cache layouts (`TopCache`), private helper modules, and diagnostic error prose are internal implementation details rather than stable contracts.
 
 ## Rust API Terminology
 
 | Rust type | Protocol object | Size / Role |
 |---|---|---|
-| `SigningKey` | Host wide-SIMD Volatile signing key | 32-byte master seed + 512 KiB RAM cache |
-| `CompactSigningKey` | `#![no_std]` zero-alloc Volatile signing key | 32-byte master seed + 2 KiB external cache |
+| `SigningKey` | Host wide-SIMD signing key (`Default`, `Embedded`, `Expert`) | 36-byte Core Secret + `<= 512 KiB` RAM cache |
+| `CompactSigningKey` | `#![no_std]` zero-alloc Embedded `[9, 13]` signing key | 36-byte Core Secret + `2 KiB` Flash / `4 KiB` RAM cache |
 | `VerifyingKey` | Hashed verifying key (`H_VK`) | 24 raw bytes (no built-in text codec) |
-| `Signature` | Owned BLINCS wire signature | 5,972 bytes for canonical `[10, 10, 14]` |
+| `Signature` | Owned validated BLINCS wire signature | `4,916 B` Default `[10, 22]`, `4,756 B` Embedded `[9, 13]`, or Expert |
+| `Shape` | Validated pure-geometry `shape4` descriptor | `Shape::DEFAULT`, `Shape::EMBEDDED`, or `Shape::new(&[...])` |
 | `StreamVerifier` | Streaming single-pass verifier | Zero-alloc stack state (`std::io::Write` with `std`) |
 | `quorum` | Weighted-threshold quorum & batch verifier | Generic `Threshold`, `WeightedKey`, `IndexedSignature` |
 
 ## Quick Start
 
 A signing host keeps **two separate private files**:
-1. **Your signing key seed** (32 bytes, from `sk.seed()`) — keep secret and back up with your other key material.
+1. **Your indivisible 36-byte Core Secret** (`shape4(4) || entropy(32)`, from `sk.core_secret()`) — keep secret and back up with your other key material; it deterministically recovers `Default`, `Embedded`, or any `Expert` key without probing.
 2. **A per-host randomness state file** (`blincs.salt`, 32 bytes, `0600` on Unix) — provision once with `Randomness::create`, then rotate on every process startup with `Randomness::initialize`.
 
 ```rust
-use blincs::{Randomness, SEED_LEN, Signature, SigningKey, SigningWorkspace, VERIFYING_KEY_LEN, VerifyingKey};
+use blincs::{CORE_SECRET_LEN, Randomness, Signature, SigningKey, SigningWorkspace, VERIFYING_KEY_LEN, VerifyingKey};
 
 const SALT_PATH: &str = "/var/lib/myapp/blincs.salt";
 
 // 1. One-time host provisioning (run once when setting up a host; fails if the file exists):
-fn provision_host() -> std::io::Result<([u8; SEED_LEN], [u8; VERIFYING_KEY_LEN])> {
+fn provision_host() -> std::io::Result<([u8; CORE_SECRET_LEN], [u8; VERIFYING_KEY_LEN])> {
     blincs::initialize();
     Randomness::create(SALT_PATH)?;
     let rng = Randomness::initialize(SALT_PATH)?;
-    let sk = SigningKey::generate(&rng);
-    // Persist `saved_seed` privately and distribute `pinned_vk` out-of-band.
-    Ok((*sk.seed(), *sk.verifying_key().as_bytes()))
+    let sk = SigningKey::generate(&rng); // Official Default [10, 22]
+    // Persist `core_secret` privately and distribute `pinned_vk` out-of-band.
+    Ok((*sk.core_secret(), *sk.verifying_key().as_bytes()))
 }
 
 // 2. Ordinary process startup (fails closed if `SALT_PATH` is missing or unsafe):
-fn run_signer(saved_seed: &[u8; SEED_LEN], pinned_vk: [u8; VERIFYING_KEY_LEN]) -> Result<(), Box<dyn std::error::Error>> {
+fn run_signer(saved_secret: &[u8; CORE_SECRET_LEN], pinned_vk: [u8; VERIFYING_KEY_LEN]) -> Result<(), Box<dyn std::error::Error>> {
     blincs::initialize();
     let rng = Randomness::initialize(SALT_PATH)?;
-    let sk = SigningKey::from_seed(saved_seed);
+    let sk = SigningKey::from_core_secret(saved_secret)?;
     let mut ws = SigningWorkspace::new();
 
     // Sign an in-memory message with explicit context framing (0..=255 B ctx):
@@ -82,10 +87,10 @@ The `quorum` module provides generic weighted-threshold verification (`Threshold
 
 ## Runtime Profile & Platforms
 
-- **Memory:** Host `SigningKey` keeps a `512 KiB` rebuildable top-layer Merkle cache (`h = 0..=14`); callers allocate an explicit `648 KiB` `SigningWorkspace` per signing thread (reused sequentially by FORS and hypertree signing, with zero hidden thread-local state). `VerifyingKey::verify` and `crates/blincs-verify` are stack-only (`0 B` heap, `0 B` lookup tables). `#![no_std]` `CompactSigningKey` uses `0 B` heap, exports a `2 KiB` persistent top-layer frontier cache (`COMPACT_CACHE_LEN`, `128` `h = 7` roots) for external Flash storage, and expands it to `h = 7..=14` in RAM.
+- **Memory:** Host `SigningKey` keeps a bounded `<= 512 KiB` rebuildable top-layer Merkle cache (`h = 8..=22` for Default `[10, 22]`, `256 KiB` serialized frontier for sub-millisecond reload via `from_core_secret_and_cache`; `h = 0..=13` / `256 KiB` RAM for host Embedded `[9, 13]`); parallel keygen transiently allocates one `630 KiB` workspace per worker thread and releases it before returning. Callers allocate an explicit `630 KiB` `SigningWorkspace` per signing thread (reused sequentially across FORS and hypertree signing for all profiles with zero hidden thread-local state). `VerifyingKey::verify` and `crates/blincs-verify` are stack-only (`0 B` heap, `0 B` lookup tables). `#![no_std]` `CompactSigningKey` (Embedded `[9, 13]`) uses `0 B` heap, exports a `2 KiB` persistent top-layer frontier cache (`COMPACT_CACHE_LEN`, `128` `h = 6` roots) for external Flash storage, and expands it to `4 KiB` (`h = 6..=13`) in RAM.
 - **Streaming & `#![no_std]`:** `SigningKey::sign_with` calls the message closure twice and returns `Err(SignError::StreamChanged)` if the stream changes between passes; `VerifyingKey::verifier` returns a single-pass `StreamVerifier` (`blincs_verify::Verifier`, implementing `std::io::Write` under `std`).
 - **Platforms:** Host (`std`): Linux (`x86_64`, `aarch64`, `riscv64`), macOS (`aarch64`), Windows (`x86_64`). `#![no_std]`: bare-metal `x86_64`, `aarch64`, `riscv64`, and Arm Cortex-M33/M55 (`thumbv8m.main-none-eabi{,hf}`).
-- **Signing budget & fault hardening:** Rotate each key within **10^9 (one billion) signatures** across all replicas, and see [`SECURITY.md`](SECURITY.md) for randomness, `glitch-hardening`, and crash-only rules.
+- **Signing budget & fault hardening:** Rotate each key within your profile's 128-bit stateless cap (**`284.9 M`** signatures for Default `[10, 22]`, **`278k`** for Embedded `[9, 13]`) across all replicas, and see [`SECURITY.md`](SECURITY.md) for randomness, `glitch-hardening`, and crash-only rules.
 
 ## Documentation
 
