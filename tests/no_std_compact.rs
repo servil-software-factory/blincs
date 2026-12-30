@@ -11,8 +11,10 @@ fn no_std_compact_signing_key_roundtrip() {
     let msg = b"BLINCS vNext Option 3 Volatile [10,10,14] canonical KAT";
     let sk = CompactSigningKey::from_seed(&seed);
     let vk: VerifyingKey = sk.verifying_key();
-    assert_eq!(vk.to_string(), "uohv3ofcqfx4iv6yytddnopk3xnsgi5b7v6ppra");
-    assert_eq!("uohv3ofcqfx4iv6yytddnopk3xnsgi5b7v6ppra".parse::<VerifyingKey>().unwrap(), vk);
+    let want_vk: [u8; 24] =
+        [0xa3, 0x8f, 0x5d, 0xb8, 0xa2, 0x81, 0x6f, 0xc4, 0x57, 0xd8, 0xc4, 0xc6, 0x36, 0xb9, 0xea, 0xdd, 0xdb, 0x23, 0x23, 0xa1, 0xfd, 0x7c, 0xf7, 0xc4];
+    assert_eq!(vk.as_bytes(), &want_vk);
+    assert_eq!(VerifyingKey::try_from(want_vk.as_slice()), Ok(vk));
 
     let cache = sk.cache_bytes();
     assert_eq!(cache.len(), blincs::COMPACT_CACHE_LEN);

@@ -7,9 +7,8 @@
 //! [`blincs_verify`] that verifies all valid Option 3 + Design X wire signatures across
 //! `8 <= H <= 46`.
 //!
-//! - **Verifying key ([`VerifyingKey`]):** 24 bytes
-//!   (`BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`), canonical 39-character lowercase
-//!   RFC 4648 Base32.
+//! - **Verifying key ([`VerifyingKey`]):** 24 raw bytes
+//!   (`BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`).
 //! - **Canonical Volatile profile (`[10, 10, 14]`):** `5,972`-byte signature, `515` short-message
 //!   Verify compressions, `10^9`-signature per-key budget.
 //! - **Weighted quorum & batch verification ([`quorum`]):** Exact `u128` threshold verification
@@ -82,8 +81,7 @@ mod params;
 mod randomness;
 
 pub use blincs_verify::{
-    InvalidVerifyingKey, MAX_CTX_LEN, SALT_LEN, VERIFYING_KEY_BASE32_LEN, VERIFYING_KEY_LEN, VOLATILE_SIG_LEN, Verifier as StreamVerifier, VerifyError,
-    VerifyingKey, quorum,
+    InvalidVerifyingKey, MAX_CTX_LEN, SALT_LEN, VERIFYING_KEY_LEN, VOLATILE_SIG_LEN, Verifier as StreamVerifier, VerifyError, VerifyingKey, quorum,
 };
 pub use compact::{CompactSigningKey, InvalidCompactCache};
 #[cfg(feature = "std")]
@@ -382,7 +380,6 @@ mod kat_tests {
         let ctx = from_hex(&field("ctx"));
         let msg = from_hex(&field("msg"));
         let vk_bytes: [u8; 24] = from_hex(&field("vk")).try_into().unwrap();
-        let vk_b32 = field("vk_b32");
         let want_sig = from_hex(&field("sig"));
 
         initialize();
@@ -390,7 +387,6 @@ mod kat_tests {
         let mut ws = SigningWorkspace::new();
         let vk = VerifyingKey::from_bytes(vk_bytes);
         assert_eq!(sk.verifying_key(), vk);
-        assert_eq!(sk.verifying_key().to_string(), vk_b32);
 
         let sig = sk.sign_deterministic_kat(&mut ws, &opt_rand, &ctx, &msg);
         assert_eq!(sig.as_bytes().len(), VOLATILE_SIG_LEN);

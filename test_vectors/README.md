@@ -2,7 +2,7 @@
 
 # Canonical BLINCS Option 3 + Design X Test Vectors
 
-Canonical byte-for-byte test vectors for **BLINCS** (**Option 3 + Design X**: `32 B` master seed, `24 B` hashed verifying key `H_VK = BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]` with 39-character lowercase RFC 4648 Base32, self-describing `shape4` header across `8 <= H <= 46`, unified binary `FORS` `F2(11 x 2^12)` + 4-call `Fold11`, zero-table `WOTS-MT` `w = 5, L = 64, S = 89` + `QuadFold64`, and `5,972`-byte canonical Volatile `[10, 10, 14]` wire layout).
+Canonical byte-for-byte test vectors for **BLINCS** (**Option 3 + Design X**: `32 B` master seed, `24 B` hashed verifying key `H_VK = BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`, self-describing `shape4` header across `8 <= H <= 46`, unified binary `FORS` `F2(11 x 2^12)` + 4-call `Fold11`, zero-table `WOTS-MT` `w = 5, L = 64, S = 89` + `QuadFold64`, and `5,972`-byte canonical Volatile `[10, 10, 14]` wire layout). The `vk_b32` field in `blincs_opt3_designx_kat.json` is informational only; `blincs-verify` and `blincs` operate strictly on raw 24-byte `vk` values with no built-in text codec.
 
 All 6 vectors in `blincs_opt3_designx_kat.json` are checked across:
 1. Host `blincs::SigningKey` (Volatile shapes)

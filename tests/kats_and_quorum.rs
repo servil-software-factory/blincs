@@ -18,7 +18,6 @@ struct Kat {
     ctx: Vec<u8>,
     msg: Vec<u8>,
     vk: [u8; 24],
-    vk_b32: String,
     sig: Vec<u8>,
 }
 
@@ -42,7 +41,6 @@ fn load_kats() -> Vec<Kat> {
             ctx: from_hex(&field("ctx")),
             msg: from_hex(&field("msg")),
             vk: from_hex(&field("vk")).try_into().unwrap(),
-            vk_b32: field("vk_b32"),
             sig: from_hex(&field("sig")),
         });
     }
@@ -57,9 +55,8 @@ fn verify_all_six_canonical_option3_designx_kats_slice_and_stream() {
         let shape = Shape::from_bytes(k.shape4).expect("valid KAT shape4");
         assert_eq!(k.sig.len(), shape.sig_len(), "sig_len mismatch for {}", k.name);
         let vk = VerifyingKey::from_bytes(k.vk);
-        assert_eq!(vk.to_string(), k.vk_b32, "Base32 mismatch for {}", k.name);
-        assert_eq!(VerifyingKey::from_base32(&k.vk_b32).unwrap(), vk);
-        assert_eq!(k.vk_b32.parse::<VerifyingKey>().unwrap(), vk);
+        assert_eq!(VerifyingKey::try_from(k.vk.as_slice()), Ok(vk));
+        assert_eq!(vk.as_bytes(), &k.vk);
 
         // 1. Slice verification
         vk.verify(&k.ctx, &k.msg, &k.sig).unwrap_or_else(|e| panic!("KAT {} failed slice verify: {e}", k.name));
@@ -112,8 +109,6 @@ fn shape4_and_header_upfront_negative_controls() {
     let s_top = Shape::new(&[8, 26]).unwrap();
     assert_eq!((s_top.header_len(), s_top.sig_len()), (68, 4_948));
 
-    assert!(VerifyingKey::from_base32("uohv3ofcqfx4iv6yytddnopk3xnsgi5b7v6pprb").is_err());
-    assert!(VerifyingKey::from_base32("UOHV3OFCQFX4IV6YYTDDNOPK3XNSGI5B7V6PPRA").is_err());
     assert_eq!(VerifyingKey::try_from(&[0u8; 23][..]), Err(InvalidVerifyingKey));
     assert_eq!(VerifyingKey::try_from(&[0u8; 25][..]), Err(InvalidVerifyingKey));
     assert_eq!(core::mem::size_of::<WeightedKey>(), 32);
