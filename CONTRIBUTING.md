@@ -8,12 +8,12 @@
 QUALITY.md              Verification layers, Causal Testing, and reproduction commands
 SECURITY.md             Threat model, operational boundaries, and verified KAT digests
 src/
-  lib.rs                Public API (SigningKey, Signature, MalformedSignature, SignError, re-exports)
-  params.rs             Option 3 + Design X parameters, host shape limits, SecretKey isolation
+  lib.rs                Public API (SigningKey, Signature, Shape, InvalidCoreSecret, InvalidCache, SignError, re-exports)
+  params.rs             Option 3 + Design X parameters, 36 B Core Secret, 2-step master KDF, SecretKey isolation
   content.rs            Context-framed keyed-BLAKE3 (HPRF / H_MSG) for slices & 2-pass streams
   few_time.rs           Unified binary FORS F2(11 x 2^12) signer (host wide-SIMD + compact streaming)
-  one_time.rs           WOTS-MT (w=5, L=64, S=89) & hypertree signer, 512 KiB host TopCache
-  compact.rs            Zero-allocation #![no_std] CompactSigningKey (2 KiB Flash frontier cache of h=7 roots)
+  one_time.rs           WOTS-MT (w=5, L=64, S=89) & profile-generic hypertree signer, <= 512 KiB host TopCache
+  compact.rs            Zero-allocation #![no_std] CompactSigningKey (Embedded [9, 13], 2 KiB Flash / 4 KiB RAM cache of h=6 roots)
   randomness.rs         Atomic 32-byte state file (create, initialize), OS CSPRNG FFI, fast-key-erasure ratchet
 crates/
   blincs-verify/        Standalone #![no_std], #![forbid(unsafe_code)], zero-alloc verifier + generic quorum module
@@ -38,9 +38,9 @@ audits/                 Unedited cross-family review reports
 
 - **Simplicity & immediate deletion:** prefer one clear mechanism with the fewest runtime cases and fewest new concepts. Finish changes in one landing and delete superseded code immediately.
 - **Types carry their rules:** keep invariants behind private fields, checked constructors, and purpose-built newtypes so invalid states are unwriteable; fail stop in release builds on broken invariants.
-- **Minimal audited `unsafe` / minimal third-party deps:** root `blincs` enforces `#![deny(unsafe_code)]` (allowing only the audited Linux `getrandom(2)` / macOS `getentropy(2)` / Windows `BCryptGenRandom` FFI wrapper in `src/randomness.rs`), while `crates/blincs-verify` enforces `#![forbid(unsafe_code)]`, with `[workspace.lints]` denying `unused_must_use`, `unreachable_patterns`, and `clippy::correctness`. In a build with default features, `blake3-servil-core` is the only direct third-party dependency of both crates. Opt-in Cargo feature `signature` adds the RustCrypto crate `signature` 3 to `blincs`. `crates/blincs-verify` depends on `blake3-servil-core` only.
+- **Minimal audited `unsafe` / minimal third-party deps:** root `blincs` enforces `#![deny(unsafe_code)]` (allowing only the audited Linux `getrandom(2)` / macOS `getentropy(2)` / Windows `BCryptGenRandom` FFI wrapper in `src/randomness.rs`), while `crates/blincs-verify` enforces `#![forbid(unsafe_code)]`, with `[workspace.lints]` denying `unused_must_use`, `unreachable_patterns`, and `clippy::correctness`. Under `default-features = false` (`#![no_std]`), `blake3-servil-core` is the only direct third-party dependency of both crates; the default `std` feature adds the RustCrypto crate `signature` 3 to `blincs`. `crates/blincs-verify` depends on `blake3-servil-core` only.
 - **Causal Testing (SSF Manual Ch. 2):** deterministic `RED -> GREEN` split checks via [`cargo-causal`](https://github.com/servil-software-factory/cargo-causal) plus single-round cross-family AI semantic fault planting (Rule 2) and handcrafted planted-fault controls (`tools/controls.py`). Declare a `Causal-Mode:` commit trailer (or PR-body line) when a commit is not a standard bug fix (`fix`, `api`, `perf`, `refactor`).
-- **Terminology:** the algorithm is **BLINCS** (Option 3 + Design X); the crates are **`blincs`** and **`blincs-verify`**; the Rust types use standard cryptographic names: **`SigningKey`** / **`CompactSigningKey`**, **`VerifyingKey`** (24-byte `H_VK`), **`Signature`**, **`Verifier`**, **`SignError`**, **`VerifyError`**, **`Randomness`**, and generic weighted quorum types in **`quorum`** (`Threshold`, `WeightedKey`, `IndexedSignature`, `QuorumOutcome`).
+- **Terminology:** the algorithm is **BLINCS** (Option 3 + Design X); the crates are **`blincs`** and **`blincs-verify`**; the Rust types use standard cryptographic names: **`SigningKey`** / **`CompactSigningKey`**, **`VerifyingKey`** (24-byte `H_VK`), **`Signature`**, **`Shape`**, **`StreamVerifier`**, **`InvalidCoreSecret`**, **`InvalidCache`**, **`SignError`**, **`VerifyError`**, **`Randomness`**, and generic weighted quorum types in **`quorum`** (`Threshold`, `WeightedKey`, `IndexedSignature`, `QuorumOutcome`).
 - **Two hashes:** whenever recording or checking a file digest, record both SHA-256 and BLAKE3.
 - **Measurement:** time changes with `bench/` or [`bench-sigs`](https://servil-software-factory.github.io/bench-sigs/) (`clocks`: wall time, core cycles, clock speed, and background load together) on quiet dedicated hardware.
 

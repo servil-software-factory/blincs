@@ -5,9 +5,9 @@
 //! - **Verifying key ([`VerifyingKey`]):** 24 raw bytes
 //!   (`BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`); no text codec is carried in this crate.
 //! - **Unified wire verifier:** verifies every valid Option 3 + Design X signature across
-//!   `1 <= d <= 4`, `1 <= h_l <= 40`, `8 <= H <= 46` (fixed `68 B` header; e.g., `[10, 10, 14]`
-//!   at `5,972 B` / `515` Verify calls or `[8, 26]` at `4,948 B` / `405` Verify calls),
-//!   with staged upfront header validation before hashing the message.
+//!   `1 <= d <= 4`, `1 <= h_l <= 40`, `8 <= H <= 46` (fixed `68 B` header; e.g., Default
+//!   `[10, 22]` at `4,916 B` / `403` Verify calls or Embedded `[9, 13]` at `4,756 B` / `393`
+//!   Verify calls), with staged upfront header validation before hashing the message.
 //! - **Context framing:** explicit `0..=255`-byte `ctx` framed as `0x00 || u8(|ctx|) || ctx || M`.
 //!
 //! # Contract
@@ -49,7 +49,7 @@ use blake3_servil_core::convenience::Hasher;
 use blake3_servil_core::throughput::Compressor;
 use core::fmt;
 
-pub use shape::{MAX_CTX_LEN, SALT_LEN, VERIFYING_KEY_LEN, VOLATILE_SIG_LEN};
+pub use shape::{DEFAULT_SIG_LEN, EMBEDDED_SIG_LEN, InvalidShape, MAX_CTX_LEN, MAX_SIG_LEN, SALT_LEN, Shape, VERIFYING_KEY_LEN};
 
 /// Error returned when decoding a byte slice whose length is not 24 bytes (`VERIFYING_KEY_LEN`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,8 +188,9 @@ impl std::io::Write for Verifier<'_> {
 pub mod __internal {
     pub use crate::coding::{parse_selector, wots_mt_unrank};
     pub use crate::shape::{
-        BASE_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, InvalidShape, KEY_LEN, N, Shape, T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE,
-        WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_fold, t_wots_prf,
+        BASE_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, InvalidShape, KEY_LEN, MAX_LAYER_HEIGHT, MAX_SIG_LEN, N, Shape, T_H_SALT_IN, T_H_SALT_OUT,
+        T_MASTER, T_PK_SEED, T_SK_PRF, T_SK_TREE, WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain,
+        t_wots_fold, t_wots_prf,
     };
     pub use crate::verify_core::{
         compress_at_16, compute_vk, ct_eq, ct_eq_slice, derive_k_msg, derive_x, ensure_init, fold11, framed_hasher, hash_framed_slice,

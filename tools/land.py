@@ -27,8 +27,8 @@ sys.path.insert(0, os.path.join(ROOT, "reference"))
 import blake3  # noqa: E402
 
 KAT_PATH = os.path.join(ROOT, "test_vectors", "blincs_opt3_designx_kat.json")
-KAT_SHA256 = "2a82b85a0f5002a6d897308a79f1e3a4094b88ffd69e4e372333c8ae6e4ce63f"
-KAT_BLAKE3 = "a41394c5ae391581e2c3c31063cb898540f923a15f149e495ae0f7377943dd6a"
+KAT_SHA256 = "d63d9f6d844649ee26cbd959f101d2364ddde08fde5620329b477edd3ced5c10"
+KAT_BLAKE3 = "25cc5770ef708f0628b75b3ac99b9a9f8a6c4a3cfabbd0f02c99c6393092bc7a"
 
 
 def fail(msg):

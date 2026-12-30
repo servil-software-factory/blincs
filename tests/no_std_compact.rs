@@ -1,36 +1,46 @@
-//! `#![no_std]` zero-alloc compatibility smoke test for `CompactSigningKey` and `VerifyingKey`.
+//! `#![no_std]` zero-alloc compatibility smoke test for `CompactSigningKey` (Official Embedded
+//! `[9, 13]`) and `VerifyingKey`.
 
-use blincs::{CompactSigningKey, InvalidCompactCache, VOLATILE_SIG_LEN, VerifyingKey};
+use blincs::{CompactSigningKey, EMBEDDED_SIG_LEN, InvalidCache, InvalidCoreSecret, Shape, VerifyingKey, pack_core_secret};
 
 #[test]
 fn no_std_compact_signing_key_roundtrip() {
     blincs::initialize();
-    let seed = [0x42u8; 32];
+    let entropy = [0x42u8; 32];
     let opt_rand = [0x77u8; 32];
     let ctx = b"vnext-canon";
-    let msg = b"BLINCS vNext Option 3 Volatile [10,10,14] canonical KAT";
-    let sk = CompactSigningKey::from_seed(&seed);
+    let msg = b"BLINCS Embedded [9,13] canonical KAT";
+    let cs = pack_core_secret(Shape::EMBEDDED, &entropy);
+    let sk = CompactSigningKey::from_core_secret(&cs).unwrap();
+    assert_eq!(sk.core_secret(), &cs);
+    assert_eq!(sk.shape(), Shape::EMBEDDED);
+    assert_eq!(CompactSigningKey::from_embedded_entropy(&entropy).verifying_key(), sk.verifying_key());
+
+    // CompactSigningKey rejects non-Embedded core secrets cleanly.
+    let default_cs = pack_core_secret(Shape::DEFAULT, &entropy);
+    assert_eq!(CompactSigningKey::from_core_secret(&default_cs).err(), Some(InvalidCoreSecret::UnsupportedShape(Shape::DEFAULT)));
+
     let vk: VerifyingKey = sk.verifying_key();
     let want_vk: [u8; 24] =
-        [0xa3, 0x8f, 0x5d, 0xb8, 0xa2, 0x81, 0x6f, 0xc4, 0x57, 0xd8, 0xc4, 0xc6, 0x36, 0xb9, 0xea, 0xdd, 0xdb, 0x23, 0x23, 0xa1, 0xfd, 0x7c, 0xf7, 0xc4];
+        [0xcf, 0x1f, 0x7b, 0x7a, 0x95, 0x5d, 0x16, 0xa0, 0xfe, 0x4a, 0xd7, 0xe2, 0xe6, 0x93, 0x1c, 0x4c, 0x90, 0x3b, 0xce, 0x66, 0xa8, 0xde, 0x48, 0xfb];
     assert_eq!(vk.as_bytes(), &want_vk);
     assert_eq!(VerifyingKey::try_from(want_vk.as_slice()), Ok(vk));
 
     let cache = sk.cache_bytes();
     assert_eq!(cache.len(), blincs::COMPACT_CACHE_LEN);
     assert_eq!(cache.len(), 2048);
-    let restored = CompactSigningKey::from_seed_and_cache(&seed, vk, &cache).unwrap();
+    let restored = CompactSigningKey::from_core_secret_and_cache(&cs, vk, &cache).unwrap();
     let mut bad_first = cache;
     bad_first[0] ^= 0x80;
-    assert_eq!(CompactSigningKey::from_seed_and_cache(&seed, vk, &bad_first).err(), Some(InvalidCompactCache));
+    assert_eq!(CompactSigningKey::from_core_secret_and_cache(&cs, vk, &bad_first).err(), Some(InvalidCache));
     let mut bad_last = cache;
     bad_last[127 * 16] ^= 0x01;
-    assert_eq!(CompactSigningKey::from_seed_and_cache(&seed, vk, &bad_last).err(), Some(InvalidCompactCache));
+    assert_eq!(CompactSigningKey::from_core_secret_and_cache(&cs, vk, &bad_last).err(), Some(InvalidCache));
     let mut wrong_vk_bytes = *vk.as_bytes();
     wrong_vk_bytes[0] ^= 0x01;
-    assert_eq!(CompactSigningKey::from_seed_and_cache(&seed, VerifyingKey::from_bytes(wrong_vk_bytes), &cache).err(), Some(InvalidCompactCache));
+    assert_eq!(CompactSigningKey::from_core_secret_and_cache(&cs, VerifyingKey::from_bytes(wrong_vk_bytes), &cache).err(), Some(InvalidCache));
 
-    let mut sig = [0u8; VOLATILE_SIG_LEN];
+    let mut sig = [0u8; EMBEDDED_SIG_LEN];
     restored.sign_into(&opt_rand, ctx, msg, &mut sig);
     vk.verify(ctx, msg, &sig).unwrap();
 }

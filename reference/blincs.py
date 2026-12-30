@@ -202,6 +202,117 @@ def verify(vk: bytes, ctx: bytes, msg: bytes, sig: bytes) -> bool:
     return off == len(sig) and h_vk(p, cur, s4) == vk
 
 
+def derive_keys(core_secret: bytes):
+    """Two-step isolated master KDF (0xE:5 -> 0xE:4/1/0) from 36 B Core Secret (shape4 || entropy)."""
+    if len(core_secret) != 36:
+        raise ValueError("core_secret must be 36 bytes")
+    s4 = core_secret[:4]
+    d, hs, H = unpack_shape4(s4)
+    entropy = core_secret[4:36]
+    master = thash(b3.key_words(entropy), s4, t_kdf(0xE, 5), 32)
+    mw = b3.key_words(master)
+    p = thash(mw, b"", t_kdf(0xE, 4), 32)
+    sk_tree = thash(mw, b"", t_kdf(0xE, 1), 32)
+    sk_prf = thash(mw, b"", t_kdf(0xE, 0), 32)
+    return s4, d, hs, H, p, sk_tree, sk_prf
+
+
+def _wots_leaf(pw, sktw, l: int, pos: int, sign_digest=None):
+    raw = []
+    for pair in range(32):
+        blk = thash(sktw, b"", t_wots_prf(l, pos, pair), 32)
+        raw.append(blk[:16])
+        raw.append(blk[16:32])
+    v = wots_mt_unrank(sign_digest) if sign_digest is not None else None
+    sig = bytearray()
+    ends = []
+    for c in range(64):
+        x = raw[c]
+        cut = (4 - v[c]) if v is not None else -1
+        if cut == 0:
+            sig.extend(x)
+        for step in range(4):
+            x = thash(pw, x, t_wots_chain(l, pos, c, step), 16)
+            if cut == step + 1:
+                sig.extend(x)
+        ends.append(x)
+    return quadfold64(pw, ends, l, pos), bytes(sig)
+
+
+def _sign_ht_layer(pw, sktw, l: int, tree: int, hl: int, leaf: int, digest: bytes):
+    leaves = []
+    wots_sig = b""
+    base = tree << hl
+    for idx in range(1 << hl):
+        pk, sig = _wots_leaf(pw, sktw, l, base + idx, digest if idx == leaf else None)
+        leaves.append(pk)
+        if idx == leaf:
+            wots_sig = sig
+    auth = bytearray()
+    cur = leaves
+    u = leaf
+    for h in range(1, hl + 1):
+        auth.extend(cur[u ^ 1])
+        cur = [thash(pw, cur[2 * i] + cur[2 * i + 1], t_ht_node(l, tree, hl, h, i), 16) for i in range(len(cur) // 2)]
+        u >>= 1
+    return cur[0], wots_sig + bytes(auth)
+
+
+def sign_small(core_secret: bytes, opt_rand: bytes, ctx: bytes, msg: bytes):
+    """Clean-room pure-Python signer for small Option 3 + Design X shapes (cross-checking Rust)."""
+    s4, d, hs, H, p, sk_tree, sk_prf = derive_keys(core_secret)
+    pw, sktw, prfw = b3.key_words(p), b3.key_words(sk_tree), b3.key_words(sk_prf)
+    top_l, h_top = d - 1, hs[-1]
+    top_leaves = [_wots_leaf(pw, sktw, top_l, pos)[0] for pos in range(1 << h_top)]
+    cur = top_leaves
+    for h in range(1, h_top + 1):
+        cur = [thash(pw, cur[2 * i] + cur[2 * i + 1], t_ht_node(top_l, 0, h_top, h, i), 16) for i in range(len(cur) // 2)]
+    root = cur[0]
+    vk = h_vk(p, root, s4)
+
+    cf = ctx_frame(ctx, msg)
+    k_in = thash(prfw, opt_rand, t_kdf(0x3, 0), 32)
+    d_salt = b3.keyed_hash(k_in, b"\x00" * 8 + cf)
+    r = thash(prfw, d_salt + opt_rand, t_kdf(0x2, 0), 32)
+    k_msg = thash(pw, r + vk + s4, t_kdf(0xC, 0), 32)
+    d_msg = b3.keyed_hash(k_msg, cf)
+    X = thash(pw, d_msg + r, t_kdf(0x1, 0), 32)
+    xs = [struct.unpack("<H", X[2 * i : 2 * i + 2])[0] & 0x0FFF for i in range(11)]
+    J = struct.unpack("<Q", X[24:32])[0] & ((1 << H) - 1)
+
+    # FORS global level-major (row 0 = leaf secrets, rows 1..=12 = auth siblings)
+    rows = [[b""] * 11 for _ in range(13)]
+    fors_roots = []
+    for i in range(11):
+        raw = []
+        for pair in range(2048):
+            blk = thash(sktw, b"", t_fors(1, J, i, pair), 32)
+            raw.append(blk[:16])
+            raw.append(blk[16:32])
+        rows[0][i] = raw[xs[i]]
+        nodes = [thash(pw, raw[u], t_fors(2, J, i, u), 16) for u in range(4096)]
+        u = xs[i]
+        for h in range(1, 13):
+            rows[h][i] = nodes[u ^ 1]
+            nodes = [thash(pw, nodes[2 * k] + nodes[2 * k + 1], t_fors(3, J, i, (1 << (12 - h)) + k), 16) for k in range(len(nodes) // 2)]
+            u >>= 1
+        fors_roots.append(nodes[0])
+    fors_bytes = b"".join(b"".join(row) for row in rows)
+    ht_digest = fold11(pw, fors_roots, J)
+
+    ht_bytes = bytearray()
+    rem = J
+    for l in range(d):
+        hl = hs[l]
+        leaf = rem & ((1 << hl) - 1)
+        tree = rem >> hl
+        rem = tree
+        ht_digest, layer_bytes = _sign_ht_layer(pw, sktw, l, tree, hl, leaf, ht_digest)
+        ht_bytes.extend(layer_bytes)
+    assert ht_digest == root
+    return vk, root, p, s4 + p + r + fors_bytes + bytes(ht_bytes)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--verify-kat", required=True)
@@ -210,12 +321,34 @@ def main():
     if len(kats) != 6:
         raise SystemExit(f"Expected 6 canonical Option 3 + Design X KATs, found {len(kats)}")
     for k in kats:
+        core_secret = bytes.fromhex(k["core_secret"])
+        s4, d, hs, H, p_derived, _, _ = derive_keys(core_secret)
+        if s4 != bytes.fromhex(k["shape4"]) or p_derived != bytes.fromhex(k["p"]):
+            raise SystemExit(f"KAT {k['name']} failed two-step master KDF check")
         vk = bytes.fromhex(k["vk"])
+        root = bytes.fromhex(k["root"])
+        if h_vk(p_derived, root, s4) != vk:
+            raise SystemExit(f"KAT {k['name']} failed H_VK(P, root, shape4) consistency check")
         ctx = bytes.fromhex(k["ctx"])
         msg = bytes.fromhex(k["msg"])
         sig = bytes.fromhex(k["sig"])
         if not verify(vk, ctx, msg, sig):
             raise SystemExit(f"KAT {k['name']} failed verify")
+        # Independently cross-check full clean-room Python signing on small shapes (max layer height <= 4).
+        if max(hs) <= 4:
+            py_vk, py_root, py_p, py_sig = sign_small(core_secret, bytes.fromhex(k["opt_rand"]), ctx, msg)
+            if (py_vk, py_root, py_p, py_sig) != (vk, root, p_derived, sig):
+                raise SystemExit(f"KAT {k['name']} diverged from clean-room Python signer")
+        # On H=46 KAT, confirm J exercises hi6 spill bits [45:40].
+        if H == 46:
+            pw = b3.key_words(p_derived)
+            r = sig[36:68]
+            k_msg = thash(pw, r + vk + s4, t_kdf(0xC, 0), 32)
+            d_msg = b3.keyed_hash(k_msg, ctx_frame(ctx, msg))
+            X = thash(pw, d_msg + r, t_kdf(0x1, 0), 32)
+            J = struct.unpack("<Q", X[24:32])[0] & ((1 << H) - 1)
+            if J < (1 << 40):
+                raise SystemExit(f"KAT {k['name']} H=46 failed to exercise hi6 spill bits (J={J:#x})")
         # Negative tamper check
         bad = bytearray(sig)
         bad[-1] ^= 1
@@ -228,7 +361,7 @@ def main():
         bad_bit26[3] |= 0x04
         if verify(vk, ctx, msg, bytes(bad_bit26)):
             raise SystemExit(f"KAT {k['name']} accepted reserved bit 26")
-    print(f"Python Option 3 + Design X oracle: {len(kats)}/{len(kats)} KATs + negative controls PASSED!")
+    print(f"Python Option 3 + Design X oracle: {len(kats)}/{len(kats)} KATs + 2-step KDF + clean-room signer + negative controls PASSED!")
 
 
 if __name__ == "__main__":

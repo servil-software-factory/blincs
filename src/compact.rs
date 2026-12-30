@@ -1,6 +1,6 @@
-//! Zero-allocation `#![no_std]` Volatile signing key (`CompactSigningKey`) for canonical
-//! `[10, 10, 14]` (`2 KiB` persistent Flash frontier cache of `128` `h = 7` subtree roots,
-//! `5,972`-byte signature, C1/C2/C3 integrity checks).
+//! Zero-allocation `#![no_std]` Embedded signing key (`CompactSigningKey`) for Official
+//! Embedded `[9, 13]` (`2 KiB` persistent Flash frontier cache of `128` `h = 6` subtree roots,
+//! `4 KiB` RAM heap, `4,756`-byte signature, C1/C2/C3 integrity checks).
 //!
 //! Produces **bit-for-bit identical** verifying keys and signatures to host `SigningKey`.
 
@@ -8,27 +8,13 @@ use crate::content::{prepare_sign_slice, prepare_sign_stream};
 use crate::few_time::fors_sign_compact;
 use crate::one_time::{wots_pk_single, wots_sign_capture_single};
 use crate::params::{
-    COMPACT_CACHE_LEN, COMPACT_CACHE_MIN_H, COMPACT_CACHE_ROOTS, COMPACT_CACHE_SLOTS, COMPACT_CACHE_SUB_LEAVES, FORS_SECTION_LEN, HtCoords, N, SALT_LEN,
-    SEED_LEN, SecretKey, Shape, VERIFYING_KEY_LEN, VOL_H0, VOL_H1, VOL_H2, VOLATILE_SIG_LEN, WOTS_LAYER_LEN, compress_at_16, compute_vk, ct_eq, fail_stop,
-    heap_slot, t_ht_node,
+    COMPACT_CACHE_LEN, COMPACT_CACHE_MIN_H, COMPACT_CACHE_ROOTS, COMPACT_CACHE_SLOTS, COMPACT_CACHE_SUB_LEAVES, CORE_SECRET_LEN, EMB_H0, EMB_H1,
+    EMBEDDED_SIG_LEN, ENTROPY_LEN, FORS_SECTION_LEN, InvalidCache, InvalidCoreSecret, N, SALT_LEN, SecretKey, Shape, VERIFYING_KEY_LEN, WOTS_LAYER_LEN,
+    compress_at_16, compute_vk, ct_eq, fail_stop, heap_slot, pack_core_secret, t_ht_node,
 };
 use crate::{SignError, VerifyingKey, assemble_and_verify_sig};
 use blake3_servil_core::throughput::Compressor;
 use core::fmt;
-
-/// Error returned when reconstructing a [`CompactSigningKey`] from a seed and `2 KiB` persistent
-/// frontier cache (`128` `h = 7` subtree roots) whose reconstructed root commitment `H_VK` does
-/// not match the expected [`VerifyingKey`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidCompactCache;
-
-impl fmt::Display for InvalidCompactCache {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("BLINCS compact cache failed integrity or root commitment check")
-    }
-}
-
-impl core::error::Error for InvalidCompactCache {}
 
 /// Complete height-`H` streaming binary Merkle tree reduction (`16 * H` B stack, zero heap),
 /// consuming `2^H` leaves in batches of `BATCH` and returning the root only once every leaf has
@@ -83,9 +69,10 @@ fn reduce_merkle_tree<const H: usize>(
     reduce_merkle_tree_batched::<H, 1>(pub_oc, |leaf| [next_leaf(leaf)], parent_ctr, on_node)
 }
 
-/// Zero-allocation `#![no_std]` Volatile BLINCS signing key for canonical `[10, 10, 14]`
-/// (`32 B` master seed + `2 KiB` persistent Flash frontier cache of `128` `h = 7` roots,
-/// expanded in RAM to `h = 7..=14`, `0 B` heap, `0 B` lookup tables).
+/// Zero-allocation `#![no_std]` Embedded BLINCS signing key for Official Embedded `[9, 13]`
+/// (`36 B` indivisible Core Secret + `2 KiB` persistent Flash frontier cache of `128` `h = 6`
+/// roots expanded in RAM to `h = 6..=13` = `4 KiB`, `0 B` heap, `0 B` lookup tables, `4,756` B
+/// signature).
 #[derive(Clone)]
 pub struct CompactSigningKey {
     sk: SecretKey,
@@ -100,65 +87,92 @@ impl fmt::Debug for CompactSigningKey {
 }
 
 impl CompactSigningKey {
-    /// Generate a `CompactSigningKey` deterministically from a 32-byte `master_seed` (`[10, 10, 14]`),
-    /// streaming all `16,384` top-layer leaves through a `14`-slot stack accumulator (`0 B` heap).
+    /// Generate a `CompactSigningKey` deterministically from a 36-byte Core Secret whose `shape4`
+    /// prefix is [`Shape::EMBEDDED`] (`[9, 13]`), streaming all `8,192` top-layer leaves through a
+    /// `13`-slot stack accumulator (`0 B` heap).
     ///
     /// Requires [`crate::initialize`] to have been called once in this process.
-    pub fn from_seed(master_seed: &[u8; SEED_LEN]) -> Self {
-        let sk = SecretKey::derive(*master_seed);
+    pub fn from_core_secret(core_secret: &[u8; CORE_SECRET_LEN]) -> Result<Self, InvalidCoreSecret> {
+        let sk = SecretKey::derive(*core_secret)?;
+        if sk.shape() != Shape::EMBEDDED {
+            return Err(InvalidCoreSecret::UnsupportedShape(sk.shape()));
+        }
+        Ok(Self::from_derived(sk))
+    }
+
+    /// Generate an Official Embedded `[9, 13]` `CompactSigningKey` directly from 32 bytes of raw
+    /// secret entropy (packing `Shape::EMBEDDED.to_bytes() || entropy` into its 36-byte Core Secret).
+    ///
+    /// Requires [`crate::initialize`] to have been called once in this process.
+    pub fn from_embedded_entropy(entropy: &[u8; ENTROPY_LEN]) -> Self {
+        let core_secret = pack_core_secret(Shape::EMBEDDED, entropy);
+        let sk = SecretKey::derive(core_secret).expect("Shape::EMBEDDED is valid");
+        Self::from_derived(sk)
+    }
+
+    fn from_derived(sk: SecretKey) -> Self {
         let pub_oc = sk.pub_on_core();
         let mut cache = [[0u8; N]; COMPACT_CACHE_SLOTS];
-        let root = reduce_merkle_tree::<VOL_H2>(
+        let root = reduce_merkle_tree::<EMB_H1>(
             &pub_oc,
-            |leaf| wots_pk_single(&sk, &pub_oc, 2, leaf as u64),
-            |h, u| t_ht_node(2, 0, VOL_H2 as u8, h as u8, u as u64),
+            |leaf| wots_pk_single(&sk, &pub_oc, 1, leaf as u64),
+            |h, u| t_ht_node(1, 0, EMB_H1 as u8, h as u8, u as u64),
             |h, u, node| {
                 if h >= COMPACT_CACHE_MIN_H {
-                    cache[heap_slot(VOL_H2, h, u)] = *node;
+                    cache[heap_slot(EMB_H1, h, u)] = *node;
                 }
             },
         );
-        let vk = compute_vk(sk.public_seed(), &root, Shape::VOLATILE_10_10_14.to_bytes());
+        let vk = compute_vk(sk.public_seed(), &root, Shape::EMBEDDED.to_bytes());
         Self { sk, vk, cache }
     }
 
-    /// Reconstruct a `CompactSigningKey` from `(master_seed, verifying_key, cache_bytes)` (`2 KiB`,
-    /// the `128` `h = 7` subtree roots), rebuilding the `127` upper internal nodes (`h = 8..=14`)
+    /// Reconstruct a `CompactSigningKey` from `(core_secret, verifying_key, cache_bytes)` (`2 KiB`,
+    /// the `128` `h = 6` subtree roots), rebuilding the `127` upper internal nodes (`h = 7..=13`)
     /// in RAM and enforcing full boot-time cache integrity via constant-time root commitment
     /// `H_VK(P, root, shape4) == verifying_key`.
-    pub fn from_seed_and_cache(
-        master_seed: &[u8; SEED_LEN],
+    pub fn from_core_secret_and_cache(
+        core_secret: &[u8; CORE_SECRET_LEN],
         verifying_key: VerifyingKey,
         cache_bytes: &[u8; COMPACT_CACHE_LEN],
-    ) -> Result<Self, InvalidCompactCache> {
-        let sk = SecretKey::derive(*master_seed);
+    ) -> Result<Self, InvalidCache> {
+        let sk = SecretKey::derive(*core_secret).map_err(|_| InvalidCache)?;
+        if sk.shape() != Shape::EMBEDDED {
+            return Err(InvalidCache);
+        }
         let mut cache = [[0u8; N]; COMPACT_CACHE_SLOTS];
         for (slot, chunk) in cache[COMPACT_CACHE_ROOTS..].iter_mut().zip(cache_bytes.chunks_exact(N)) {
             slot.copy_from_slice(chunk);
         }
         let pub_oc = sk.pub_on_core();
         let mut pair = [0u8; 32];
-        for h in (COMPACT_CACHE_MIN_H + 1)..=VOL_H2 {
-            let count = 1usize << (VOL_H2 - h);
+        for h in (COMPACT_CACHE_MIN_H + 1)..=EMB_H1 {
+            let count = 1usize << (EMB_H1 - h);
             for u in 0..count {
-                let slot = heap_slot(VOL_H2, h, u);
+                let slot = heap_slot(EMB_H1, h, u);
                 pair[..N].copy_from_slice(&cache[slot * 2]);
                 pair[N..].copy_from_slice(&cache[slot * 2 + 1]);
-                cache[slot] = compress_at_16(&pub_oc, &pair, t_ht_node(2, 0, VOL_H2 as u8, h as u8, u as u64));
+                cache[slot] = compress_at_16(&pub_oc, &pair, t_ht_node(1, 0, EMB_H1 as u8, h as u8, u as u64));
             }
         }
         let root = cache[1];
-        let derived_vk = compute_vk(sk.public_seed(), &root, Shape::VOLATILE_10_10_14.to_bytes());
+        let derived_vk = compute_vk(sk.public_seed(), &root, Shape::EMBEDDED.to_bytes());
         if !ct_eq(&derived_vk, verifying_key.as_bytes()) {
-            return Err(InvalidCompactCache);
+            return Err(InvalidCache);
         }
         Ok(Self { sk, vk: derived_vk, cache })
     }
 
-    /// Borrow the 32-byte `master_seed`.
+    /// Borrow the indivisible 36-byte Core Secret (`shape4(4) || entropy(32)`).
     #[inline]
-    pub fn seed(&self) -> &[u8; SEED_LEN] {
-        self.sk.master_seed()
+    pub fn core_secret(&self) -> &[u8; CORE_SECRET_LEN] {
+        self.sk.core_secret()
+    }
+
+    /// The key's fixed profile shape ([`Shape::EMBEDDED`] `[9, 13]`).
+    #[inline]
+    pub const fn shape(&self) -> Shape {
+        Shape::EMBEDDED
     }
 
     /// The 24-byte verifying key.
@@ -167,7 +181,7 @@ impl CompactSigningKey {
         VerifyingKey::from_bytes(self.vk)
     }
 
-    /// Export the `2 KiB` persistent top-layer frontier cache (`128` `h = 7` non-secret public
+    /// Export the `2 KiB` persistent top-layer frontier cache (`128` `h = 6` non-secret public
     /// Merkle subtree roots) for Flash storage.
     pub fn cache_bytes(&self) -> [u8; COMPACT_CACHE_LEN] {
         let mut out = [0u8; COMPACT_CACHE_LEN];
@@ -177,7 +191,7 @@ impl CompactSigningKey {
         out
     }
 
-    /// Sign `(ctx, message)` into caller-owned `out` (`5,972` B, `0 B` heap), enforcing mandatory
+    /// Sign `(ctx, message)` into caller-owned `out` (`4,756` B, `0 B` heap), enforcing mandatory
     /// pre-release `VerifyCore` (plus double execution under `glitch-hardening`).
     ///
     /// Panics if `ctx.len() > MAX_CTX_LEN` (`255`).
@@ -186,12 +200,12 @@ impl CompactSigningKey {
     /// execution immediately (`std::process::abort()` under `std`, panic/trap under `#![no_std]`).
     /// Production callers should build with `panic = "abort"`, never wrap signing in
     /// `catch_unwind`, and treat `out` as unspecified if a call terminates abnormally.
-    pub fn sign_into(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8], out: &mut [u8; VOLATILE_SIG_LEN]) {
+    pub fn sign_into(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8], out: &mut [u8; EMBEDDED_SIG_LEN]) {
         let prep = prepare_sign_slice(&self.sk, &self.vk, opt_rand, ctx, message);
         self.assemble_and_verify(&prep.r, &prep.x, out);
     }
 
-    /// Two-pass streaming sign into caller-owned `out` (`5,972` B, `0 B` heap).
+    /// Two-pass streaming sign into caller-owned `out` (`4,756` B, `0 B` heap).
     ///
     /// Shares the crash-only fail-stop contract of [`Self::sign_into`].
     pub fn sign_with_into<E>(
@@ -199,48 +213,52 @@ impl CompactSigningKey {
         opt_rand: &[u8; SALT_LEN],
         ctx: &[u8],
         feed: impl FnMut(&mut dyn FnMut(&[u8])) -> Result<(), E>,
-        out: &mut [u8; VOLATILE_SIG_LEN],
+        out: &mut [u8; EMBEDDED_SIG_LEN],
     ) -> Result<(), SignError<E>> {
         let prep = prepare_sign_stream(&self.sk, &self.vk, opt_rand, ctx, feed)?;
         self.assemble_and_verify(&prep.r, &prep.x, out);
         Ok(())
     }
 
-    fn assemble_and_verify(&self, r: &[u8; SALT_LEN], x: &[u8; 32], out: &mut [u8; VOLATILE_SIG_LEN]) {
-        assemble_and_verify_sig(&self.sk, &self.vk, r, x, out, |fors_idx, j, body| {
+    fn assemble_and_verify(&self, r: &[u8; SALT_LEN], x: &[u8; 32], out: &mut [u8; EMBEDDED_SIG_LEN]) {
+        #[cfg(feature = "glitch-hardening")]
+        let mut second = [0u8; EMBEDDED_SIG_LEN];
+        #[cfg(feature = "glitch-hardening")]
+        let second_opt: &mut [u8] = &mut second;
+        #[cfg(not(feature = "glitch-hardening"))]
+        let second_opt: &mut [u8] = &mut [];
+
+        assemble_and_verify_sig(&self.sk, &self.vk, r, x, out, second_opt, |fors_idx, j, body| {
             let pub_oc = self.sk.pub_on_core();
             let mut off = 0;
             let fors_root = fors_sign_compact(&self.sk, &pub_oc, j, fors_idx, &mut body[off..off + FORS_SECTION_LEN]);
             off += FORS_SECTION_LEN;
 
-            let coords = HtCoords::from_j(j);
+            let leaf0 = (j & ((1u64 << EMB_H0) - 1)) as usize;
+            let tree0 = j >> EMB_H0;
+            let leaf1 = tree0 as usize;
 
-            // Layer 0 (h = 10)
-            let (wots0, auth0) = body[off..off + WOTS_LAYER_LEN + VOL_H0 * N].split_at_mut(WOTS_LAYER_LEN);
-            let l0_root = self.sign_subtree_compact::<VOL_H0>(&pub_oc, 0, coords.tree0, VOL_H0 as u8, 0, coords.leaf0, &fors_root, wots0, auth0);
-            off += WOTS_LAYER_LEN + VOL_H0 * N;
+            // Layer 0 (h = 9, 512 leaves)
+            let (wots0, auth0) = body[off..off + WOTS_LAYER_LEN + EMB_H0 * N].split_at_mut(WOTS_LAYER_LEN);
+            let l0_root = self.sign_subtree_compact::<EMB_H0>(&pub_oc, 0, tree0, EMB_H0 as u8, 0, leaf0, &fors_root, wots0, auth0);
+            off += WOTS_LAYER_LEN + EMB_H0 * N;
 
-            // Layer 1 (h = 10)
-            let (wots1, auth1) = body[off..off + WOTS_LAYER_LEN + VOL_H1 * N].split_at_mut(WOTS_LAYER_LEN);
-            let l1_root = self.sign_subtree_compact::<VOL_H1>(&pub_oc, 1, coords.tree1, VOL_H1 as u8, 0, coords.leaf1, &l0_root, wots1, auth1);
-            off += WOTS_LAYER_LEN + VOL_H1 * N;
-
-            // Layer 2 (h = 14) using in-RAM upper-tree cache (`h = 7..=14`, restored from 2 KiB Flash frontier):
-            // verify its root matches the cached h = 7 slot (zero extra hashes), and copy upper
+            // Layer 1 (h = 13) using in-RAM upper-tree cache (`h = 6..=13`, restored from 2 KiB Flash frontier):
+            // rebuild the 64-leaf subtree, verify its root matches the cached h = 6 slot, and copy upper
             // authentication siblings; mandatory pre-release `VerifyCore` verifies the full path and
             // `H_VK` commitment before the signature can be released.
-            let (wots2, auth2) = body[off..off + WOTS_LAYER_LEN + VOL_H2 * N].split_at_mut(WOTS_LAYER_LEN);
-            let sub_idx = coords.leaf2 >> COMPACT_CACHE_MIN_H;
-            let local_target = coords.leaf2 & (COMPACT_CACHE_SUB_LEAVES - 1);
-            let sub_root = self.sign_subtree_compact::<COMPACT_CACHE_MIN_H>(&pub_oc, 2, 0, VOL_H2 as u8, sub_idx, local_target, &l1_root, wots2, auth2);
-            let cached_sub = self.cache[heap_slot(VOL_H2, COMPACT_CACHE_MIN_H, sub_idx)];
+            let (wots1, auth1) = body[off..off + WOTS_LAYER_LEN + EMB_H1 * N].split_at_mut(WOTS_LAYER_LEN);
+            let sub_idx = leaf1 >> COMPACT_CACHE_MIN_H;
+            let local_target = leaf1 & (COMPACT_CACHE_SUB_LEAVES - 1);
+            let sub_root = self.sign_subtree_compact::<COMPACT_CACHE_MIN_H>(&pub_oc, 1, 0, EMB_H1 as u8, sub_idx, local_target, &l0_root, wots1, auth1);
+            let cached_sub = self.cache[heap_slot(EMB_H1, COMPACT_CACHE_MIN_H, sub_idx)];
             if !ct_eq(&sub_root, &cached_sub) {
                 fail_stop();
             }
             let mut idx_up = sub_idx;
-            for h in COMPACT_CACHE_MIN_H..VOL_H2 {
-                let sib = self.cache[heap_slot(VOL_H2, h, idx_up ^ 1)];
-                auth2[h * N..(h + 1) * N].copy_from_slice(&sib);
+            for h in COMPACT_CACHE_MIN_H..EMB_H1 {
+                let sib = self.cache[heap_slot(EMB_H1, h, idx_up ^ 1)];
+                auth1[h * N..(h + 1) * N].copy_from_slice(&sib);
                 idx_up >>= 1;
             }
         });
@@ -296,18 +314,18 @@ mod tests {
             return;
         }
         crate::initialize();
-        let seed = [0x42u8; SEED_LEN];
+        let entropy = [0x42u8; ENTROPY_LEN];
         let opt_rand = [0x77u8; SALT_LEN];
         let ctx = b"vnext-canon";
-        let msg = b"BLINCS vNext Option 3 Volatile [10,10,14] canonical KAT";
-        let mut sk = CompactSigningKey::from_seed(&seed);
+        let msg = b"BLINCS Embedded [9,13] canonical KAT";
+        let mut sk = CompactSigningKey::from_embedded_entropy(&entropy);
         let prep = prepare_sign_slice(&sk.sk, &sk.vk, &opt_rand, ctx, msg);
-        let (_, j) = parse_selector(&prep.x, Shape::VOLATILE_10_10_14);
-        let leaf2 = (j >> (VOL_H0 + VOL_H1)) as usize;
-        let sub_idx = leaf2 >> COMPACT_CACHE_MIN_H;
-        // Corrupt the active h=7 pruned-subtree slot to trigger fail-stop abort.
-        sk.cache[heap_slot(VOL_H2, COMPACT_CACHE_MIN_H, sub_idx)][0] ^= 0x80;
-        let mut out = [0u8; VOLATILE_SIG_LEN];
+        let (_, j) = parse_selector(&prep.x, Shape::EMBEDDED);
+        let leaf1 = (j >> EMB_H0) as usize;
+        let sub_idx = leaf1 >> COMPACT_CACHE_MIN_H;
+        // Corrupt the active h=6 pruned-subtree slot to trigger fail-stop abort.
+        sk.cache[heap_slot(EMB_H1, COMPACT_CACHE_MIN_H, sub_idx)][0] ^= 0x80;
+        let mut out = [0u8; EMBEDDED_SIG_LEN];
         // Crash-only fail-stop must abort the process rather than unwinding into catch_unwind.
         let _ = catch_unwind(AssertUnwindSafe(|| {
             sk.sign_into(&opt_rand, ctx, msg, &mut out);

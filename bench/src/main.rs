@@ -1,8 +1,8 @@
-//! BLINCS (Option 3 + Design X, Volatile `[10, 10, 14]`) + weighted quorum verification benchmark
+//! BLINCS (Default `[10, 22]` + Embedded `[9, 13]`) + weighted quorum verification benchmark
 //! using bench-hashes' `clocks` crate: wall time and core cycles together.
 
 use blincs::quorum::{IndexedSignature, Threshold, WeightedKey, verify_batch, verify_quorum};
-use blincs::{Randomness, SEED_LEN, SigningKey};
+use blincs::{ENTROPY_LEN, Randomness, Shape, SigningKey, pack_core_secret};
 use std::hint::black_box;
 use std::io::{self, Cursor};
 
@@ -91,10 +91,14 @@ fn main() {
     Randomness::create(&state).unwrap();
     let rng = Randomness::initialize(&state).unwrap();
 
-    let seed = [0x42u8; SEED_LEN];
-    let sk = SigningKey::from_seed(&seed);
+    let entropy = [0x42u8; ENTROPY_LEN];
+    let cs_default = pack_core_secret(Shape::DEFAULT, &entropy);
+    let cs_embedded = pack_core_secret(Shape::EMBEDDED, &entropy);
+    let sk = SigningKey::from_core_secret(&cs_default).unwrap();
+    let sk_emb = SigningKey::from_core_secret(&cs_embedded).unwrap();
     let mut ws = blincs::SigningWorkspace::new();
     let vk = sk.verifying_key();
+    let vk_emb = sk_emb.verifying_key();
     let ctx = b"blincs-bench";
 
     // Warm up the CPU / SIMD unit.
@@ -103,10 +107,26 @@ fn main() {
         vk.verify(ctx, b"warmup", s.as_bytes()).unwrap();
     }
 
-    let b = clocks::measure(10, 100_000_000, || {
-        black_box(SigningKey::from_seed(black_box(&seed)));
+    let b = clocks::measure(3, 2_000_000_000, || {
+        black_box(SigningKey::from_core_secret(black_box(&cs_default)).unwrap());
     });
-    report("Volatile from_seed", &b, 0);
+    report("Default [10,22] keygen", &b, 0);
+
+    let be = clocks::measure(10, 100_000_000, || {
+        black_box(SigningKey::from_core_secret(black_box(&cs_embedded)).unwrap());
+    });
+    report("Embedded [9,13] keygen", &be, 0);
+
+    let se = clocks::measure(10, 100_000_000, || {
+        black_box(sk_emb.sign(&mut ws, &rng, ctx, black_box(b"warmup")));
+    });
+    report("Embedded [9,13] sign", &se, 0);
+
+    let emb_sig = sk_emb.sign(&mut ws, &rng, ctx, b"warmup");
+    let ve = clocks::measure(12, 100_000_000, || {
+        assert!(black_box(vk_emb.verify(ctx, black_box(b"warmup"), black_box(emb_sig.as_bytes()))).is_ok());
+    });
+    report("Embedded [9,13] verify", &ve, 0);
 
     for &(label, len) in &[
         ("32 B", 32usize),
@@ -144,7 +164,7 @@ fn main() {
     let sig_digest = sk.sign(&mut ws, &rng, ctx, &digest);
     let keys: Vec<WeightedKey> = (0..32).map(|i| WeightedKey::new(vk, (32 - i) as u64 * 10)).collect();
     let subs: Vec<IndexedSignature<'_>> = (0..32).map(|i| IndexedSignature::new(i, sig_digest.as_bytes())).collect();
-    let batch32: Vec<_> = (0..32).map(|_| (vk, sig_digest.as_bytes().as_slice())).collect();
+    let batch32: Vec<_> = (0..32).map(|_| (vk, sig_digest.as_bytes())).collect();
 
     let qb = clocks::measure(10, 100_000_000, || {
         let out = verify_quorum(&keys, &subs, ctx, &digest, Threshold::StrictTwoThirds).unwrap();
@@ -158,15 +178,17 @@ fn main() {
     report("batch verify 32 sigs", &bb, 0);
 
     let batch32_distinct_salts: Vec<_> = (0u8..32).map(|_| sk.sign(&mut ws, &rng, ctx, &digest)).collect();
-    let batch32_same_key_refs: Vec<_> = batch32_distinct_salts.iter().map(|s| (vk, s.as_bytes().as_slice())).collect();
+    let batch32_same_key_refs: Vec<_> = batch32_distinct_salts.iter().map(|s| (vk, s.as_bytes())).collect();
     let bbs = clocks::measure(10, 100_000_000, || {
         assert!(black_box(verify_batch(&batch32_same_key_refs, ctx, &digest)).is_ok());
     });
     report("batch verify 32 (same key, 32 salts)", &bbs, 0);
 
-    let distinct_keys: Vec<_> = (0u8..8).map(|i| SigningKey::from_seed(&[i.wrapping_add(10); SEED_LEN])).collect();
+    let distinct_keys: Vec<_> = (0u8..8)
+        .map(|i| SigningKey::from_core_secret(&pack_core_secret(Shape::EMBEDDED, &[i.wrapping_add(10); ENTROPY_LEN])).unwrap())
+        .collect();
     let distinct_sigs: Vec<_> = distinct_keys.iter().map(|k| (k.verifying_key(), k.sign(&mut ws, &rng, ctx, &digest))).collect();
-    let batch32_distinct_refs: Vec<_> = (0..32).map(|i| (distinct_sigs[i % 8].0, distinct_sigs[i % 8].1.as_bytes().as_slice())).collect();
+    let batch32_distinct_refs: Vec<_> = (0..32).map(|i| (distinct_sigs[i % 8].0, distinct_sigs[i % 8].1.as_bytes())).collect();
     let bbd = clocks::measure(10, 100_000_000, || {
         assert!(black_box(verify_batch(&batch32_distinct_refs, ctx, &digest)).is_ok());
     });

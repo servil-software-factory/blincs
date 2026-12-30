@@ -1,6 +1,7 @@
 use blincs::quorum::{IndexedSignature, QuorumError, Threshold, WeightedKey, verify_batch, verify_quorum};
 use blincs::{
-    CompactSigningKey, InvalidCompactCache, Randomness, SignError, Signature, SigningKey, SigningWorkspace, VOLATILE_SIG_LEN, VerifyError, VerifyingKey,
+    CORE_SECRET_LEN, CompactSigningKey, DEFAULT_SIG_LEN, EMBEDDED_SIG_LEN, InvalidCache, InvalidCoreSecret, InvalidShape, Randomness, Shape, SignError,
+    Signature, SigningKey, SigningWorkspace, VerifyError, VerifyingKey, host_cache_len, pack_core_secret,
 };
 use std::num::NonZeroU128;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,7 +13,7 @@ fn from_hex(s: &str) -> Vec<u8> {
 
 struct Kat {
     name: String,
-    seed: [u8; 32],
+    core_secret: [u8; CORE_SECRET_LEN],
     opt_rand: [u8; 32],
     ctx: Vec<u8>,
     msg: Vec<u8>,
@@ -36,7 +37,7 @@ fn load_kats() -> Vec<Kat> {
         };
         out.push(Kat {
             name: field("name"),
-            seed: from_hex(&field("seed")).try_into().unwrap(),
+            core_secret: from_hex(&field("core_secret")).try_into().unwrap(),
             opt_rand: from_hex(&field("opt_rand")).try_into().unwrap(),
             ctx: from_hex(&field("ctx")),
             msg: from_hex(&field("msg")),
@@ -49,31 +50,47 @@ fn load_kats() -> Vec<Kat> {
 }
 
 #[test]
-fn volatile_keygen_sign_and_verify_match_canonical_kats_byte_for_byte() {
+fn all_profiles_keygen_cache_and_verify_match_canonical_kats_byte_for_byte() {
     blincs::initialize();
     let kats = load_kats();
     for k in &kats {
         let vk = VerifyingKey::from_bytes(k.vk);
         assert_eq!(VerifyingKey::try_from(k.vk.as_slice()), Ok(vk));
         assert_eq!(vk.as_ref(), &k.vk);
-        // Unified verifier must accept ALL 6 canonical KATs (Volatile & Persistent shapes, H=8..=46).
         vk.verify(&k.ctx, &k.msg, &k.sig).unwrap_or_else(|e| panic!("KAT {} failed verify: {e}", k.name));
 
-        // Canonical Volatile [10, 10, 14] signer derives the identical VK and accepts canonical bytes.
-        if k.name == "volatile_10_10_14_canon" {
-            let sk = SigningKey::from_seed(&k.seed);
-            assert_eq!(sk.verifying_key(), vk, "VK mismatch on {}", k.name);
+        // Every valid KAT shape recovers deterministically from its indivisible 36-byte Core Secret.
+        let sk = SigningKey::from_core_secret(&k.core_secret).unwrap();
+        assert_eq!(sk.core_secret(), &k.core_secret);
+        assert_eq!(sk.verifying_key(), vk, "VK mismatch on {}", k.name);
 
-            let sig = Signature::from_bytes(&k.sig).unwrap();
-            assert_eq!(sig.as_bytes().len(), VOLATILE_SIG_LEN);
-            assert_eq!(sig.as_ref(), sig.as_bytes().as_slice());
-            assert_eq!(Signature::try_from(sig.as_bytes().as_slice()).unwrap(), sig);
-            vk.verify(&k.ctx, &k.msg, sig.as_bytes()).unwrap();
-        } else {
-            // Non-canonical shapes must be rejected by Signature::from_bytes (canonical [10, 10, 14] only).
-            assert_eq!(Signature::from_bytes(&k.sig), Err(VerifyError::InvalidHeader));
-        }
+        let sig = Signature::from_bytes(&k.sig).unwrap();
+        assert_eq!(sig.shape(), sk.shape());
+        assert_eq!(sig.as_bytes().len(), sk.shape().sig_len());
+        assert_eq!(sig.as_ref(), sig.as_bytes());
+        assert_eq!(Signature::try_from(sig.as_bytes()).unwrap(), sig);
+        vk.verify(&k.ctx, &k.msg, sig.as_bytes()).unwrap();
+
+        // Host TopCache export/reload roundtrip + corruption checks for every profile.
+        let cache = sk.cache_bytes();
+        assert_eq!(cache.len(), host_cache_len(sk.shape()));
+        let restored = SigningKey::from_core_secret_and_cache(&k.core_secret, vk, &cache).unwrap();
+        assert_eq!(restored.verifying_key(), vk);
+        let mut bad_cache = cache.to_vec();
+        bad_cache[0] ^= 0x01;
+        assert_eq!(SigningKey::from_core_secret_and_cache(&k.core_secret, vk, &bad_cache).err(), Some(InvalidCache));
+        assert_eq!(SigningKey::from_core_secret_and_cache(&k.core_secret, vk, &cache[..cache.len() - 16]).err(), Some(InvalidCache));
     }
+
+    // Core Secret validation & two-step master KDF domain isolation across shapes.
+    let mut bad_cs = [0x42u8; CORE_SECRET_LEN];
+    bad_cs[0..4].copy_from_slice(&0x0c00_1439u32.to_le_bytes()); // reserved bit 26 set
+    assert_eq!(SigningKey::from_core_secret(&bad_cs).err(), Some(InvalidCoreSecret::InvalidShape(InvalidShape::ReservedBits)));
+    let s_d1 = Shape::new(&[10]).unwrap();
+    let s_d2 = Shape::new(&[5, 5]).unwrap();
+    let k_d1 = SigningKey::from_core_secret(&pack_core_secret(s_d1, &[0x42u8; 32])).unwrap();
+    let k_d2 = SigningKey::from_core_secret(&pack_core_secret(s_d2, &[0x42u8; 32])).unwrap();
+    assert_ne!(k_d1.verifying_key(), k_d2.verifying_key());
 }
 
 #[test]
@@ -87,45 +104,45 @@ fn wots_mt_cns_unranking_matches_normative_spec_kat() {
 }
 
 #[test]
-fn compact_signing_key_matches_host_signing_key_bit_for_bit_on_volatile_10_10_14() {
+fn compact_signing_key_matches_host_signing_key_bit_for_bit_on_embedded_9_13() {
     blincs::initialize();
     let kats = load_kats();
-    let kv = kats.iter().find(|k| k.name == "volatile_10_10_14_canon").unwrap();
+    let kv = kats.iter().find(|k| k.name == "embedded_9_13_canon").unwrap();
 
-    let host = SigningKey::from_seed(&kv.seed);
-    let compact = CompactSigningKey::from_seed(&kv.seed);
+    let host = SigningKey::from_core_secret(&kv.core_secret).unwrap();
+    let compact = CompactSigningKey::from_core_secret(&kv.core_secret).unwrap();
     assert_eq!(compact.verifying_key(), host.verifying_key());
     assert_eq!(compact.verifying_key(), VerifyingKey::from_bytes(kv.vk));
 
-    // Reconstruct from 2 KiB persistent Flash frontier cache (128 h=7 roots, rebuilt & H_VK verified) + Clone parity
+    // Reconstruct from 2 KiB persistent Flash frontier cache (128 h=6 roots, rebuilt & H_VK verified) + Clone parity.
     let cache = compact.cache_bytes();
     assert_eq!(cache.len(), 2048);
-    let restored = CompactSigningKey::from_seed_and_cache(&kv.seed, compact.verifying_key(), &cache).unwrap().clone();
-    // Corrupting ANY h=7 subtree root slot (0..128) must be rejected immediately at boot time!
+    let restored = CompactSigningKey::from_core_secret_and_cache(&kv.core_secret, compact.verifying_key(), &cache).unwrap().clone();
+    // Corrupting ANY h=6 subtree root slot (0..128) must be rejected immediately at boot time!
     for slot in [0usize, 1, 2, 17, 63, 64, 127] {
         let mut bad_cache = cache;
         bad_cache[slot * 16] ^= 0x01;
         assert_eq!(
-            CompactSigningKey::from_seed_and_cache(&kv.seed, compact.verifying_key(), &bad_cache).err(),
-            Some(InvalidCompactCache),
-            "corrupted compact cache root slot {slot} must fail from_seed_and_cache upfront"
+            CompactSigningKey::from_core_secret_and_cache(&kv.core_secret, compact.verifying_key(), &bad_cache).err(),
+            Some(InvalidCache),
+            "corrupted compact cache root slot {slot} must fail from_core_secret_and_cache upfront"
         );
     }
     // Valid self-consistent cache paired with a mismatched VerifyingKey must fail the H_VK check.
     let mut wrong_vk_bytes = *compact.verifying_key().as_bytes();
     wrong_vk_bytes[0] ^= 0x01;
     assert_eq!(
-        CompactSigningKey::from_seed_and_cache(&kv.seed, VerifyingKey::from_bytes(wrong_vk_bytes), &cache).err(),
-        Some(InvalidCompactCache),
-        "mismatched VerifyingKey must fail from_seed_and_cache"
+        CompactSigningKey::from_core_secret_and_cache(&kv.core_secret, VerifyingKey::from_bytes(wrong_vk_bytes), &cache).err(),
+        Some(InvalidCache),
+        "mismatched VerifyingKey must fail from_core_secret_and_cache"
     );
 
-    let mut sig_compact = [0u8; VOLATILE_SIG_LEN];
+    let mut sig_compact = [0u8; EMBEDDED_SIG_LEN];
     restored.sign_into(&kv.opt_rand, &kv.ctx, &kv.msg, &mut sig_compact);
-    assert_eq!(&sig_compact[..], kv.sig.as_slice(), "CompactSigningKey must match canonical Volatile KAT bit-for-bit!");
+    assert_eq!(&sig_compact[..], kv.sig.as_slice(), "CompactSigningKey must match canonical Embedded KAT bit-for-bit!");
 
     // Streaming sign_with_into must also match bit-for-bit!
-    let mut sig_stream = [0u8; VOLATILE_SIG_LEN];
+    let mut sig_stream = [0u8; EMBEDDED_SIG_LEN];
     restored
         .sign_with_into(
             &kv.opt_rand,
@@ -151,7 +168,13 @@ fn host_randomness_sign_streaming_and_quorum_end_to_end() {
     let rng = Randomness::initialize(&path).unwrap();
     let _ = std::fs::remove_file(&path);
 
-    let signers: Vec<SigningKey> = (0..5).map(|_| SigningKey::generate(&rng)).collect();
+    let signers: Vec<SigningKey> = vec![
+        SigningKey::generate(&rng),
+        SigningKey::generate_embedded(&rng),
+        SigningKey::generate_with_shape(&rng, Shape::new(&[10]).unwrap()),
+        SigningKey::generate_embedded(&rng),
+        SigningKey::generate_embedded(&rng),
+    ];
     let mut ws = SigningWorkspace::new();
     let ctx = b"multi-party-approval-v1";
     let msg = b"digest-0xdeadbeefcafebabe0123456789abcdef";
@@ -173,8 +196,11 @@ fn host_randomness_sign_streaming_and_quorum_end_to_end() {
     assert_eq!(changed, Err(SignError::StreamChanged));
 
     let sigs: Vec<_> = signers.iter().map(|s| s.sign(&mut ws, &rng, ctx, msg)).collect();
-    // Verify individually & via verify_batch
-    let batch: Vec<(VerifyingKey, &[u8])> = signers.iter().zip(sigs.iter()).map(|(s, g)| (s.verifying_key(), g.as_bytes().as_slice())).collect();
+    assert_eq!(sigs[0].as_bytes().len(), DEFAULT_SIG_LEN);
+    assert_eq!(sigs[1].as_bytes().len(), EMBEDDED_SIG_LEN);
+    assert_eq!(sigs[2].as_bytes().len(), Shape::new(&[10]).unwrap().sig_len());
+    // Verify individually & via verify_batch across mixed Default + Embedded + Expert d=1 keys
+    let batch: Vec<(VerifyingKey, &[u8])> = signers.iter().zip(sigs.iter()).map(|(s, g)| (s.verifying_key(), g.as_bytes())).collect();
     assert_eq!(verify_batch(&batch, ctx, msg), Ok(()));
 
     // Verify weighted quorum with distinct real canonical signing keys across multiple Threshold variants!
@@ -368,54 +394,56 @@ fn signature_traits_verify_with_empty_context_and_encode() {
     let _ = std::fs::remove_file(&path);
 
     let kats = load_kats();
-    let k = kats.iter().find(|k| k.name == "volatile_10_10_14_canon").unwrap();
-    let sk = SigningKey::from_seed(&k.seed);
-    let mut ws = SigningWorkspace::default();
-    let vk = sk.verifying_key();
-    let sig = sk.sign(&mut ws, &rng, b"", &k.msg);
+    for (kat_name, want_len) in [("default_10_22_canon", DEFAULT_SIG_LEN), ("embedded_9_13_canon", EMBEDDED_SIG_LEN)] {
+        let k = kats.iter().find(|k| k.name == kat_name).unwrap();
+        let sk = SigningKey::from_core_secret(&k.core_secret).unwrap();
+        let mut ws = SigningWorkspace::default();
+        let vk = sk.verifying_key();
+        let sig = sk.sign(&mut ws, &rng, b"", &k.msg);
 
-    // Streaming verifier is exposed as `blincs::StreamVerifier` so `signature::Verifier` never collides.
-    let mut sv: blincs::StreamVerifier<'_> = vk.verifier(b"", sig.as_bytes()).unwrap();
-    sv.update(&k.msg);
-    assert_eq!(sv.verify(), Ok(()));
+        // Streaming verifier is exposed as `blincs::StreamVerifier` so `signature::Verifier` never collides.
+        let mut sv: blincs::StreamVerifier<'_> = vk.verifier(b"", sig.as_bytes()).unwrap();
+        sv.update(&k.msg);
+        assert_eq!(sv.verify(), Ok(()));
 
-    // Accept: the trait path equals the inherent path with the empty context.
-    assert!(signature::Verifier::verify(&vk, &k.msg, &sig).is_ok(), "trait verify must accept an empty-context signature");
-    assert_eq!(vk.verify(b"", &k.msg, sig.as_bytes()), Ok(()));
+        // Accept: the trait path equals the inherent path with the empty context.
+        assert!(signature::Verifier::verify(&vk, &k.msg, &sig).is_ok(), "trait verify must accept an empty-context signature");
+        assert_eq!(vk.verify(b"", &k.msg, sig.as_bytes()), Ok(()));
 
-    // Reject one flipped byte.
-    let mut flipped_bytes = *sig.as_bytes();
-    flipped_bytes[VOLATILE_SIG_LEN - 1] ^= 0x01;
-    let flipped = Signature::from_bytes(&flipped_bytes).unwrap();
-    assert!(signature::Verifier::verify(&vk, &k.msg, &flipped).is_err(), "trait verify must reject one flipped byte");
-    assert_eq!(vk.verify(b"", &k.msg, flipped.as_bytes()), Err(VerifyError::InvalidSignature));
+        // Reject one flipped byte.
+        let mut flipped_bytes = sig.as_bytes().to_vec();
+        flipped_bytes[want_len - 1] ^= 0x01;
+        let flipped = Signature::from_bytes(&flipped_bytes).unwrap();
+        assert!(signature::Verifier::verify(&vk, &k.msg, &flipped).is_err(), "trait verify must reject one flipped byte");
+        assert_eq!(vk.verify(b"", &k.msg, flipped.as_bytes()), Err(VerifyError::InvalidSignature));
 
-    // Reject one changed message (one added byte).
-    let mut longer_msg = k.msg.clone();
-    longer_msg.push(0x00);
-    assert!(signature::Verifier::verify(&vk, &longer_msg, &sig).is_err(), "trait verify must reject a changed message");
-    assert_eq!(vk.verify(b"", &longer_msg, sig.as_bytes()), Err(VerifyError::InvalidSignature));
+        // Reject one changed message (one added byte).
+        let mut longer_msg = k.msg.clone();
+        longer_msg.push(0x00);
+        assert!(signature::Verifier::verify(&vk, &longer_msg, &sig).is_err(), "trait verify must reject a changed message");
+        assert_eq!(vk.verify(b"", &longer_msg, sig.as_bytes()), Err(VerifyError::InvalidSignature));
 
-    // Reject a signature made with a context of 1 byte or more.
-    assert!(!k.ctx.is_empty());
-    let ctx_sig = Signature::from_bytes(&k.sig).unwrap();
-    assert_eq!(vk.verify(&k.ctx, &k.msg, ctx_sig.as_bytes()), Ok(()));
-    assert!(signature::Verifier::verify(&vk, &k.msg, &ctx_sig).is_err(), "trait verify must reject a signature made with a context");
-    assert_eq!(vk.verify(b"", &k.msg, ctx_sig.as_bytes()), Err(VerifyError::InvalidSignature));
-    assert_eq!(vk.verify(&k.ctx, &k.msg, sig.as_bytes()), Err(VerifyError::InvalidSignature));
+        // Reject a signature made with a context of 1 byte or more.
+        assert!(!k.ctx.is_empty());
+        let ctx_sig = Signature::from_bytes(&k.sig).unwrap();
+        assert_eq!(vk.verify(&k.ctx, &k.msg, ctx_sig.as_bytes()), Ok(()));
+        assert!(signature::Verifier::verify(&vk, &k.msg, &ctx_sig).is_err(), "trait verify must reject a signature made with a context");
+        assert_eq!(vk.verify(b"", &k.msg, ctx_sig.as_bytes()), Err(VerifyError::InvalidSignature));
+        assert_eq!(vk.verify(&k.ctx, &k.msg, sig.as_bytes()), Err(VerifyError::InvalidSignature));
 
-    // Encoding: each byte view holds the same bytes.
-    assert_eq!(sig.to_bytes().as_ref(), sig.as_bytes().as_slice());
-    assert_eq!(Box::<[u8]>::from(sig.clone()).as_ref(), sig.as_bytes().as_slice());
-    assert_eq!(sig.encoded_len(), sig.to_bytes().as_ref().len());
-    assert_eq!(sig.encoded_len(), VOLATILE_SIG_LEN);
+        // Encoding: each byte view holds the same bytes.
+        assert_eq!(sig.to_bytes().as_ref(), sig.as_bytes());
+        assert_eq!(Box::<[u8]>::from(sig.clone()).as_ref(), sig.as_bytes());
+        assert_eq!(sig.encoded_len(), sig.to_bytes().as_ref().len());
+        assert_eq!(sig.encoded_len(), want_len);
 
-    // Length boundary of the decode path.
-    assert!(Signature::try_from(&sig.as_bytes()[..VOLATILE_SIG_LEN - 1]).is_err());
-    let mut one_more = sig.as_bytes().to_vec();
-    one_more.push(0x00);
-    assert!(Signature::try_from(one_more.as_slice()).is_err());
+        // Length boundary of the decode path.
+        assert!(Signature::try_from(&sig.as_bytes()[..want_len - 1]).is_err());
+        let mut one_more = sig.as_bytes().to_vec();
+        one_more.push(0x00);
+        assert!(Signature::try_from(one_more.as_slice()).is_err());
 
-    // Generic path: verify, encode and decode through the trait bounds.
-    assert_eq!(check_and_decode(&vk, &k.msg, &sig).unwrap(), sig);
+        // Generic path: verify, encode and decode through the trait bounds.
+        assert_eq!(check_and_decode(&vk, &k.msg, &sig).unwrap(), sig);
+    }
 }

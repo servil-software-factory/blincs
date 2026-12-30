@@ -1,22 +1,86 @@
-//! Canonical Volatile `[10, 10, 14]` protocol parameters and `SecretKey`
-//! (strictly Volatile side; unified fixed-header verifier in `blincs-verify` handles all shapes).
+//! BLINCS protocol parameters, indivisible 36-byte Core Secret, and two-step isolated `master`
+//! KDF (`0xE:5 -> 0xE:4/1/0`) across Default `[10, 22]`, Embedded `[9, 13]`, and Expert shapes.
 
 use blake3_servil_core::Mode;
 use blake3_servil_core::throughput::Compressor;
+use core::fmt;
 
+#[cfg(all(feature = "std", feature = "glitch-hardening"))]
+pub(crate) use blincs_verify::__internal::MAX_SIG_LEN;
 #[cfg(feature = "glitch-hardening")]
 pub(crate) use blincs_verify::__internal::ct_eq_slice;
 pub(crate) use blincs_verify::__internal::{
-    BASE_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, KEY_LEN, N, Shape, T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE, WOTS_LAYER_LEN, WOTS_LEN,
-    WOTS_STEPS, compress_at_16, compute_vk, ct_eq, derive_k_msg, derive_x, fold11, framed_hasher, hash_framed_slice, parse_and_validate_header, parse_selector,
-    quadfold64, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_prf, verify_core_from_x, wots_mt_unrank,
+    BASE_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, InvalidShape, KEY_LEN, N, Shape, T_H_SALT_IN, T_H_SALT_OUT, T_MASTER, T_PK_SEED, T_SK_PRF, T_SK_TREE,
+    WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, compress_at_16, compute_vk, ct_eq, derive_k_msg, derive_x, fold11, framed_hasher, hash_framed_slice,
+    parse_and_validate_header, parse_selector, quadfold64, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_prf, verify_core_from_x,
+    wots_mt_unrank,
 };
 #[cfg(feature = "std")]
-pub(crate) use blincs_verify::__internal::{FORS_T, t_wots_fold};
-pub(crate) use blincs_verify::{MAX_CTX_LEN, SALT_LEN, VERIFYING_KEY_LEN, VOLATILE_SIG_LEN};
+pub(crate) use blincs_verify::__internal::{FORS_T, MAX_LAYER_HEIGHT, t_wots_fold};
+pub(crate) use blincs_verify::{EMBEDDED_SIG_LEN, MAX_CTX_LEN, SALT_LEN, VERIFYING_KEY_LEN};
 
-/// Byte length of a BLINCS Option 3 master secret seed (`32` bytes).
-pub const SEED_LEN: usize = 32;
+/// Byte length of raw 256-bit secret entropy inside a 36-byte Core Secret (`32` bytes).
+pub const ENTROPY_LEN: usize = 32;
+/// Byte length of an indivisible BLINCS Core Secret (`shape4(4) || entropy(32)` = `36` bytes).
+pub const CORE_SECRET_LEN: usize = 4 + ENTROPY_LEN;
+
+/// Pack `(shape, entropy)` into an indivisible 36-byte Core Secret (`shape4(4) || entropy(32)`).
+#[inline]
+pub const fn pack_core_secret(shape: Shape, entropy: &[u8; ENTROPY_LEN]) -> [u8; CORE_SECRET_LEN] {
+    let s4 = shape.to_bytes();
+    let mut out = [0u8; CORE_SECRET_LEN];
+    out[0] = s4[0];
+    out[1] = s4[1];
+    out[2] = s4[2];
+    out[3] = s4[3];
+    let mut i = 0;
+    while i < ENTROPY_LEN {
+        out[4 + i] = entropy[i];
+        i += 1;
+    }
+    out
+}
+
+/// Error returned when decoding an indivisible 36-byte Core Secret (`shape4(4) || entropy(32)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidCoreSecret {
+    /// The 4-byte `shape4` prefix in `core_secret[0..4]` is not a valid Option 3 geometry.
+    InvalidShape(InvalidShape),
+    /// The `shape4` prefix is valid, but not supported by this fixed-profile key type
+    /// (for example, [`crate::CompactSigningKey`] requires [`Shape::EMBEDDED`] `[9, 13]`).
+    UnsupportedShape(Shape),
+}
+
+impl fmt::Display for InvalidCoreSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidShape(e) => write!(f, "invalid BLINCS core secret shape4: {e}"),
+            Self::UnsupportedShape(s) => write!(f, "unsupported BLINCS profile shape4 {:02x?} for this key type", s.to_bytes()),
+        }
+    }
+}
+
+impl core::error::Error for InvalidCoreSecret {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidShape(e) => Some(e),
+            Self::UnsupportedShape(_) => None,
+        }
+    }
+}
+
+/// Error returned when reconstructing a signing key from `(core_secret, verifying_key, cache_bytes)`
+/// whose `shape4`, cache length, or reconstructed root commitment `H_VK` does not match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidCache;
+
+impl fmt::Display for InvalidCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BLINCS top-tree cache failed shape, length, or root commitment check")
+    }
+}
+
+impl core::error::Error for InvalidCache {}
 
 /// Crash-only fail-stop termination for detected runtime faults (corrupted cache, failed
 /// pre-release `VerifyCore`, or `glitch-hardening` mismatch).
@@ -38,41 +102,41 @@ pub(crate) fn fail_stop() -> ! {
     }
 }
 
-/// Canonical Volatile `[10, 10, 14]` layer heights derived from [`Shape::VOLATILE_10_10_14`].
-pub(crate) const VOL_H0: usize = Shape::VOLATILE_10_10_14.height(0) as usize;
-pub(crate) const VOL_H1: usize = Shape::VOLATILE_10_10_14.height(1) as usize;
-pub(crate) const VOL_H2: usize = Shape::VOLATILE_10_10_14.height(2) as usize;
-#[cfg(feature = "std")]
-pub(crate) const VOL_L2_LEAVES: usize = 1 << VOL_H2;
+/// Official Embedded `[9, 13]` layer heights derived from [`Shape::EMBEDDED`].
+pub(crate) const EMB_H0: usize = Shape::EMBEDDED.height(0) as usize;
+pub(crate) const EMB_H1: usize = Shape::EMBEDDED.height(1) as usize;
 
-/// Embedded `CompactSigningKey` L2 upper binary-heap cache (`h = 7..=14`, 1-based slots `1..256`).
-pub(crate) const COMPACT_CACHE_MIN_H: usize = 7;
+/// Embedded `CompactSigningKey` L1 upper binary-heap cache (`pCut = 6`, `h = 6..=13`,
+/// 1-based slots `1..256` = `4 KiB` RAM; `128` frontier roots at `h = 6` = `2 KiB` Flash).
+pub(crate) const COMPACT_CACHE_MIN_H: usize = 6;
 pub(crate) const COMPACT_CACHE_SUB_LEAVES: usize = 1 << COMPACT_CACHE_MIN_H;
-pub(crate) const COMPACT_CACHE_ROOTS: usize = 1 << (VOL_H2 - COMPACT_CACHE_MIN_H);
+pub(crate) const COMPACT_CACHE_ROOTS: usize = 1 << (EMB_H1 - COMPACT_CACHE_MIN_H);
 pub(crate) const COMPACT_CACHE_SLOTS: usize = COMPACT_CACHE_ROOTS * 2;
-/// Byte length of [`crate::CompactSigningKey`]'s persistent Flash cache (`128` `h = 7` subtree roots = `2,048` B).
+/// Byte length of [`crate::CompactSigningKey`]'s persistent Flash frontier cache
+/// (`128` `h = 6` subtree roots = `2,048` B).
 pub const COMPACT_CACHE_LEN: usize = COMPACT_CACHE_ROOTS * N;
 
-/// Canonical Volatile `[10, 10, 14]` hypertree coordinates unpacked from selector index `j`.
-#[derive(Clone, Copy)]
-pub(crate) struct HtCoords {
-    pub(crate) leaf0: usize,
-    pub(crate) tree0: u64,
-    pub(crate) leaf1: usize,
-    pub(crate) tree1: u64,
-    pub(crate) leaf2: usize,
+/// Host `SigningKey` top-tree cache budget: up to `2^14 = 16,384` frontier roots (`256 KiB`
+/// serialized, `32,768` 1-based heap slots = `512 KiB` RAM), giving `pCut = 8` for
+/// Default `[10, 22]` and `pCut = 0` for Embedded `[9, 13]`.
+#[cfg(feature = "std")]
+pub(crate) const MAX_HOST_CACHE_LEVELS: usize = 14;
+
+/// Host `TopCache` pruning height `pCut = h_top.saturating_sub(14)` for top layer height `h_top`.
+#[cfg(feature = "std")]
+#[inline(always)]
+pub(crate) const fn host_top_cache_p_cut(h_top: usize) -> usize {
+    h_top.saturating_sub(MAX_HOST_CACHE_LEVELS)
 }
 
-impl HtCoords {
-    #[inline]
-    pub(crate) const fn from_j(j: u64) -> Self {
-        let leaf0 = (j & ((1u64 << VOL_H0) - 1)) as usize;
-        let tree0 = j >> VOL_H0;
-        let leaf1 = (tree0 & ((1u64 << VOL_H1) - 1)) as usize;
-        let tree1 = tree0 >> VOL_H1;
-        let leaf2 = tree1 as usize;
-        Self { leaf0, tree0, leaf1, tree1, leaf2 }
-    }
+/// Expected byte length of [`crate::SigningKey::cache_bytes`] for `shape`
+/// (`262,144` B = `256 KiB` for Default `[10, 22]`, `131,072` B = `128 KiB` for Embedded `[9, 13]`).
+#[cfg(feature = "std")]
+#[inline(always)]
+pub const fn host_cache_len(shape: Shape) -> usize {
+    let h_top = shape.height(shape.layers() - 1) as usize;
+    let cache_h = h_top - host_top_cache_p_cut(h_top);
+    N << cache_h
 }
 
 /// Map a layer node `(h, u)` (`h in 0..=hl`, `u < 2^(hl - h)`) to its canonical 1-based binary-heap
@@ -82,32 +146,47 @@ pub(crate) const fn heap_slot(hl: usize, h: usize, u: usize) -> usize {
     (1usize << (hl - h)) + u
 }
 
-/// Working keys derived deterministically from `(master_seed, Shape::VOLATILE_10_10_14)` via `0xE:4/1/0`.
+/// Working keys derived deterministically from an indivisible 36-byte Core Secret
+/// (`shape4(4) || entropy(32)`) via the two-step isolated `master` KDF (`0xE:5 -> 0xE:4/1/0`).
 #[derive(Clone)]
 pub(crate) struct SecretKey {
-    master_seed: [u8; SEED_LEN],
+    core_secret: [u8; CORE_SECRET_LEN],
+    shape: Shape,
     p: [u8; KEY_LEN],
     sk_tree: [u8; KEY_LEN],
     sk_prf: [u8; KEY_LEN],
 }
 
 impl SecretKey {
-    /// Derive `(P, sk_tree, sk_prf)` from `master_seed` for canonical Volatile `[10, 10, 14]`.
-    pub(crate) fn derive(master_seed: [u8; SEED_LEN]) -> Self {
-        let ms_th = Compressor::new(Mode::Keyed(&master_seed)).on_this_core();
-        let s4 = Shape::VOLATILE_10_10_14.to_bytes();
-        let p = *ms_th.compress_at(&s4, T_PK_SEED).as_bytes();
-        let mut p_s4 = [0u8; 36];
-        p_s4[0..32].copy_from_slice(&p);
-        p_s4[32..36].copy_from_slice(&s4);
-        let sk_tree = *ms_th.compress_at(&p_s4, T_SK_TREE).as_bytes();
-        let sk_prf = *ms_th.compress_at(&p_s4, T_SK_PRF).as_bytes();
-        Self { master_seed, p, sk_tree, sk_prf }
+    /// Validate `shape4 = core_secret[0..4]` and derive `(P, sk_tree, sk_prf)` via the two-step
+    /// isolated `master` KDF (`master = thash32(entropy, shape4, 0xE:5)` -> empty-input
+    /// Counter-PRG expansions `P (0xE:4)`, `sk_tree (0xE:1)`, `sk_prf (0xE:0)`).
+    pub(crate) fn derive(core_secret: [u8; CORE_SECRET_LEN]) -> Result<Self, InvalidCoreSecret> {
+        let shape4 = [core_secret[0], core_secret[1], core_secret[2], core_secret[3]];
+        let shape = Shape::from_bytes(shape4).map_err(InvalidCoreSecret::InvalidShape)?;
+        let mut entropy = [0u8; ENTROPY_LEN];
+        entropy.copy_from_slice(&core_secret[4..CORE_SECRET_LEN]);
+
+        // Step 1: intermediate `master` (never leaves `derive`; 14 BLAKE3 rounds from entropy to P).
+        let ent_th = Compressor::new(Mode::Keyed(&entropy)).on_this_core();
+        let master = *ent_th.compress_at(&shape4, T_MASTER).as_bytes();
+
+        // Step 2: pure empty-input Counter-PRG expansions from `master`.
+        let master_th = Compressor::new(Mode::Keyed(&master)).on_this_core();
+        let p = *master_th.compress_at(&[], T_PK_SEED).as_bytes();
+        let sk_tree = *master_th.compress_at(&[], T_SK_TREE).as_bytes();
+        let sk_prf = *master_th.compress_at(&[], T_SK_PRF).as_bytes();
+        Ok(Self { core_secret, shape, p, sk_tree, sk_prf })
     }
 
     #[inline(always)]
-    pub(crate) fn master_seed(&self) -> &[u8; SEED_LEN] {
-        &self.master_seed
+    pub(crate) fn core_secret(&self) -> &[u8; CORE_SECRET_LEN] {
+        &self.core_secret
+    }
+
+    #[inline(always)]
+    pub(crate) const fn shape(&self) -> Shape {
+        self.shape
     }
 
     #[inline(always)]

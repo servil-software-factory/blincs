@@ -2,17 +2,17 @@
 
 # Canonical BLINCS Option 3 + Design X Test Vectors
 
-Canonical byte-for-byte test vectors for **BLINCS** (**Option 3 + Design X**: `32 B` master seed, `24 B` hashed verifying key `H_VK = BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`, self-describing `shape4` header across `8 <= H <= 46`, unified binary `FORS` `F2(11 x 2^12)` + 4-call `Fold11`, zero-table `WOTS-MT` `w = 5, L = 64, S = 89` + `QuadFold64`, and `5,972`-byte canonical Volatile `[10, 10, 14]` wire layout). The `vk_b32` field in `blincs_opt3_designx_kat.json` is informational only; `blincs-verify` and `blincs` operate strictly on raw 24-byte `vk` values with no built-in text codec.
+Canonical byte-for-byte test vectors for **BLINCS** (**Option 3 + Design X**: indivisible `36 B` Core Secret `shape4(4) || entropy(32)`, two-step isolated `master` KDF `0xE:5 -> 0xE:4/1/0`, `24 B` pure-binary hashed verifying key `H_VK = BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`, self-describing `shape4` header across `8 <= H <= 46`, unified binary `FORS` `F2(11 x 2^12)` + 4-call `Fold11`, zero-table `WOTS-MT` `w = 5, L = 64, S = 89` + `QuadFold64`, and official `d = 2` profiles Default `[10, 22]` (`4,916 B`) and Embedded `[9, 13]` (`4,756 B`)).
 
 All 6 vectors in `blincs_opt3_designx_kat.json` are checked across:
-1. Host `blincs::SigningKey` (Volatile shapes)
-2. `#![no_std]` `blincs::CompactSigningKey` (canonical Volatile `[10, 10, 14]`)
+1. Host `blincs::SigningKey` (all 6 profiles: Default, Embedded, and Expert `H = 8..=46`)
+2. `#![no_std]` `blincs::CompactSigningKey` (Official Embedded `[9, 13]`, bit-for-bit identical to host `SigningKey`)
 3. `#![no_std]` `blincs_verify::VerifyingKey::verify` (all 6 shapes, `8 <= H <= 46`)
 4. `#![no_std]` `blincs_verify::VerifyingKey::verifier` (streaming `Verifier`, all 6 shapes)
-5. Independent pure-Python standard-BLAKE3 oracle [`reference/blincs.py`](../reference/blincs.py)
+5. Independent pure-Python standard-BLAKE3 oracle [`reference/blincs.py`](../reference/blincs.py) (2-step KDF verification on all 6 vectors, full clean-room signing cross-check on `[4, 4]` and `[4, 4, 4]`, verification + 18 negative tamper controls on all 6 vectors)
 
 ## `blincs_opt3_designx_kat.json`
 
-- **SHA-256:** `2a82b85a0f5002a6d897308a79f1e3a4094b88ffd69e4e372333c8ae6e4ce63f`
-- **BLAKE3:**  `a41394c5ae391581e2c3c31063cb898540f923a15f149e495ae0f7377943dd6a`
-- **Vectors (6):** `[4, 4]`, `[4, 4, 4]`, `[18, 13]` (`H = 31`), `[18, 8, 14]` (`H = 40`), `[18, 9, 9, 10]` (`H = 46`, `t[63:58]` overflow bits), and canonical Volatile `[10, 10, 14]` (`H = 34`, `5,972 B`), all with fixed `68 B` headers and `60 B` `K_MSG` derivation (`R[0..32] || VK[0..24] || shape4`), plus negative tamper and reserved-bit controls in `reference/blincs.py` and `tests/kats_and_quorum.rs`.
+- **SHA-256:** `d63d9f6d844649ee26cbd959f101d2364ddde08fde5620329b477edd3ced5c10`
+- **BLAKE3:**  `25cc5770ef708f0628b75b3ac99b9a9f8a6c4a3cfabbd0f02c99c6393092bc7a`
+- **Vectors (6):** `[4, 4]` (`H = 8`, `4,532 B`), `[4, 4, 4]` (`H = 12`, `5,620 B`, 1,024-byte multi-chunk message), Official Embedded `[9, 13]` (`H = 22`, `4,756 B`), Official Default `[10, 22]` (`H = 32`, `4,916 B`), Expert `[10, 10, 10, 10]` (`H = 40`, `7,092 B`), and Expert `[12, 11, 11, 12]` (`H = 46`, `7,188 B`, `J >= 2^40` exercising `t[63:58]` `hi6` overflow bits), all with fixed `68 B` headers and `60 B` `K_MSG` derivation (`R[0..32] || VK[0..24] || shape4`), plus negative tamper and reserved-bit controls in `reference/blincs.py` and `tests/kats_and_quorum.rs`.
