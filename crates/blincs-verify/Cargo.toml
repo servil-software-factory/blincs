@@ -2,7 +2,7 @@
 name = "blincs-verify"
 version = "0.1.0"
 edition = "2024"
-description = "Standalone #![no_std], zero-alloc, zero-ROM-table verifier for BLINCS (SLINCS-128[BLAKE3]) signatures."
+description = "Standalone #![no_std], zero-alloc, zero-lookup-table verifier for BLINCS v1 (Option 3 + Design X) signatures."
 repository = "https://github.com/servil-software-factory/blincs"
 license = "MIT OR Apache-2.0 OR TGPPL-1.0" # OR BOSL-1.0, see LICENSE-BOSL.txt
 readme = "../../README.md"
@@ -10,13 +10,20 @@ exclude = ["/tests"]
 
 [features]
 default = []
-# Optional `std` support: enables `std::io::Write` for the streaming verifier and
-# `verify_quorum` sorting/dedup scratch. The crate remains `#![no_std]`,
-# `#![forbid(unsafe_code)]`, zero-alloc, and `0 B` lookup-table ROM by default.
+# Optional `std` support: enables `std::io::Write` for the streaming `Verifier`.
+# The crate remains `#![no_std]`, `#![forbid(unsafe_code)]`, zero-alloc, and
+# `0 B` lookup-table ROM by default.
 std = []
 
 [dependencies]
 blake3-servil-core = { version = "=0.21.0", default-features = false }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
+
+[lints.clippy]
+all = { level = "allow", priority = -1 }
+correctness = "deny"

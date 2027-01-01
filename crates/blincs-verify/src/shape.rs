@@ -20,7 +20,9 @@ pub const FORS_T: usize = 1 << FORS_A;
 /// Total wire bytes of the level-major FORS section (`11 * (1 + 12) * 16 = 2,288` B).
 pub const FORS_SECTION_LEN: usize = FORS_K * (1 + FORS_A) * N;
 
-/// WOTS-MT maximum steps per chain (`w - 1 = 4`, Winternitz `w = 5`).
+/// WOTS-MT Winternitz parameter (`w = 5`, steps `0..=4`).
+pub const WOTS_W: usize = 5;
+/// WOTS-MT maximum steps per chain (`w - 1 = 4`).
 pub const WOTS_STEPS: u8 = 4;
 /// WOTS-MT chain count (`L = 64`).
 pub const WOTS_LEN: usize = 64;
@@ -45,9 +47,6 @@ pub const DEFAULT_SIG_LEN: usize = 4_916;
 pub const EMBEDDED_SIG_LEN: usize = 4_756;
 /// Maximum valid Option 3 signature wire length (`d = 4, H = 46`: `68 + 2288 + 4*1024 + 46*16 = 7,188` B).
 pub const MAX_SIG_LEN: usize = BASE_HEADER_LEN + FORS_SECTION_LEN + MAX_HT_LAYERS * WOTS_LAYER_LEN + (MAX_TOTAL_HEIGHT as usize) * N;
-
-/// Domain prefix for the unkeyed 64-byte verifying-key commitment `H_VK`.
-pub const VK_DOMAIN_PREFIX: &[u8; 12] = b"BLINCS-VK-v1";
 
 /// Mask for the low 40 bits of a position or slot index in Design X tweaks.
 pub const M40: u64 = (1u64 << 40) - 1;
@@ -140,7 +139,7 @@ pub enum InvalidShape {
     InvalidLayerHeight,
     /// Total height `H = sum(h_l)` is outside `8..=46`.
     InvalidTotalHeight(u8),
-    /// Reserved bit 26 of `shape4` is non-zero.
+    /// Reserved bit 26 of `shape4` (retired `has_e_hi`) is non-zero.
     ReservedBits,
 }
 
@@ -256,22 +255,10 @@ impl Shape {
         if layer < self.d as usize { self.heights[layer] } else { 0 }
     }
 
-    /// All 4 height slots (trailing inactive slots are `0`).
-    #[inline(always)]
-    pub const fn heights_raw(self) -> [u8; MAX_HT_LAYERS] {
-        self.heights
-    }
-
     /// Total hypertree height `H = sum(h_l)` (`8..=46`).
     #[inline(always)]
     pub const fn total_height(self) -> u8 {
         self.total_height
-    }
-
-    /// Fixed wire header byte length (`68` B: `shape4(4) || P(32) || R(32)`).
-    #[inline(always)]
-    pub const fn header_len(self) -> usize {
-        BASE_HEADER_LEN
     }
 
     /// Exact wire length in bytes of every valid signature for this shape.
@@ -285,11 +272,11 @@ const _: () = {
     let def = Shape::DEFAULT;
     assert!(def.raw[0] == 0x29 && def.raw[1] == 0x16 && def.raw[2] == 0x00 && def.raw[3] == 0x08);
     assert!(def.sig_len() == DEFAULT_SIG_LEN && DEFAULT_SIG_LEN == 4_916);
-    assert!(def.total_height() == 32 && def.layers() == 2 && def.header_len() == BASE_HEADER_LEN);
+    assert!(def.total_height() == 32 && def.layers() == 2);
     let emb = Shape::EMBEDDED;
     assert!(emb.raw[0] == 0x25 && emb.raw[1] == 0x0d && emb.raw[2] == 0x00 && emb.raw[3] == 0x08);
     assert!(emb.sig_len() == EMBEDDED_SIG_LEN && EMBEDDED_SIG_LEN == 4_756);
-    assert!(emb.total_height() == 22 && emb.layers() == 2 && emb.header_len() == BASE_HEADER_LEN);
+    assert!(emb.total_height() == 22 && emb.layers() == 2);
     assert!(MAX_SIG_LEN == 7_188);
     // All H <= 40 tweaks stay strictly < 2^58 (100% compatible with stock BLAKE3 OutputReader::set_position).
     let max40 = M40;
@@ -299,7 +286,18 @@ const _: () = {
     assert!(t_fors_fold(max40, 3) < (1u64 << 58));
     assert!(t_ht_node(3, 0, 40, 1, (1u64 << 39) - 1) < (1u64 << 58));
     assert!(t_fors(3, max40, 10, 4095) < (1u64 << 58));
-    assert!(T_H_MSG_X < (1u64 << 58) && T_K_MSG < (1u64 << 58) && T_PK_SEED < (1u64 << 58) && T_MASTER < (1u64 << 58));
+    // All 8 KDF tweak constants are pairwise distinct and stay in [2^54, 2^58).
+    let kdfs = [T_K_MSG, T_H_MSG_X, T_SK_PRF, T_SK_TREE, T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_MASTER];
+    let mut i = 0usize;
+    while i < kdfs.len() {
+        assert!(kdfs[i] >= (1u64 << 54) && kdfs[i] < (1u64 << 58));
+        let mut j = i + 1;
+        while j < kdfs.len() {
+            assert!(kdfs[i] != kdfs[j]);
+            j += 1;
+        }
+        i += 1;
+    }
     // All structured domains stay >= 2^54 (disjoint from raw keyed_hash chunk counters c < 2^54).
     assert!(t_wots_chain(0, 0, 0, 0) >= (1u64 << 54));
     assert!(t_fors(1, 0, 0, 0) >= (1u64 << 54));

@@ -1,55 +1,51 @@
-//! Standalone `#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation, zero-table verifier
-//! for BLINCS (Option 3 + Design X) signatures, plus generic weighted-threshold quorum and
-//! batch verification ([`quorum`]).
+//! Standalone `#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation, zero-lookup-table verifier
+//! for **BLINCS v1** (Option 3 + Design X) signatures.
 //!
-//! - **Verifying key ([`VerifyingKey`]):** 24 raw bytes
-//!   (`BLAKE3("BLINCS-VK-v1" || P || root || shape4)[0..24]`); no text codec is carried in this crate.
-//! - **Unified wire verifier:** verifies every valid Option 3 + Design X signature across
-//!   `1 <= d <= 4`, `1 <= h_l <= 40`, `8 <= H <= 46` (fixed `68 B` header; e.g., Default
-//!   `[10, 22]` at `4,916 B` / `403` Verify calls or Embedded `[9, 13]` at `4,756 B` / `393`
-//!   Verify calls), with staged upfront header validation before hashing the message.
-//! - **Context framing:** explicit `0..=255`-byte `ctx` framed as `0x00 || u8(|ctx|) || ctx || M`.
+//! ## Contract
 //!
-//! # Contract
-//!
-//! - **Fail-closed & zero-allocation:** [`VerifyingKey::verify`], [`Verifier`], and
-//!   [`quorum::verify_quorum_no_alloc`] perform zero heap allocations, use zero lookup tables, and
-//!   return `Err(VerifyError)` on every malformed header, length mismatch, `ctx.len() > 255`, or
-//!   invalid signature.
-//! - **Caller obligations:** Obtain the expected [`VerifyingKey`] from an authenticated or pinned
-//!   source, and keep per-key message lengths within `u64::MAX` bytes. Full operator obligations
-//!   and the wire-format contract live in `SECURITY.md` and `README.md` in the repository root.
-//! - **Internal details:** Private modules and error formatting strings are internal details.
+//! - **Startup initialization:** Call [`initialize`] once per process before calling any
+//!   verification entry point (`VerifyingKey::verify`, `VerifyingKey::verifier`, or
+//!   [`verify_batch`]). Uninitialized calls fail-stop via `blake3-servil-core`.
+//! - **Fail-closed verification:** Every malformed header, context exceeding `255` bytes
+//!   (`MAX_CTX_LEN`), or invalid signature across all valid Option 3 geometries
+//!   (`1 <= d <= 4`, `1 <= h_l <= 40`, `8 <= H <= 46`, fixed `68`-byte wire header) returns
+//!   `Err(VerifyError)` (or `false` in `out_valid[i]` for [`verify_batch`]).
+//! - **Resource guarantees:** Strictly `#![forbid(unsafe_code)]`, zero heap allocations,
+//!   zero threads, and `0 B` static lookup tables.
+//! - **Caller obligations:** Authenticate every 24-byte [`VerifyingKey`] out-of-band before
+//!   verifying against it. See `SPEC.md` for the normative BLINCS v1 wire specification and
+//!   `SECURITY.md` for operator obligations.
+//! - **What stays internal:** Pre-1.0 APIs may evolve between minor releases; `__internal` and
+//!   diagnostic error display strings are internal implementation details.
 //!
 //! ```rust
-//! use blincs_verify::quorum::{IndexedSignature, Threshold, WeightedKey, verify_quorum_no_alloc};
-//! use blincs_verify::{VERIFYING_KEY_LEN, VerifyingKey};
+//! use blincs_verify::{SigSpan, VERIFYING_KEY_LEN, VerifyingKey, initialize, verify_batch};
 //!
+//! initialize();
 //! let vk = VerifyingKey::from_bytes([0u8; VERIFYING_KEY_LEN]);
 //! assert_eq!(vk.as_bytes().len(), VERIFYING_KEY_LEN);
 //! assert!(vk.verify(b"ctx", b"msg", &[0u8; 16]).is_err());
 //!
-//! let keys = [WeightedKey::new(vk, 100)];
-//! let sigs = [IndexedSignature::new(0, &[0u8; 16])];
-//! let mut seen = [false; 1];
-//! let out = verify_quorum_no_alloc(&keys, &sigs, b"ctx", b"msg", Threshold::StrictTwoThirds, &mut seen).unwrap();
-//! assert!(!out.accepted);
+//! let keys = [vk];
+//! let spans = [SigSpan { offset: 0, len: 16 }];
+//! let mut out = [true; 1];
+//! verify_batch(&keys, &spans, &[0u8; 16], b"ctx", b"msg", &mut out);
+//! assert!(!out[0]);
 //! ```
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 
+mod backend;
 mod coding;
-pub mod quorum;
 mod shape;
-mod verify_core;
+mod verified_path;
 
-use blake3_servil_core::Mode;
-use blake3_servil_core::convenience::Hasher;
-use blake3_servil_core::throughput::Compressor;
 use core::fmt;
 
-pub use shape::{DEFAULT_SIG_LEN, EMBEDDED_SIG_LEN, InvalidShape, MAX_CTX_LEN, MAX_SIG_LEN, SALT_LEN, Shape, VERIFYING_KEY_LEN};
+pub use backend::initialize;
+pub use shape::{DEFAULT_SIG_LEN, EMBEDDED_SIG_LEN, InvalidShape, MAX_CTX_LEN, MAX_SIG_LEN, Shape, VERIFYING_KEY_LEN};
+pub use verified_path::SigSpan;
 
 /// Error returned when decoding a byte slice whose length is not 24 bytes (`VERIFYING_KEY_LEN`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,26 +101,17 @@ impl VerifyingKey {
 
     /// Verify a BLINCS wire signature over `(ctx, message)` in one pass (zero heap allocation).
     pub fn verify(&self, ctx: &[u8], message: &[u8], signature: &[u8]) -> Result<(), VerifyError> {
-        if ctx.len() > MAX_CTX_LEN {
-            return Err(VerifyError::ContextTooLong);
-        }
-        let hdr = verify_core::parse_and_validate_header(signature).ok_or(VerifyError::InvalidHeader)?;
-        verify_core::ensure_init();
-        if verify_core::verify_parsed(&self.0, &hdr, ctx, message, signature) { Ok(()) } else { Err(VerifyError::InvalidSignature) }
+        verified_path::verify_with_backend::<backend::Blake3ServilBackend>(&self.0, ctx, message, signature)
     }
 
     /// Begin streaming verification over `(ctx, message)` without buffering `message`.
     /// Validates `ctx.len() <= 255` and the full signature header upfront before hashing any bytes.
+    #[inline(always)]
     pub fn verifier<'a>(&self, ctx: &[u8], signature: &'a [u8]) -> Result<Verifier<'a>, VerifyError> {
-        if ctx.len() > MAX_CTX_LEN {
-            return Err(VerifyError::ContextTooLong);
+        match verified_path::VerifierState::<backend::ServilStreamHasher>::new_with::<backend::Blake3ServilBackend>(&self.0, ctx, signature) {
+            Ok(state) => Ok(Verifier { state, signature }),
+            Err(e) => Err(e),
         }
-        let hdr = verify_core::parse_and_validate_header(signature).ok_or(VerifyError::InvalidHeader)?;
-        verify_core::ensure_init();
-        let pub_th = Compressor::new(Mode::Keyed(&hdr.p)).on_this_core();
-        let k_msg = verify_core::derive_k_msg(&pub_th, &self.0, &hdr.r, hdr.shape);
-        let hasher = verify_core::framed_hasher::<0>(&k_msg, ctx, None);
-        Ok(Verifier { vk: self.0, hdr, pub_th, hasher, signature })
     }
 }
 
@@ -147,10 +134,7 @@ impl TryFrom<&[u8]> for VerifyingKey {
 
 /// Zero-allocation streaming verifier initialized by [`VerifyingKey::verifier`].
 pub struct Verifier<'a> {
-    vk: [u8; VERIFYING_KEY_LEN],
-    hdr: verify_core::ParsedHeader,
-    pub_th: Compressor,
-    hasher: Hasher,
+    state: verified_path::VerifierState<backend::ServilStreamHasher>,
     signature: &'a [u8],
 }
 
@@ -158,14 +142,13 @@ impl<'a> Verifier<'a> {
     /// Feed the next slice of message bytes into `H_MSG`.
     #[inline]
     pub fn update(&mut self, chunk: &[u8]) {
-        self.hasher.update(chunk);
+        self.state.update(chunk);
     }
 
     /// Finalize `H_MSG` and run constant-time `VerifyCore` (`H_VK` check).
+    #[inline(always)]
     pub fn verify(self) -> Result<(), VerifyError> {
-        let d_msg = *self.hasher.finalize().as_bytes();
-        let x = verify_core::derive_x(&self.pub_th, &d_msg, &self.hdr.r);
-        if verify_core::verify_core_from_x(&self.pub_th, &self.vk, &self.hdr, &x, self.signature) { Ok(()) } else { Err(VerifyError::InvalidSignature) }
+        self.state.verify_with::<backend::Blake3ServilBackend>(self.signature)
     }
 }
 
@@ -183,17 +166,28 @@ impl std::io::Write for Verifier<'_> {
     }
 }
 
+/// Verify a flat batch of BLINCS signatures over `(ctx, message)`, writing per-signature validity
+/// into `out_valid[i]` (`true` iff `spans[i]` is in-bounds of `sig_blob` and `keys[i]` verifies
+/// that signature under `(ctx, message)`) and returning the number of valid signatures.
+///
+/// Fails closed (zeroing every slot of `out_valid` and returning `0`) if `ctx.len() > MAX_CTX_LEN`
+/// or if `keys.len()`, `spans.len()`, and `out_valid.len()` do not all match.
+pub fn verify_batch(keys: &[VerifyingKey], spans: &[SigSpan], sig_blob: &[u8], ctx: &[u8], message: &[u8], out_valid: &mut [bool]) -> usize {
+    verified_path::verify_batch_with::<backend::Blake3ServilBackend>(keys, spans, sig_blob, ctx, message, out_valid)
+}
+
 /// Internal protocol building blocks shared exclusively with the companion `blincs` signer crate.
 #[doc(hidden)]
 pub mod __internal {
+    pub use crate::backend::{Blake3ServilBackend, ServilStreamHasher, StreamHasher, VerifyBackend, hash_framed};
     pub use crate::coding::{parse_selector, wots_mt_unrank};
     pub use crate::shape::{
-        BASE_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, InvalidShape, KEY_LEN, MAX_LAYER_HEIGHT, MAX_SIG_LEN, N, Shape, T_H_SALT_IN, T_H_SALT_OUT,
-        T_MASTER, T_PK_SEED, T_SK_PRF, T_SK_TREE, WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain,
-        t_wots_fold, t_wots_prf,
+        BASE_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, KEY_LEN, MAX_HT_LAYERS, MAX_LAYER_HEIGHT, MAX_TOTAL_HEIGHT, MIN_TOTAL_HEIGHT, N, SALT_LEN,
+        T_H_SALT_IN, T_H_SALT_OUT, T_MASTER, T_PK_SEED, T_SK_PRF, T_SK_TREE, WOTS_LAYER_LEN, WOTS_LEN, WOTS_STEPS, WOTS_VERIFY_SUM, WOTS_W, t_fors_leaf,
+        t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_fold, t_wots_prf,
     };
-    pub use crate::verify_core::{
-        compress_at_16, compute_vk, ct_eq, ct_eq_slice, derive_k_msg, derive_x, ensure_init, fold11, framed_hasher, hash_framed_slice,
-        parse_and_validate_header, quadfold64, verify_core_from_x,
+    pub use crate::verified_path::{
+        ParsedHeader, compute_vk_with, derive_k_msg_with, derive_x_with, fold11_with, hash_d_msg_framed_with, parse_and_validate_header, quadfold64_with,
+        reconstruct_root_from_x_with, verify_batch_with, verify_parsed_from_d_msg_with, verify_parsed_with, verify_with_backend, walk_ht_path_with,
     };
 }

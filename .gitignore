@@ -1,4 +1,5 @@
 __pycache__/
+*.olean
 /target/
 /bench/target/
 /wasm-test/target/

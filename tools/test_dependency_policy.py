@@ -18,7 +18,10 @@ def package(name, folder=None, source=None):
             "manifest_path": str(place / "Cargo.toml")}
 
 
-OURS = [package("blincs", "."), package("blincs-verify", "crates/blincs-verify")]
+OURS = [
+    package("blincs", "."),
+    package("blincs-verify", "crates/blincs-verify"),
+]
 OUR_IDS = [p["id"] for p in OURS]
 
 
