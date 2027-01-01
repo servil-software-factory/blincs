@@ -1,13 +1,14 @@
-//! Steady-state heap allocation checks for host `SigningKey` and `quorum::verify_batch`.
+//! Steady-state heap allocation checks for host `SigningKey` and `verify_batch`.
 //!
-//! Uses a test-only counting `#[global_allocator]` to prove that after one warm-up call
-//! (populating thread-local FORS and WOTS scratch buffers), signing performs zero internal
-//! scratch allocations (allocating only the returned `Signature` buffer, even when
-//! `glitch-hardening` is enabled) and `verify_batch` allocates nothing.
+//! Uses a test-only counting `#[global_allocator]` to prove that with a caller-owned
+//! `SigningWorkspace`, steady-state signing performs zero internal scratch allocations
+//! (allocating only the returned `Signature` buffer, even when `glitch-hardening` is enabled)
+//! and `verify_batch` allocates nothing.
 #![cfg(feature = "std")]
 #![allow(unsafe_code)]
 
-use blincs::{Shape, SigningKey, pack_core_secret, quorum::verify_batch};
+use blincs::{Shape, SigSpan, SigningKey, SigningWorkspace, pack_core_secret, verify_batch};
+use core::num::NonZeroUsize;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -64,8 +65,9 @@ fn steady_state_host_sign_and_verify_batch_allocate_no_internal_scratch() {
     let rng = blincs::Randomness::initialize(&salt_path).unwrap();
     let _ = std::fs::remove_file(&salt_path);
 
-    let sk = SigningKey::from_core_secret(&pack_core_secret(Shape::DEFAULT, &[0x33u8; 32])).unwrap();
-    let mut ws = blincs::SigningWorkspace::new();
+    let workers = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    let sk = SigningKey::from_core_secret(&pack_core_secret(Shape::DEFAULT, &[0x33u8; 32]), workers).unwrap();
+    let mut ws = SigningWorkspace::new();
     let vk = sk.verifying_key();
     let ctx = b"alloc-check";
     let msg = b"steady state zero scratch heap churn";
@@ -73,31 +75,41 @@ fn steady_state_host_sign_and_verify_batch_allocate_no_internal_scratch() {
     // Prime `Randomness`'s `std::sync::Mutex` once (on macOS `os_unfair_lock` is lazily boxed on
     // the first `.lock()`). Steady-state signing with a caller-owned `SigningWorkspace` must then
     // allocate only the returned `Signature(Box<[u8]>)` across Default and Embedded profiles.
-    let warm = sk.sign(&mut ws, &rng, ctx, msg);
+    let warm = sk.sign(&rng, &mut ws, ctx, msg);
     assert!(vk.verify(ctx, msg, warm.as_bytes()).is_ok());
 
-    let (sign_allocs, sig) = count_allocs(|| sk.sign(&mut ws, &rng, ctx, msg));
+    let (sign_allocs, sig) = count_allocs(|| sk.sign(&rng, &mut ws, ctx, msg));
     assert_eq!(sign_allocs, 1, "steady-state Default sign must allocate only the returned Signature");
     assert!(vk.verify(ctx, msg, sig.as_bytes()).is_ok());
 
-    // `verify_batch` across >16 signatures (both contiguous and non-contiguous interleaved keys)
-    // must allocate zero heap memory.
-    let items = [(vk, sig.as_bytes()); 20];
-    let (verify_allocs, res) = count_allocs(|| verify_batch(&items, ctx, msg));
-    assert_eq!(res, Ok(()));
+    // `verify_batch` across 20 signatures must allocate zero heap memory.
+    let keys = [vk; 20];
+    let spans = [SigSpan::new(0, sig.len()); 20];
+    let mut verdicts = [false; 20];
+    let (verify_allocs, count) = count_allocs(|| verify_batch(&keys, &spans, sig.as_bytes(), ctx, msg, &mut verdicts));
+    assert_eq!(count, 20);
+    assert!(verdicts.iter().all(|&v| v));
     assert_eq!(verify_allocs, 0, "verify_batch must perform zero heap allocations");
 
-    let sk2 = SigningKey::from_core_secret(&pack_core_secret(Shape::EMBEDDED, &[0x44u8; 32])).unwrap();
+    let sk2 = SigningKey::from_core_secret(&pack_core_secret(Shape::EMBEDDED, &[0x44u8; 32]), workers).unwrap();
     let vk2 = sk2.verifying_key();
-    let (emb_sign_allocs, sig2) = count_allocs(|| sk2.sign(&mut ws, &rng, ctx, msg));
+    let (emb_sign_allocs, sig2) = count_allocs(|| sk2.sign(&rng, &mut ws, ctx, msg));
     assert_eq!(emb_sign_allocs, 1, "steady-state Embedded sign must allocate only the returned Signature");
-    let mut interleaved = [(vk, sig.as_bytes()); 20];
-    for (i, slot) in interleaved.iter_mut().enumerate() {
+
+    let mut blob = Vec::with_capacity(sig.len() + sig2.len());
+    blob.extend_from_slice(sig.as_bytes());
+    let off2 = blob.len();
+    blob.extend_from_slice(sig2.as_bytes());
+    let mut keys_mix = [vk; 20];
+    let mut spans_mix = [SigSpan::new(0, sig.len()); 20];
+    for i in 0..20 {
         if i % 2 == 1 {
-            *slot = (vk2, sig2.as_bytes());
+            keys_mix[i] = vk2;
+            spans_mix[i] = SigSpan::new(off2, sig2.len());
         }
     }
-    let (interleaved_allocs, res2) = count_allocs(|| verify_batch(&interleaved, ctx, msg));
-    assert_eq!(res2, Ok(()));
-    assert_eq!(interleaved_allocs, 0, "non-contiguous verify_batch must perform zero heap allocations");
+    let (interleaved_allocs, count2) = count_allocs(|| verify_batch(&keys_mix, &spans_mix, &blob, ctx, msg, &mut verdicts));
+    assert_eq!(count2, 20);
+    assert!(verdicts.iter().all(|&v| v));
+    assert_eq!(interleaved_allocs, 0, "mixed-key verify_batch must perform zero heap allocations");
 }

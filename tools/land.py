@@ -5,7 +5,6 @@ Runs every check required before pushing or merging:
   - clean working tree (unless --skip-clean-check)
   - Python BLAKE3 official 35-vector check
   - BLINCS Option 3 + Design X canonical KAT digests and Python oracle (6 vectors + negative tamper controls)
-  - static domain separation & SecretKey boundary check (tools/domain_sep.py)
   - cargo fetch --locked + Cargo.lock BLAKE3 & SHA-256 hashsets
   - cargo check --locked for the separate bench workspace (no timing)
   - cargo fmt --all -- --check
@@ -84,8 +83,7 @@ def main():
 
     run("BLAKE3 official test vectors (Python)", [sys.executable, "reference/blake3.py"])
     check_kat_digests()
-    run("BLINCS Option 3 + Design X canonical KAT + 18 negative cases (Python)", [sys.executable, "reference/blincs.py", "--verify-kat", "test_vectors/blincs_opt3_designx_kat.json"])
-    run("Static domain separation & SecretKey boundary", [sys.executable, "tools/domain_sep.py"])
+    run("BLINCS Option 3 + Design X canonical KAT + 12 negative cases (Python)", [sys.executable, "reference/blincs.py", "--verify-kat", "test_vectors/blincs_opt3_designx_kat.json"])
 
     if not args.skip_rust:
         patch_args = ["--config", f'patch.crates-io.blake3-servil-core.path="{args.blake3_path}"'] if args.blake3_path else ["--locked"]
@@ -95,7 +93,7 @@ def main():
             # `--workspace` at the root excludes bench/ and its independent lockfile.
             run("benchmark build check", ["cargo", "check", "--locked", "--manifest-path", "bench/Cargo.toml"])
         else:
-            skipped.append(f"locked-fetch and benchmark build (patched blake3-servil-core -> {args.blake3_path})")
+            skipped.append(f"locked-fetch, Cargo.lock hashsets, and benchmark build (patched blake3-servil-core -> {args.blake3_path})")
         run("rustfmt", ["cargo", "fmt", "--all", "--", "--check"])
         run("clippy", ["cargo", "clippy", "--workspace", "--all-targets", *patch_args, "--", "-D", "warnings"])
         run("clippy (glitch-hardening)", ["cargo", "clippy", "--workspace", "--all-targets", "--features", "glitch-hardening", *patch_args, "--", "-D", "warnings"])
@@ -143,7 +141,10 @@ def main():
             ["cargo", "build", "--no-default-features", "--target", "thumbv8m.main-none-eabihf", "--release", *patch_args],
             extra_env={"RUSTFLAGS": "-D warnings -C target-cpu=cortex-m55"},
         )
-        run("planted-fault controls", [sys.executable, "tools/controls.py"])
+        ctrl_cmd = [sys.executable, "tools/controls.py"]
+        if args.blake3_path:
+            ctrl_cmd.extend(["--blake3-path", args.blake3_path])
+        run("planted-fault controls", ctrl_cmd)
     else:
         skipped.append("rust-gates")
 

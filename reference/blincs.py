@@ -260,6 +260,8 @@ def _sign_ht_layer(pw, sktw, l: int, tree: int, hl: int, leaf: int, digest: byte
 
 def sign_small(core_secret: bytes, opt_rand: bytes, ctx: bytes, msg: bytes):
     """Clean-room pure-Python signer for small Option 3 + Design X shapes (cross-checking Rust)."""
+    if len(opt_rand) != 32:
+        raise ValueError("opt_rand must be exactly 32 bytes")
     s4, d, hs, H, p, sk_tree, sk_prf = derive_keys(core_secret)
     pw, sktw, prfw = b3.key_words(p), b3.key_words(sk_tree), b3.key_words(sk_prf)
     top_l, h_top = d - 1, hs[-1]
@@ -320,9 +322,11 @@ def main():
     kats = json.loads(Path(args.verify_kat).read_text())
     if len(kats) != 6:
         raise SystemExit(f"Expected 6 canonical Option 3 + Design X KATs, found {len(kats)}")
+    signer_checked = 0
+    hi6_checked = 0
     for k in kats:
         core_secret = bytes.fromhex(k["core_secret"])
-        s4, d, hs, H, p_derived, _, _ = derive_keys(core_secret)
+        s4, d, hs, H, p_derived, _, sk_prf = derive_keys(core_secret)
         if s4 != bytes.fromhex(k["shape4"]) or p_derived != bytes.fromhex(k["p"]):
             raise SystemExit(f"KAT {k['name']} failed two-step master KDF check")
         vk = bytes.fromhex(k["vk"])
@@ -332,13 +336,21 @@ def main():
         ctx = bytes.fromhex(k["ctx"])
         msg = bytes.fromhex(k["msg"])
         sig = bytes.fromhex(k["sig"])
+        opt_rand = bytes.fromhex(k["opt_rand"])
+        prfw = b3.key_words(sk_prf)
+        k_in = thash(prfw, opt_rand, t_kdf(0x3, 0), 32)
+        d_salt = b3.keyed_hash(k_in, b"\x00" * 8 + ctx_frame(ctx, msg))
+        r_expected = thash(prfw, d_salt + opt_rand, t_kdf(0x2, 0), 32)
+        if r_expected != sig[36:68]:
+            raise SystemExit(f"KAT {k['name']} failed Hedged-1-NMAC salt R consistency check")
         if not verify(vk, ctx, msg, sig):
             raise SystemExit(f"KAT {k['name']} failed verify")
         # Independently cross-check full clean-room Python signing on small shapes (max layer height <= 4).
         if max(hs) <= 4:
-            py_vk, py_root, py_p, py_sig = sign_small(core_secret, bytes.fromhex(k["opt_rand"]), ctx, msg)
+            py_vk, py_root, py_p, py_sig = sign_small(core_secret, opt_rand, ctx, msg)
             if (py_vk, py_root, py_p, py_sig) != (vk, root, p_derived, sig):
                 raise SystemExit(f"KAT {k['name']} diverged from clean-room Python signer")
+            signer_checked += 1
         # On H=46 KAT, confirm J exercises hi6 spill bits [45:40].
         if H == 46:
             pw = b3.key_words(p_derived)
@@ -349,6 +361,7 @@ def main():
             J = struct.unpack("<Q", X[24:32])[0] & ((1 << H) - 1)
             if J < (1 << 40):
                 raise SystemExit(f"KAT {k['name']} H=46 failed to exercise hi6 spill bits (J={J:#x})")
+            hi6_checked += 1
         # Negative tamper check
         bad = bytearray(sig)
         bad[-1] ^= 1
@@ -356,12 +369,19 @@ def main():
             raise SystemExit(f"KAT {k['name']} accepted tampered sig")
         if verify(vk, ctx, msg + b"\x00", sig):
             raise SystemExit(f"KAT {k['name']} accepted tampered msg")
-        # Reserved bit 26 (retired has_e_hi) must always fail closed.
+        # Reserved bit 26 must fail directly at shape4 parsing (not merely downstream H_VK).
         bad_bit26 = bytearray(sig)
         bad_bit26[3] |= 0x04
+        try:
+            unpack_shape4(bytes(bad_bit26[:4]))
+            raise SystemExit(f"KAT {k['name']} unpack_shape4 accepted reserved bit 26")
+        except ValueError:
+            pass
         if verify(vk, ctx, msg, bytes(bad_bit26)):
             raise SystemExit(f"KAT {k['name']} accepted reserved bit 26")
-    print(f"Python Option 3 + Design X oracle: {len(kats)}/{len(kats)} KATs + 2-step KDF + clean-room signer + negative controls PASSED!")
+    if signer_checked == 0 or hi6_checked == 0:
+        raise SystemExit(f"Incomplete KAT coverage: signer_checked={signer_checked}, hi6_checked={hi6_checked}")
+    print(f"Python Option 3 + Design X oracle: {len(kats)}/{len(kats)} KATs + 2-step KDF + HPRF salt + {signer_checked} clean-room signer + {hi6_checked} hi6 + negative controls PASSED!")
 
 
 if __name__ == "__main__":

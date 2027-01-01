@@ -24,12 +24,17 @@ def b32(raw):
     return base64.b32encode(raw).decode().rstrip("=").lower()
 
 
-def crate_file(name, version):
+def read_verified_crate(name, version, expected_sha256):
     home = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
-    hits = glob.glob(os.path.join(home, "registry", "cache", "*", f"{name}-{version}.crate"))
+    hits = sorted(glob.glob(os.path.join(home, "registry", "cache", "*", f"{name}-{version}.crate")))
     if not hits:
         sys.exit(f"{name} {version}: no .crate file under {home}/registry/cache (run `cargo fetch --locked`)")
-    return hits[0]
+    for path in hits:
+        raw = open(path, "rb").read()
+        sha256 = hashlib.sha256(raw).digest()
+        if sha256.hex() == expected_sha256:
+            return raw, sha256
+    sys.exit(f"{name} {version}: no cached .crate file matches Cargo.lock SHA-256 checksum {expected_sha256}")
 
 
 def main():
@@ -40,10 +45,7 @@ def main():
         source = p.get("source", "")
         if not source.startswith("registry+"):
             continue
-        raw = open(crate_file(p["name"], p["version"]), "rb").read()
-        sha256 = hashlib.sha256(raw).digest()
-        if sha256.hex() != p["checksum"]:
-            sys.exit(f"{p['name']} {p['version']}: .crate file does not match Cargo.lock checksum")
+        raw, sha256 = read_verified_crate(p["name"], p["version"], p["checksum"])
         b3 = blake3.hash(raw)
         want[f"hashset {p['name']} {p['version']} ({source})"] = f"blake3-{b32(b3)}.sha256-{b32(sha256)}"
 
